@@ -238,6 +238,7 @@ mod suggest_tests;
 mod suggest_ui;
 #[cfg(test)]
 mod tab_key_tests;
+mod zmodem_ops;
 
 pub(crate) use assist_ops::{AssistView, IntegrationError, IntegrationState, StopOutcome};
 use assist_ops::{PaneAssist, WriteOrigin, classify_key};
@@ -512,6 +513,12 @@ pub(crate) struct Pane {
     /// 等工作区同一拍里取走（那里有 `cx`、知道设置开关和锁屏）。取走即丢，不留到以后——
     /// 开关关着时丢掉的请求，之后再打开也不会补写。
     remote_clipboard: Option<String>,
+    /// 本窗格刚收到的 ZMODEM 传输邀请（等工作区节拍取走并弹出选择器）。
+    zmodem_pending_offer: Option<zeeterm_core::zmodem::ZmodemDirection>,
+    /// 当前窗格的 ZMODEM 状态（选文件中 / 传输进度中），有值时屏蔽常规键盘输入并显示浮层。
+    zmodem_phase: Option<zmodem_ops::PaneZmodem>,
+    /// 刚结束的 ZMODEM 传输结果（等工作区节拍取走并弹出状态通知）。
+    zmodem_finished: Option<zeeterm_core::zmodem::ZmodemOutcome>,
 }
 
 /// 一次自动重连尝试的失败，由窗格记下、工作区的节拍处理。
@@ -758,6 +765,9 @@ impl Pane {
             ssh_session: false,
             auto_trigger: false,
             remote_clipboard: None,
+            zmodem_pending_offer: None,
+            zmodem_phase: None,
+            zmodem_finished: None,
             auto_failure: None,
             auto_shown: None,
         }
@@ -928,6 +938,9 @@ impl Pane {
         self.factory = factory;
         self.state = PaneState::Live;
         self.disconnect_reason = None;
+        self.zmodem_pending_offer = None;
+        self.zmodem_phase = None;
+        self.zmodem_finished = None;
         // 连上了：这一轮自动重连（如果有）到此结束，计数清零；之后再断算新的一轮。
         self.auto.connected();
         self.auto_failure = None;
@@ -955,6 +968,9 @@ impl Pane {
         self.state = PaneState::Disconnected;
         self.disconnect_reason = Some(reason);
         self.pending = None;
+        self.zmodem_pending_offer = None;
+        self.zmodem_phase = None;
+        self.zmodem_finished = None;
         self.assist.on_connection_reset(Instant::now());
         self.pump_mut().feed_local(notice.as_bytes());
     }
@@ -1242,6 +1258,24 @@ impl Pane {
         }
         // 不管有没有重绘、窗格在不在前台：远端的查询（DSR / DA 等）等着回复。
         self.flush_replies();
+        if let Some(dir) = self.driver.take_zmodem_offer() {
+            self.zmodem_pending_offer = Some(dir);
+            self.zmodem_phase = Some(zmodem_ops::PaneZmodem::Picking(dir));
+            changed = true;
+        }
+        if let Some(progress) = self.driver.zmodem_progress().cloned() {
+            let next = zmodem_ops::PaneZmodem::Transferring(progress);
+            if self.zmodem_phase.as_ref() != Some(&next) {
+                self.zmodem_phase = Some(next);
+                changed = true;
+            }
+        }
+        if let Some(outcome) = self.driver.take_zmodem_finished() {
+            self.zmodem_pending_offer = None;
+            self.zmodem_phase = None;
+            self.zmodem_finished = Some(outcome);
+            changed = true;
+        }
         if self.observe_input() {
             changed = true;
         }
@@ -1401,7 +1435,7 @@ impl Pane {
         if bytes.is_empty() {
             return WriteOutcome::Rejected(RejectReason::Empty);
         }
-        if self.state != PaneState::Live {
+        if self.state != PaneState::Live || self.zmodem_phase.is_some() {
             return WriteOutcome::Rejected(RejectReason::NotLive);
         }
         // 锁屏（V2-U26）：键盘、粘贴、快捷命令、撰写栏、广播都从这里出去，锁着时一律丢掉。
@@ -2319,6 +2353,8 @@ impl TerminalWorkspace {
                     let sessions = this.poll_sessions();
                     // 远端程序（Codex、vim、tmux）用 OSC 52 请求写剪贴板：每拍都处理，后台标签也一样。
                     this.flush_remote_clipboard(cx);
+                    // ZMODEM 传输邀请与结束通知：同样每拍处理，后台标签也弹窗/通知。
+                    this.flush_zmodem(cx);
                     // 断线自动重连的节拍：开始新一轮、到点发起、刷新遮罩倒计时（V2-U44）。
                     let auto =
                         this.auto_reconnect_tick(Instant::now(), crate::app_lock::is_locked());
@@ -3923,6 +3959,16 @@ impl TerminalWorkspace {
                 "escape" => self.cancel_reconnect(window, cx),
                 "enter" => self.confirm_reconnect(window, cx),
                 _ => {}
+            }
+            return;
+        }
+        // ZMODEM 传输期间屏蔽常规键盘输入，只放行 Esc / Ctrl+C 取消传输。
+        if let Some(zmodem_pane_id) = self.active_pane_zmodem_id() {
+            let no_alt_meta = !keystroke.modifiers.alt && !keystroke.modifiers.platform;
+            if (key == "escape" && !ctrl && !shift && no_alt_meta)
+                || (ctrl && !shift && no_alt_meta && key.eq_ignore_ascii_case("c"))
+            {
+                self.cancel_pane_zmodem(zmodem_pane_id, cx);
             }
             return;
         }
@@ -5681,18 +5727,25 @@ impl TerminalWorkspace {
                                 .bg(tokens.accent.alpha(0.7)),
                         )
                     })
-                    // 右上角延迟徽标：设置开着、窗格连着、已经测到第一个值才画。
-                    .when(show_latency && pane.state == PaneState::Live, |d| {
-                        d.children(latency_badge(
-                            index,
-                            pane,
-                            &mono,
-                            ui_skin,
-                            term.background,
-                            self.settings.font_size,
-                        ))
-                    })
-                    // 搜索条最后画，盖在延迟徽标上面。
+                    // 右上角延迟徽标：设置开着、窗格连着、已经测到第一个值且没有被 ZMODEM 浮层占用才画。
+                    .when(
+                        show_latency
+                            && pane.state == PaneState::Live
+                            && pane.zmodem_phase.is_none(),
+                        |d| {
+                            d.children(latency_badge(
+                                index,
+                                pane,
+                                &mono,
+                                ui_skin,
+                                term.background,
+                                self.settings.font_size,
+                            ))
+                        },
+                    )
+                    // ZMODEM 传输进度卡片（有活动传输时盖在右上角）。
+                    .children(self.zmodem_overlay(index, pane, &tokens, cx))
+                    // 搜索条最后画，盖在延迟徽标和 ZMODEM 卡片上面。
                     .children(bar)
                     // 命令建议浮层：锚定光标，只画在聚焦窗格里。
                     .children(

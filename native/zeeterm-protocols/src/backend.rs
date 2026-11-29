@@ -3,9 +3,11 @@
 //! 和 SSH 的写端（`SshBackend`）同一个套路：`send` 在界面线程上调用，绝不阻塞——命令队列有界，
 //! 满了就丢弃并提示；关闭走独立的信号，不排在可能卡住的写入后面。
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use tokio::sync::{mpsc, watch};
+use zeeterm_core::zmodem::{ZmodemBridgeEvent, ZmodemCommand};
 use zeeterm_session::{RejectReason, SessionBackend, SessionCommand, SessionEvent, WriteOutcome};
 use zeeterm_terminal::Size;
 
@@ -21,6 +23,8 @@ pub enum BackendCommand {
     /// 终端对远端查询的协议回复（DSR / DA 等）：照原样写给远端，不当成用户输入——
     /// 不触发自动登录的"用户已输入"、不做回车换行转换、不本地回显。
     Reply(Vec<u8>),
+    /// ZMODEM 传输控制命令。
+    Zmodem(ZmodemCommand),
 }
 
 /// 往界面送事件：数据先记进流控门再发。会话任务 / 线程各持一份。
@@ -66,6 +70,24 @@ impl EventOut {
             generation: self.generation,
             message,
         });
+    }
+
+    pub fn zmodem_event(&self, ev: ZmodemBridgeEvent) {
+        let mapped = match ev {
+            ZmodemBridgeEvent::Offer { direction } => SessionEvent::ZmodemOffer {
+                generation: self.generation,
+                direction,
+            },
+            ZmodemBridgeEvent::Progress(progress) => SessionEvent::ZmodemProgress {
+                generation: self.generation,
+                progress,
+            },
+            ZmodemBridgeEvent::Finished(outcome) => SessionEvent::ZmodemFinished {
+                generation: self.generation,
+                outcome,
+            },
+        };
+        let _ = self.events.send(mapped);
     }
 }
 
@@ -169,6 +191,30 @@ impl SessionBackend for StreamBackend {
         }
         // 满了就丢：协议回复不弹"已丢弃按键"（那是给用户输入看的），也不能卡住界面线程。
         let _ = self.commands.try_send(BackendCommand::Reply(bytes));
+    }
+
+    fn zmodem_accept_receive(&mut self, generation: u64, dir: PathBuf) {
+        if generation != self.generation {
+            return;
+        }
+        let cmd = BackendCommand::Zmodem(ZmodemCommand::AcceptReceive(dir));
+        let _ = self.commands.try_send(cmd);
+    }
+
+    fn zmodem_accept_send(&mut self, generation: u64, files: Vec<PathBuf>) {
+        if generation != self.generation {
+            return;
+        }
+        let cmd = BackendCommand::Zmodem(ZmodemCommand::AcceptSend(files));
+        let _ = self.commands.try_send(cmd);
+    }
+
+    fn zmodem_cancel(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let cmd = BackendCommand::Zmodem(ZmodemCommand::Cancel);
+        let _ = self.commands.try_send(cmd);
     }
 }
 
