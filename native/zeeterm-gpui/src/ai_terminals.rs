@@ -74,6 +74,8 @@ pub enum TermCommand {
     AiTimedOut {
         marker: String,
     },
+    /// ZMODEM 传输控制命令（确认保存目录、确认上传文件、取消）。
+    Zmodem(zeeterm_core::zmodem::ZmodemCommand),
 }
 
 impl std::fmt::Debug for TermCommand {
@@ -90,6 +92,7 @@ impl std::fmt::Debug for TermCommand {
             TermCommand::Reply(bytes) => write!(f, "Reply({} bytes)", bytes.len()),
             TermCommand::AiWrite { marker, .. } => write!(f, "AiWrite({marker})"),
             TermCommand::AiTimedOut { marker } => write!(f, "AiTimedOut({marker})"),
+            TermCommand::Zmodem(cmd) => write!(f, "Zmodem({cmd:?})"),
         }
     }
 }
@@ -445,7 +448,7 @@ pub mod testing {
                             .unwrap_or_else(|p| p.into_inner())
                             .push(format!("key:{bytes:?}"));
                     }
-                    TermCommand::Session(_) | TermCommand::Reply(_) => {}
+                    TermCommand::Session(_) | TermCommand::Reply(_) | TermCommand::Zmodem(_) => {}
                     TermCommand::AiTimedOut { marker } => {
                         log.lock()
                             .unwrap_or_else(|p| p.into_inner())

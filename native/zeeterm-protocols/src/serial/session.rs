@@ -6,14 +6,15 @@
 //! - 关闭（用户关标签、后端被丢弃、设备被拔出）：置停止事件（Linux 是 eventfd），两个线程的等待立刻返回，
 //!   线程退出时放掉最后一个 `Arc<CommHandle>`，句柄关闭，COM 口随即可以被重新打开。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use zeeterm_core::model::SerialOptions;
 use zeeterm_core::ssh::FlowGate;
+use zeeterm_core::zmodem::{FeedAction, WorkerDone, ZmodemBridge, ZmodemBridgeEvent, ZmodemConfig};
 use zeeterm_session::{SessionCommand, SessionEvent};
 
 use super::os::{CommHandle, IoEvent, ReadOutcome, WriteOutcome};
@@ -75,6 +76,16 @@ pub(super) fn start(
     // 用户主动关闭 / 对端消失：读线程据此知道要不要报错。
     let closed = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = watch::channel(false);
+    let (zmodem_out_tx, zmodem_out_rx) = tokio_mpsc::channel::<Vec<u8>>(32);
+    let (zmodem_ev_tx, zmodem_ev_rx) = tokio_mpsc::unbounded_channel();
+    let zmodem = Arc::new(Mutex::new(ZmodemBridge::new(
+        ZmodemConfig {
+            esc_ctl: true,
+            ..Default::default()
+        },
+        zmodem_out_tx,
+        zmodem_ev_tx,
+    )));
 
     {
         let comm = Arc::clone(&comm);
@@ -84,10 +95,14 @@ pub(super) fn start(
         let label = label.clone();
         let encoding = options.encoding;
         let done_tx = done_tx.clone();
+        let zmodem = Arc::clone(&zmodem);
         std::thread::Builder::new()
             .name("zeeterm-serial-read".to_owned())
             .spawn(move || {
-                read_loop(&comm, &label, encoding, &out, &closed, &runtime);
+                read_loop(&comm, &label, encoding, &out, &closed, &runtime, &zmodem);
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                bridge.shutdown();
+                drop(bridge);
                 let _ = done_tx.send(true);
                 comm.stop();
                 out.gate.close();
@@ -100,8 +115,21 @@ pub(super) fn start(
             .name("zeeterm-serial-write".to_owned())
             .spawn(move || {
                 write_loop(
-                    &comm, &label, &options, &out, &closed, &runtime, ends, done_rx,
+                    &comm,
+                    &label,
+                    &options,
+                    &out,
+                    &closed,
+                    &runtime,
+                    ends,
+                    done_rx,
+                    &zmodem,
+                    zmodem_out_rx,
+                    zmodem_ev_rx,
                 );
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                bridge.shutdown();
+                drop(bridge);
                 // 停止事件让读线程的等待返回；流控门关掉让它不会卡在等 ack。
                 comm.stop();
                 out.gate.close();
@@ -119,6 +147,7 @@ fn read_loop(
     out: &EventOut,
     closed: &AtomicBool,
     runtime: &Handle,
+    zmodem: &Arc<Mutex<ZmodemBridge>>,
 ) {
     let Ok(event) = IoEvent::new() else {
         out.error(crate::lang::serial_event_failed(label, true));
@@ -134,7 +163,13 @@ fn read_loop(
         match comm.read(&event, &mut buffer) {
             Ok(ReadOutcome::Data(0)) => {}
             Ok(ReadOutcome::Data(count)) => {
-                if !out.data(decoder.decode(&buffer[..count])) {
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                let action = bridge.feed_rx(&buffer[..count]);
+                drop(bridge);
+                if let FeedAction::Pass { bytes, .. } = action
+                    && !bytes.is_empty()
+                    && !out.data(decoder.decode(&bytes))
+                {
                     return;
                 }
             }
@@ -149,6 +184,21 @@ fn read_loop(
     }
 }
 
+enum SerialWriteTurn {
+    Stop,
+    Command(BackendCommand),
+    ZmodemOut(Vec<u8>),
+    ZmodemEvent(ZmodemBridgeEvent),
+    ZmodemDone(Option<WorkerDone>),
+}
+
+async fn wait_zmodem_done(rx: &mut Option<oneshot::Receiver<WorkerDone>>) -> Option<WorkerDone> {
+    match rx {
+        Some(rx) => rx.await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_loop(
     comm: &CommHandle,
@@ -159,6 +209,9 @@ fn write_loop(
     runtime: &Handle,
     ends: BackendEnds,
     mut done: watch::Receiver<bool>,
+    zmodem: &Arc<Mutex<ZmodemBridge>>,
+    mut zmodem_out_rx: tokio_mpsc::Receiver<Vec<u8>>,
+    mut zmodem_ev_rx: tokio_mpsc::UnboundedReceiver<ZmodemBridgeEvent>,
 ) {
     // 串口没有窗口大小这回事，最新尺寸那一路不用。
     let BackendEnds {
@@ -174,17 +227,56 @@ fn write_loop(
     let enter = serial_enter_bytes(options.newline);
     let mut filter = InputFilter::default();
     let mut encoder = TextEncoder::new(options.encoding);
+    let mut leftover_decoder = TextDecoder::new(options.encoding);
     let mut warned_timeout = false;
+    let mut zmodem_done: Option<oneshot::Receiver<WorkerDone>> = None;
     loop {
-        let command = runtime.block_on(async {
+        let turn = runtime.block_on(async {
             tokio::select! {
-                _ = closing.changed() => None,
-                _ = done.changed() => None,
-                command = commands.recv() => command,
+                _ = closing.changed() => SerialWriteTurn::Stop,
+                _ = done.changed() => SerialWriteTurn::Stop,
+                Some(ev) = zmodem_ev_rx.recv() => SerialWriteTurn::ZmodemEvent(ev),
+                Some(bytes) = zmodem_out_rx.recv() => SerialWriteTurn::ZmodemOut(bytes),
+                done_res = wait_zmodem_done(&mut zmodem_done) => {
+                    SerialWriteTurn::ZmodemDone(done_res)
+                }
+                command = commands.recv() => match command {
+                    Some(cmd) => SerialWriteTurn::Command(cmd),
+                    None => SerialWriteTurn::Stop,
+                },
             }
         });
-        match command {
-            Some(BackendCommand::Session(SessionCommand::Write(bytes))) => {
+        match turn {
+            SerialWriteTurn::Stop => break,
+            SerialWriteTurn::ZmodemEvent(ev) => out.zmodem_event(ev),
+            SerialWriteTurn::ZmodemOut(wire) => match comm.write_all(&event, &wire) {
+                Ok(WriteOutcome::Written | WriteOutcome::TimedOut) => {}
+                Ok(WriteOutcome::Stopped) => break,
+                Err(error) => {
+                    if !closed.load(Ordering::Acquire) {
+                        out.error(io_failure_message(label, &error, true));
+                    }
+                    break;
+                }
+            },
+            SerialWriteTurn::ZmodemDone(done_res) => {
+                zmodem_done = None;
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    out.zmodem_event(ev);
+                }
+                if let Some(done_res) = done_res {
+                    let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                    let leftover = bridge.finish_worker(done_res);
+                    drop(bridge);
+                    while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                        out.zmodem_event(ev);
+                    }
+                    if !leftover.is_empty() && !out.data(leftover_decoder.decode(&leftover)) {
+                        break;
+                    }
+                }
+            }
+            SerialWriteTurn::Command(BackendCommand::Session(SessionCommand::Write(bytes))) => {
                 let (send, echo) = filter.prepare(&bytes, enter, options.local_echo);
                 let wire = encoder.encode(&send);
                 match comm.write_all(&event, &wire) {
@@ -211,7 +303,7 @@ fn write_loop(
             }
             // 协议应答：照原样编码写出，不经输入过滤（不转换回车）、不回显。写不出去（超时 / 停止）就丢，
             // 不提示：用户输入那条路径已经会提示。
-            Some(BackendCommand::Reply(bytes)) => {
+            SerialWriteTurn::Command(BackendCommand::Reply(bytes)) => {
                 let wire = encoder.encode(&bytes);
                 match comm.write_all(&event, &wire) {
                     Ok(WriteOutcome::Written | WriteOutcome::TimedOut) => {}
@@ -224,14 +316,24 @@ fn write_loop(
                     }
                 }
             }
-            Some(BackendCommand::Break) => {
+            SerialWriteTurn::Command(BackendCommand::Break) => {
                 if let Err(error) = comm.send_break(BREAK_HOLD) {
                     out.notice(&crate::lang::serial_break_failed(label, &error.to_string()));
                 }
             }
+            SerialWriteTurn::Command(BackendCommand::Zmodem(cmd)) => {
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                let worker = bridge.handle_command(cmd);
+                drop(bridge);
+                if let Some(rx) = worker {
+                    zmodem_done = Some(rx);
+                }
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    out.zmodem_event(ev);
+                }
+            }
             // 串口没有窗口大小；Close 走关闭信号。
-            Some(BackendCommand::Session(_)) => {}
-            None => break,
+            SerialWriteTurn::Command(BackendCommand::Session(_)) => {}
         }
     }
     closed.store(true, Ordering::Release);

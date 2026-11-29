@@ -1,14 +1,19 @@
 use super::*;
 use crate::telnet::codec::{DO, OPT_TTYPE, SB, SE, TTYPE_SEND};
+use zeeterm_core::zmodem::ZmodemBridgeEvent;
 
 struct Fixture {
     session: Session,
     events: std::sync::mpsc::Receiver<SessionEvent>,
+    _zmodem_out: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    _zmodem_ev: tokio::sync::mpsc::UnboundedReceiver<ZmodemBridgeEvent>,
 }
 
 fn fixture() -> Fixture {
     let options = TelnetOptions::default();
     let (events, event_rx) = std::sync::mpsc::channel();
+    let (zmodem_out_tx, zmodem_out_rx) = tokio::sync::mpsc::channel(32);
+    let (zmodem_ev_tx, zmodem_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (negotiator, initial) = Negotiator::new(NegotiatorConfig {
         naws: options.naws,
         terminal_type: options.terminal_type.clone(),
@@ -27,6 +32,14 @@ fn fixture() -> Fixture {
         text_decoder: TextDecoder::new(options.encoding),
         text_encoder: TextEncoder::new(options.encoding),
         autologin: None,
+        zmodem: ZmodemBridge::new(
+            ZmodemConfig {
+                esc_ctl: true,
+                ..Default::default()
+            },
+            zmodem_out_tx,
+            zmodem_ev_tx,
+        ),
         outbox: initial,
         enter: telnet_enter_bytes(options.newline),
         last_write: Instant::now(),
@@ -35,6 +48,8 @@ fn fixture() -> Fixture {
     Fixture {
         session,
         events: event_rx,
+        _zmodem_out: zmodem_out_rx,
+        _zmodem_ev: zmodem_ev_rx,
     }
 }
 
