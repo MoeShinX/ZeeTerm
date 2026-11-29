@@ -286,7 +286,7 @@ impl MainWindow {
                         )
                         .h(px(36.0))
                         .px_4()
-                        .icon(crate::icons::Ico::Download),
+                        .icon(crate::icons::Ico::FileInput),
                     ),
             )
             .child(

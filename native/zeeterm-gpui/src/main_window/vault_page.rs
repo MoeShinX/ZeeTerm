@@ -396,7 +396,7 @@ impl MainWindow {
                                             .ml_auto()
                                             .compact()
                                             .outline()
-                                            .icon(crate::icons::Ico::Download)
+                                            .icon(crate::icons::Ico::FileInput)
                                             .label(crate::i18n::t(VaultMsg::ImportSsh))
                                             .on_click(act(&entity, |this, window, cx| {
                                                 this.open_ssh_import(window, cx)
@@ -511,7 +511,7 @@ impl MainWindow {
                                     .h(px(36.0))
                                     .px_4()
                                     .outline()
-                                    .icon(crate::icons::Ico::Download)
+                                    .icon(crate::icons::Ico::FileInput)
                                     .label(crate::i18n::t(VaultMsg::ImportSsh))
                                     .on_click(act(&entity, |this, window, cx| {
                                         this.open_ssh_import(window, cx)
