@@ -170,7 +170,7 @@ impl HeaderAction {
         match self.kind {
             HeaderKind::NewHost => Icon::new(IconName::Plus),
             HeaderKind::NewGroup => Icon::new(crate::icons::Ico::FolderPlus),
-            HeaderKind::ImportSsh => Icon::new(crate::icons::Ico::Download),
+            HeaderKind::ImportSsh => Icon::new(crate::icons::Ico::FileInput),
         }
     }
 }
@@ -697,7 +697,7 @@ impl MainWindow {
             ))
             .child(icon_button(
                 "tree-collapsed-import-ssh",
-                crate::icons::Ico::Download,
+                crate::icons::Ico::FileInput,
                 t(SidebarMsg::ImportSsh),
                 act(&entity, |this, window, cx| this.open_ssh_import(window, cx)),
             ))
