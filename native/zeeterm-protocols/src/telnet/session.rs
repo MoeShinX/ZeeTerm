@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeeterm_core::model::{LocalEcho, TelnetOptions};
 use zeeterm_core::ssh::FlowGate;
+use zeeterm_core::zmodem::{FeedAction, WorkerDone, ZmodemBridge, ZmodemConfig};
 use zeeterm_session::{SessionCommand, SessionEvent};
 use zeeterm_terminal::Size;
 
@@ -113,6 +114,7 @@ struct Session {
     text_decoder: TextDecoder,
     text_encoder: TextEncoder,
     autologin: Option<AutoLogin>,
+    zmodem: ZmodemBridge,
     outbox: Vec<u8>,
     enter: &'static [u8],
     last_write: Instant,
@@ -140,6 +142,32 @@ impl Session {
         } else {
             self.outbox.extend_from_slice(&escape_iac(&encoded));
         }
+    }
+
+    /// 原始 ZMODEM 字节不经过字符集编码，Telnet 模式下只做 IAC 转义。
+    fn queue_raw_zmodem(&mut self, raw: &[u8]) {
+        if self.raw() {
+            self.outbox.extend_from_slice(raw);
+        } else {
+            self.outbox.extend_from_slice(&escape_iac(raw));
+        }
+    }
+
+    fn emit_visible(&mut self, visible: &[u8]) -> bool {
+        if visible.is_empty() {
+            return true;
+        }
+        let utf8 = self.text_decoder.decode(visible);
+        let reply = match self.autologin.as_mut() {
+            Some(autologin) if autologin.is_active() => {
+                autologin.on_output(&String::from_utf8_lossy(&utf8), Instant::now())
+            }
+            _ => None,
+        };
+        if let Some(reply) = reply {
+            self.queue_text(&reply);
+        }
+        self.out.data(utf8)
     }
 
     fn on_user_write(&mut self, bytes: &[u8]) -> bool {
@@ -180,17 +208,10 @@ impl Session {
         if visible.is_empty() {
             return true;
         }
-        let utf8 = self.text_decoder.decode(&visible);
-        let reply = match self.autologin.as_mut() {
-            Some(autologin) if autologin.is_active() => {
-                autologin.on_output(&String::from_utf8_lossy(&utf8), Instant::now())
-            }
-            _ => None,
-        };
-        if let Some(reply) = reply {
-            self.queue_text(&reply);
+        match self.zmodem.feed_rx(&visible) {
+            FeedAction::Consumed => true,
+            FeedAction::Pass { bytes, .. } => self.emit_visible(&bytes),
         }
-        self.out.data(utf8)
     }
 
     fn on_resize(&mut self, size: Size) {
@@ -206,8 +227,8 @@ impl Session {
             BackendCommand::Session(SessionCommand::Resize(size)) => self.on_resize(size),
             // 协议应答照原样发给远端：不是用户输入（不动自动登录、不转换回车、不本地回显）。
             BackendCommand::Reply(bytes) => self.queue_text(&bytes),
-            // Write 在循环里单独处理（它可能让界面那头断掉），Close 走关闭信号，Break 对 Telnet 无意义。
-            BackendCommand::Session(_) | BackendCommand::Break => {}
+            // Write、Zmodem 在循环里单独处理，Close 走关闭信号，Break 对 Telnet 无意义。
+            BackendCommand::Session(_) | BackendCommand::Break | BackendCommand::Zmodem(_) => {}
         }
     }
 }
@@ -279,6 +300,17 @@ where
             )
         })
         .flatten();
+    let (zmodem_out_tx, mut zmodem_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (zmodem_ev_tx, mut zmodem_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let zmodem = ZmodemBridge::new(
+        ZmodemConfig {
+            esc_ctl: true,
+            ..Default::default()
+        },
+        zmodem_out_tx,
+        zmodem_ev_tx,
+    );
+    let mut zmodem_done: Option<tokio::sync::oneshot::Receiver<WorkerDone>> = None;
     let mut session = Session {
         out,
         decoder: Decoder::default(),
@@ -287,6 +319,7 @@ where
         text_decoder: TextDecoder::new(options.encoding),
         text_encoder: TextEncoder::new(options.encoding),
         autologin,
+        zmodem,
         outbox: if raw { Vec::new() } else { initial },
         enter,
         last_write: Instant::now(),
@@ -301,10 +334,35 @@ where
     loop {
         tokio::select! {
             // 关闭最优先。发送端被丢掉（后端没了）也当作关闭，StreamBackend 的 Drop 会置位。
-            _ = closing.changed() => break,
+            _ = closing.changed() => {
+                session.zmodem.shutdown();
+                break;
+            }
+            Some(ev) = zmodem_ev_rx.recv() => {
+                session.out.zmodem_event(ev);
+            }
+            Some(bytes) = zmodem_out_rx.recv(), if session.outbox.len() < OUTBOX_SOFT_LIMIT => {
+                session.queue_raw_zmodem(&bytes);
+            }
+            done = wait_zmodem_done(&mut zmodem_done) => {
+                zmodem_done = None;
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    session.out.zmodem_event(ev);
+                }
+                if let Some(done) = done {
+                    let leftover = session.zmodem.finish_worker(done);
+                    while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                        session.out.zmodem_event(ev);
+                    }
+                    if !session.emit_visible(&leftover) {
+                        break;
+                    }
+                }
+            }
             written = writer.write(&session.outbox), if !session.outbox.is_empty() => {
                 match written {
                     Ok(0) => {
+                        session.zmodem.shutdown();
                         session.out.error(crate::lang::remote_write_failed(None));
                         break;
                     }
@@ -313,6 +371,7 @@ where
                         session.last_write = Instant::now();
                     }
                     Err(error) => {
+                        session.zmodem.shutdown();
                         session.out.error(crate::lang::remote_write_failed(Some(&error.to_string())));
                         break;
                     }
@@ -320,17 +379,27 @@ where
             }
             outcome = read_when_ready(&mut reader, &session.out.gate, &mut buffer) => {
                 match outcome {
-                    ReadOutcome::GateClosed => break,
+                    ReadOutcome::GateClosed => {
+                        session.zmodem.shutdown();
+                        break;
+                    }
                     ReadOutcome::Read(Ok(0)) => {
+                        session.zmodem.shutdown();
                         session.out.exit();
                         break;
                     }
                     ReadOutcome::Read(Ok(count)) => {
-                        if !session.on_incoming(&buffer[..count]) {
+                        let ok = session.on_incoming(&buffer[..count]);
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            session.out.zmodem_event(ev);
+                        }
+                        if !ok {
+                            session.zmodem.shutdown();
                             break;
                         }
                     }
                     ReadOutcome::Read(Err(error)) => {
+                        session.zmodem.shutdown();
                         session.out.error(crate::lang::remote_read_failed(&error.to_string()));
                         break;
                     }
@@ -339,6 +408,7 @@ where
             // 窗口大小只取最新的一个，不走（可能已满的）命令队列；发送缓冲太大时同样先不收。
             changed = resizes.changed(), if session.outbox.len() < OUTBOX_SOFT_LIMIT => {
                 if changed.is_err() {
+                    session.zmodem.shutdown();
                     break;
                 }
                 let latest = *resizes.borrow_and_update();
@@ -350,11 +420,23 @@ where
                 match command {
                     Some(BackendCommand::Session(SessionCommand::Write(bytes))) => {
                         if !session.on_user_write(&bytes) {
+                            session.zmodem.shutdown();
                             break;
                         }
                     }
+                    Some(BackendCommand::Zmodem(cmd)) => {
+                        if let Some(rx) = session.zmodem.handle_command(cmd) {
+                            zmodem_done = Some(rx);
+                        }
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            session.out.zmodem_event(ev);
+                        }
+                    }
                     Some(other) => session.on_command(other),
-                    None => break,
+                    None => {
+                        session.zmodem.shutdown();
+                        break;
+                    }
                 }
             }
             _ = ticker.tick() => {
@@ -372,6 +454,15 @@ where
     // 收尾：尽量把 FIN 发出去，写端卡住也只等一小会儿；关门让可能在等的读任务立刻醒。
     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, writer.shutdown()).await;
     session.out.gate.close();
+}
+
+async fn wait_zmodem_done(
+    rx: &mut Option<tokio::sync::oneshot::Receiver<WorkerDone>>,
+) -> Option<WorkerDone> {
+    match rx {
+        Some(rx) => rx.await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
