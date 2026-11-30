@@ -230,6 +230,9 @@ mod osc52_tests;
 #[cfg(test)]
 mod resize_tests;
 mod search_ops;
+mod select_scroll;
+#[cfg(test)]
+mod select_scroll_tests;
 mod settings_ops;
 #[cfg(test)]
 mod suggest_flow_tests;
@@ -1981,13 +1984,20 @@ pub struct TerminalWorkspace {
     /// 当前聚焦窗格的选区（绝对行号坐标，随滚动缓冲跟踪原文）。
     selection: Option<Selection>,
     selecting: bool,
-    /// 左键按下的锚点（所属屏幕模式、绝对行号、列号）与起始横坐标；拖出当前格（或在单格内横向拖过约半格）才产生选区。
+    /// 左键按下的锚点（所属屏幕模式、绝对行号、列号）与起始坐标；拖出当前格（或在单格内横向拖过约半格，
+    /// 或拖出文字区上下沿）才产生选区。
     drag_anchor: Option<(bool, u64, usize)>,
+    drag_pane_id: Option<PaneId>,
     drag_start_x: f32,
+    drag_start_pos: Option<::gpui::Point<::gpui::Pixels>>,
+    /// 本次左键按下后指针是否已实际移动过（一旦移动 >= 1px 即置真，哪怕随后又回到按下点）。
+    drag_moved: bool,
     /// 最近一次鼠标按下 / 移动的窗口坐标与可视区格子：拖选建立后，若滚屏期间指针仍停在同一可视区格内
     /// （含 1 像素轻微抖动或重复事件），保留原绝对行号选区端点，只有真正跨格才重算。
     last_drag_pos: Option<::gpui::Point<::gpui::Pixels>>,
     last_drag_cell: Option<(usize, usize)>,
+    /// 拖选到文字区上下沿外时的自动滚动状态与独立余数（不与滚轮 `wheel_remainder` 共用）。
+    select_scroll: select_scroll::SelectScroll,
     cell_width: f32,
     cell_height: f32,
     /// 触控板 / 高精度滚轮累积下来、还不够一整行的滚动量（行）；见 [`take_whole_lines`]。
@@ -2257,9 +2267,13 @@ impl TerminalWorkspace {
             selection: None,
             selecting: false,
             drag_anchor: None,
+            drag_pane_id: None,
             drag_start_x: 0.0,
+            drag_start_pos: None,
+            drag_moved: false,
             last_drag_pos: None,
             last_drag_cell: None,
+            select_scroll: select_scroll::SelectScroll::default(),
             cell_width: 8.0,
             cell_height: 18.0,
             wheel_remainder: 0.0,
@@ -4307,6 +4321,10 @@ impl TerminalWorkspace {
         let single_cell_drag = self.selection.is_none()
             && !crossed_cell
             && (f32::from(position.x) - self.drag_start_x).abs() >= self.cell_width.max(1.0) * 0.45;
+        self.select_scroll.stop();
+        self.drag_pane_id = None;
+        self.drag_start_pos = None;
+        self.drag_moved = false;
         self.last_drag_pos = None;
         self.last_drag_cell = None;
         if let Some(anchor) = self.drag_anchor.take()
@@ -4320,6 +4338,213 @@ impl TerminalWorkspace {
         }
         self.selecting = false;
         self.copy_on_select(cx);
+    }
+
+    /// 返回当前拖选所属窗格的 `(text_top, text_bottom, display_offset, history_size)`；
+    /// 仅针对起选时聚焦的那个窗格，分屏时绝不滚到别的窗格。
+    fn drag_pane_scroll_metrics(&self) -> Option<(f32, f32, usize, usize)> {
+        let drag_pane = self.drag_pane_id?;
+        let tab = self.tabs.active()?;
+        let pane = tab.active();
+        if pane.id != drag_pane {
+            return None;
+        }
+        let geom = self.pane_geom.get(tab.active_pane).copied()?;
+        let rows = pane.snapshot.size.rows;
+        if rows == 0 {
+            return None;
+        }
+        let text_top = geom.top;
+        let text_bottom = geom.top + rows as f32 * self.cell_height.max(1.0);
+        Some((
+            text_top,
+            text_bottom,
+            pane.pump().display_offset(),
+            pane.pump().history_size(),
+        ))
+    }
+
+    /// 指针移动时探查是否应启动 / 保持 / 停止拖选边缘自动滚动。
+    fn probe_select_scroll(
+        &mut self,
+        pointer: ::gpui::Point<::gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting || !pointer_allowed_for_select_scroll(window, pointer) {
+            self.select_scroll.stop();
+            return;
+        }
+        let Some((text_top, text_bottom, display_offset, history_size)) =
+            self.drag_pane_scroll_metrics()
+        else {
+            self.select_scroll.stop();
+            return;
+        };
+        let speed = select_scroll::edge_speed(
+            f32::from(pointer.y),
+            text_top,
+            text_bottom,
+            self.cell_height,
+        );
+        if !select_scroll::can_scroll(speed, display_offset, history_size) {
+            self.select_scroll.stop();
+            return;
+        }
+        if !self.select_scroll.is_active() {
+            self.select_scroll.start(Instant::now());
+            schedule_select_scroll(cx.entity().downgrade(), window);
+        }
+    }
+
+    /// `on_next_frame` 回调入口：校验左键与窗口活性，按实际经过时间推进一帧。
+    fn select_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.select_scroll.is_active() {
+            return false;
+        }
+        let pointer = window.mouse_position();
+        #[cfg(all(windows, not(test)))]
+        {
+            if !primary_mouse_button_down() {
+                // 捕获意外丢失（如弹窗打断）导致收不到 mouse up：立刻收尾并停滚，绝不无限滚下去。
+                self.finish_selection_at(pointer, cx);
+                return false;
+            }
+            if !window.is_window_active() {
+                self.select_scroll.stop();
+                return false;
+            }
+        }
+        #[cfg(not(all(windows, not(test))))]
+        {
+            if !inside_window(window, pointer) {
+                self.select_scroll.stop();
+                return false;
+            }
+        }
+        let dt = self.select_scroll.advance_dt(Instant::now());
+        self.select_scroll_tick(pointer, dt, cx)
+    }
+
+    /// 自动滚动单帧执行体：按当前指针位置和 `dt` 滚动选区所在窗格并同步延伸选区终点。
+    /// 返回 `true` 表示需要继续挂下一帧；单元测试可直接调用。
+    pub(super) fn select_scroll_tick(
+        &mut self,
+        pointer: ::gpui::Point<::gpui::Pixels>,
+        dt_secs: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((text_top, text_bottom, display_offset, history_size)) =
+            self.drag_pane_scroll_metrics()
+        else {
+            self.select_scroll.stop();
+            return false;
+        };
+        let tick = self.select_scroll.plan_tick(
+            self.selecting,
+            f32::from(pointer.y),
+            text_top,
+            text_bottom,
+            self.cell_height,
+            display_offset,
+            history_size,
+            dt_secs,
+        );
+        match tick {
+            select_scroll::Tick::Stop => {
+                self.select_scroll.stop();
+                false
+            }
+            select_scroll::Tick::Scroll { lines, more } => {
+                if lines != 0 {
+                    let drag_pane = self.drag_pane_id;
+                    if let Some(tab) = self.tabs.active_mut() {
+                        let pane = tab.active_mut();
+                        if Some(pane.id) == drag_pane {
+                            pane.pump_mut().scroll(lines);
+                            pane.refresh();
+                        }
+                    }
+                    if let Some(anchor) = self.drag_anchor {
+                        let next = self.compute_drag_selection(anchor, pointer, true);
+                        if next != self.selection {
+                            self.selection = next;
+                        }
+                    }
+                    self.last_drag_pos = Some(pointer);
+                    self.last_drag_cell = Some(self.mouse_cell_at(pointer));
+                    cx.notify();
+                }
+                if !more {
+                    self.select_scroll.stop();
+                }
+                more
+            }
+        }
+    }
+
+    /// 拖选期间的鼠标移动处理（同时由 `pane-area` 与窗口级 Capture 监听调用，保持幂等）。
+    fn on_select_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 丢失 mouse up 时停止扩选与自动滚动，并补做一次松手复制。
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.select_scroll.stop();
+            self.selecting = false;
+            self.drag_anchor = None;
+            self.drag_pane_id = None;
+            self.drag_start_pos = None;
+            self.drag_moved = false;
+            self.last_drag_pos = None;
+            self.last_drag_cell = None;
+            self.copy_on_select(cx);
+            return;
+        }
+        if !self.drag_moved
+            && self.drag_start_pos.is_some_and(|start| {
+                let dx = f32::from(event.position.x) - f32::from(start.x);
+                let dy = f32::from(event.position.y) - f32::from(start.y);
+                dx * dx + dy * dy >= 1.0
+            })
+        {
+            self.drag_moved = true;
+        }
+        let outside_text = self.drag_moved
+            && self
+                .drag_pane_scroll_metrics()
+                .is_some_and(|(top, bottom, _, _)| {
+                    select_scroll::edge_speed(
+                        f32::from(event.position.y),
+                        top,
+                        bottom,
+                        self.cell_height,
+                    ) != 0.0
+                });
+
+        let cur_cell = self.mouse_cell_at(event.position);
+        let crossed_cell = self.last_drag_cell != Some(cur_cell);
+        self.last_drag_pos = Some(event.position);
+
+        // 拖选已经建立时，同一可视区格内的轻微抖动保留原绝对行号端点，避免持续输出滚屏误卷下一行；
+        // 但仍要继续探查自动滚动（例如在第一行/最后一行外移动或回到文字区）。
+        let should_update_selection = crossed_cell || self.selection.is_none();
+        if crossed_cell {
+            self.last_drag_cell = Some(cur_cell);
+        }
+        if should_update_selection && let Some(anchor) = self.drag_anchor {
+            let next =
+                self.compute_drag_selection(anchor, event.position, crossed_cell || outside_text);
+            if next != self.selection {
+                self.selection = next;
+                cx.notify();
+            }
+        }
+        if self.drag_moved || self.select_scroll.is_active() {
+            self.probe_select_scroll(event.position, window, cx);
+        }
     }
 
     /// 上报坐标按聚焦窗格的网格换算；超出范围钳到边缘，避免窗口边距丢掉事件。
@@ -4376,6 +4601,14 @@ impl TerminalWorkspace {
         {
             tab.active_pane = pane;
             self.selection = None;
+            self.selecting = false;
+            self.drag_anchor = None;
+            self.drag_pane_id = None;
+            self.drag_start_pos = None;
+            self.drag_moved = false;
+            self.last_drag_pos = None;
+            self.last_drag_cell = None;
+            self.select_scroll.stop();
             self.hover_link = None;
         }
     }
@@ -4484,6 +4717,7 @@ impl TerminalWorkspace {
             let Some(line) = pane.snapshot.rows.get(row) else {
                 return;
             };
+            let pane_id = pane.id;
             let alt_screen = pane.snapshot.alt_screen;
             let top = pane.snapshot.top_abs_line;
             match crate::selection::press_action(line, col, event.click_count) {
@@ -4496,16 +4730,24 @@ impl TerminalWorkspace {
                     });
                     self.selecting = false;
                     self.drag_anchor = None;
+                    self.drag_pane_id = None;
+                    self.drag_start_pos = None;
+                    self.drag_moved = false;
                     self.last_drag_pos = None;
                     self.last_drag_cell = None;
+                    self.select_scroll.stop();
                     self.copy_on_select(cx);
                 }
                 crate::selection::PressAction::Anchor => {
                     self.selection = None;
                     self.drag_anchor = Some((alt_screen, top + row as u64, col));
+                    self.drag_pane_id = Some(pane_id);
                     self.drag_start_x = f32::from(event.position.x);
+                    self.drag_start_pos = Some(event.position);
+                    self.drag_moved = false;
                     self.last_drag_pos = Some(event.position);
                     self.last_drag_cell = Some((row, col));
+                    self.select_scroll.stop();
                     self.selecting = true;
                 }
             }
@@ -4516,7 +4758,7 @@ impl TerminalWorkspace {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.dragging_split.is_some() {
@@ -4530,34 +4772,7 @@ impl TerminalWorkspace {
             return;
         }
         if self.selecting {
-            // 丢失 mouse up 时停止扩选，并补做一次松手复制。
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.selecting = false;
-                self.drag_anchor = None;
-                self.last_drag_pos = None;
-                self.last_drag_cell = None;
-                self.copy_on_select(cx);
-                return;
-            }
-            let cur_cell = self.mouse_cell_at(event.position);
-            let crossed_cell = self.last_drag_cell != Some(cur_cell);
-            self.last_drag_pos = Some(event.position);
-            // 拖选已经建立时，同一可视区格内的轻微抖动（如 1px 移动或重复事件）保留原绝对行号端点，
-            // 避免持续输出滚屏后误把下一行卷进选区；真正跨到新格才重算终点。
-            if !crossed_cell && self.selection.is_some() {
-                return;
-            }
-            if crossed_cell {
-                self.last_drag_cell = Some(cur_cell);
-            }
-            // 拖选只按跨格（或单格内达到 0.45 格阈值）才更新并重绘，松手才写剪贴板。
-            if let Some(anchor) = self.drag_anchor {
-                let next = self.compute_drag_selection(anchor, event.position, crossed_cell);
-                if next != self.selection {
-                    self.selection = next;
-                    cx.notify();
-                }
-            }
+            self.on_select_mouse_move(event, window, cx);
             return;
         }
 
@@ -4620,6 +4835,10 @@ impl TerminalWorkspace {
             self.finish_selection_at(event.position, cx);
         } else {
             self.selecting = false;
+            self.drag_pane_id = None;
+            self.drag_start_pos = None;
+            self.drag_moved = false;
+            self.select_scroll.stop();
         }
         if self.dragging_split.take().is_some() {
             // 松手：下一帧窗格按最终尺寸重排并上报（拖的过程中没有重排）。
@@ -5791,10 +6010,14 @@ impl TerminalWorkspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(
+                    .child({
+                        let selecting_now = self.selecting;
+                        let select_entity = cx.entity();
                         canvas(
                             |_, _, _| {},
-                            // 终端聚焦时把它登记成文字输入目标：输入法的提交 / 预编辑才到得了这里。
+                            // 终端聚焦时把它登记成文字输入目标：输入法的提交 / 预编辑才到得了这里；
+                            // 拖选进行中时同步在窗口层挂 Capture 鼠标监听（不限于悬停在终端上），
+                            // 让指针快速甩到标签栏/侧栏/窗口外时主窗口和独立终端窗口都能收到移动与松手。
                             move |bounds, _, window, cx| {
                                 if ime_input {
                                     ime_ops::register(
@@ -5805,11 +6028,44 @@ impl TerminalWorkspace {
                                         cx,
                                     );
                                 }
+                                if selecting_now {
+                                    let move_entity = select_entity.clone();
+                                    window.on_mouse_event(
+                                        move |event: &MouseMoveEvent, phase, window, cx| {
+                                            if phase == ::gpui::DispatchPhase::Capture {
+                                                move_entity.update(cx, |this, cx| {
+                                                    if this.selecting {
+                                                        this.on_select_mouse_move(
+                                                            event, window, cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        },
+                                    );
+                                    let up_entity = select_entity.clone();
+                                    window.on_mouse_event(
+                                        move |event: &MouseUpEvent, phase, _window, cx| {
+                                            if phase == ::gpui::DispatchPhase::Capture
+                                                && event.button == MouseButton::Left
+                                            {
+                                                up_entity.update(cx, |this, cx| {
+                                                    if this.selecting {
+                                                        this.finish_selection_at(
+                                                            event.position,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
                             },
                         )
                         .absolute()
-                        .size_full(),
-                    )
+                        .size_full()
+                    })
                     .child(
                         div()
                             .id("pane-area")
@@ -5849,6 +6105,53 @@ impl TerminalWorkspace {
                     }),
             )
             .into_any_element()
+    }
+}
+
+/// 拖选边缘自动滚动的下一帧调度；只在 `select_scroll_frame` 返回 `true` 时续挂，不常驻。
+fn schedule_select_scroll(weak: ::gpui::WeakEntity<TerminalWorkspace>, window: &mut Window) {
+    window.on_next_frame(move |window, cx: &mut ::gpui::App| {
+        let more = weak
+            .update(cx, |this, cx| this.select_scroll_frame(window, cx))
+            .unwrap_or(false);
+        if more {
+            schedule_select_scroll(weak, window);
+        }
+    });
+}
+
+/// 指针是否落在当前窗口视口内（非 Windows 平台或测试环境里用作越界保护）。
+#[cfg(not(all(windows, not(test))))]
+fn inside_window(window: &Window, pointer: ::gpui::Point<Pixels>) -> bool {
+    let size = window.viewport_size();
+    pointer.x >= ::gpui::px(0.0)
+        && pointer.y >= ::gpui::px(0.0)
+        && pointer.x <= size.width
+        && pointer.y <= size.height
+}
+
+/// Windows 平台读取主鼠标键（尊重左右手按键互换设置）是否仍处于物理按下状态。
+///
+/// gpui 的 `Window` 未暴露按键实时状态；Windows 下 `SetCapture` 让我们在窗口外（包括最大化时拖到
+/// 任务栏）也能继续收到坐标和松手事件，但若捕获被系统打断而丢了 mouse up，用这个检查在下一帧立刻停滚。
+#[cfg(all(windows, not(test)))]
+fn primary_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+    unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
+}
+
+fn pointer_allowed_for_select_scroll(window: &Window, pointer: ::gpui::Point<Pixels>) -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        let _ = pointer;
+        window.is_window_active() && primary_mouse_button_down()
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        inside_window(window, pointer)
     }
 }
 
