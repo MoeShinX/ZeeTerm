@@ -223,6 +223,7 @@ pub(super) fn modal_name(this: &MainWindow) -> &'static str {
         Some(Modal::AppLock(_)) => "app_lock",
         Some(Modal::SshImport(_)) => "ssh_import",
         Some(Modal::HostCsvImport(_)) => "host_csv_import",
+        Some(Modal::QuickJsonImport(_)) => "quick_json_import",
         Some(Modal::CommandPalette(_)) => "command_palette",
     }
 }

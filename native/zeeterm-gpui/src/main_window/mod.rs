@@ -159,6 +159,8 @@ mod quick_expand;
 #[cfg(test)]
 #[cfg(debug_assertions)]
 mod quick_expand_tests;
+mod quick_json_text;
+mod quick_json_ui;
 mod quick_panel;
 mod recovery_ui;
 mod reveal_ui;

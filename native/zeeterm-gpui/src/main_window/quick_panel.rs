@@ -10,8 +10,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use ::gpui::{Entity, ScrollHandle, SharedString, Window, canvas, px};
+use ::gpui::{ClickEvent, Entity, ScrollHandle, SharedString, Window, canvas, px};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,6 +28,7 @@ use super::widgets::{
 };
 use crate::app_theme::Tokens;
 use crate::i18n::{Msg, t};
+use crate::menu_kit;
 use crate::typography::{Role, Typo as _};
 
 type RowAction = Box<dyn Fn(&mut Window, &mut App)>;
@@ -70,6 +73,10 @@ enum QuickPanelMsg {
     Cancel,
     Save,
     DefaultColor,
+    ImportExport,
+    ImportJson,
+    ExportJson,
+    ExportTemplate,
 }
 
 impl Msg for QuickPanelMsg {
@@ -111,6 +118,10 @@ impl Msg for QuickPanelMsg {
             Self::Cancel => "取消",
             Self::Save => "保存",
             Self::DefaultColor => "默认",
+            Self::ImportExport => "导入 / 导出",
+            Self::ImportJson => "导入…",
+            Self::ExportJson => "导出…",
+            Self::ExportTemplate => "导出样板…",
         }
     }
 
@@ -154,6 +165,10 @@ impl Msg for QuickPanelMsg {
             Self::Cancel => "Cancel",
             Self::Save => "Save",
             Self::DefaultColor => "Default",
+            Self::ImportExport => "Import / Export",
+            Self::ImportJson => "Import…",
+            Self::ExportJson => "Export…",
+            Self::ExportTemplate => "Export Template…",
         }
     }
 }
@@ -737,11 +752,70 @@ impl MainWindow {
             })
             .children(rows);
 
+        let io_menu = {
+            let io_tokens = *tokens;
+            let io_entity = entity.clone();
+            Button::new("quick-import-export")
+                .outline()
+                .compact()
+                .label(t(QuickPanelMsg::ImportExport))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _window, _cx| {
+                    let (e_imp, e_exp, e_tpl) =
+                        (io_entity.clone(), io_entity.clone(), io_entity.clone());
+                    menu.min_w(px(160.0))
+                        .item(
+                            menu_kit::row(
+                                &io_tokens,
+                                t(QuickPanelMsg::ImportJson),
+                                crate::icons::Ico::FileInput,
+                            )
+                            .on_click(
+                                move |_: &ClickEvent, window, cx| {
+                                    e_imp.update(cx, |this, cx| {
+                                        this.open_quick_json_import(window, cx)
+                                    });
+                                },
+                            ),
+                        )
+                        .item(
+                            menu_kit::row(
+                                &io_tokens,
+                                t(QuickPanelMsg::ExportJson),
+                                crate::icons::Ico::Download,
+                            )
+                            .on_click(
+                                move |_: &ClickEvent, window, cx| {
+                                    e_exp.update(cx, |this, cx| {
+                                        this.export_quick_json_prompt(window, cx)
+                                    });
+                                },
+                            ),
+                        )
+                        .item(
+                            menu_kit::row(
+                                &io_tokens,
+                                t(QuickPanelMsg::ExportTemplate),
+                                crate::icons::Ico::FileCode,
+                            )
+                            .on_click(
+                                move |_: &ClickEvent, window, cx| {
+                                    e_tpl.update(cx, |this, cx| {
+                                        this.export_quick_json_template_prompt(window, cx)
+                                    });
+                                },
+                            ),
+                        )
+                })
+                .into_any_element()
+        };
+
         PanelContent {
             title: t(QuickPanelMsg::PanelTitle).into(),
             subtitle: Some(format!("{}{}", commands.len(), t(QuickPanelMsg::CountSuffix)).into()),
             back: None,
             actions: vec![
+                io_menu,
                 text_button(
                     "quick-new",
                     t(QuickPanelMsg::NewCommand),
