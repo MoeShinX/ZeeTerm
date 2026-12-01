@@ -831,6 +831,11 @@ impl TerminalModel {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// DECSET 1007：备用屏且远端没开鼠标上报时，是否允许把滚轮换成上 / 下方向键（默认开）。
+    pub fn alternate_scroll(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
     /// 在屏幕 + 回滚缓冲里找 `query`（按字面量，不是正则），结果按位置从旧到新排。
     /// 跨软换行的命中也能找到；备用屏幕上只搜得到备用屏幕的内容（主屏幕的回滚此时不在网格里）。
     /// 命中数封顶 [`MAX_SEARCH_MATCHES`]。空查询没有命中。
@@ -2287,6 +2292,26 @@ mod tests {
         term.feed(b"\x1b[5n");
         term.reset_for_new_session();
         assert!(term.take_replies().is_empty());
+    }
+
+    #[test]
+    fn alternate_scroll_defaults_on_toggles_with_decset_1007_and_restores_on_reset() {
+        let mut term = model(5, 30, 100);
+        assert!(term.alternate_scroll(), "alacritty 默认开启 DECSET 1007");
+
+        term.feed(b"\x1b[?1007l");
+        assert!(!term.alternate_scroll(), "DECRST 1007 关闭");
+
+        term.feed(b"\x1b[?1007h");
+        assert!(term.alternate_scroll(), "DECSET 1007 重新开启");
+
+        term.feed(b"\x1b[?1007l");
+        assert!(!term.alternate_scroll());
+        term.reset_for_new_session();
+        assert!(
+            term.alternate_scroll(),
+            "新会话复位后 DECSET 1007 回到默认开启"
+        );
     }
 
     /// 离线压力：100 MiB 确定性输出，验证解析不阻塞、回滚有界。
