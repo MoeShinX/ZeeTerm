@@ -7,6 +7,7 @@ pub mod ai;
 pub mod app_lock;
 pub mod error;
 pub mod external_url;
+pub mod host_csv;
 pub mod model;
 pub mod pathnorm;
 pub mod process_util;

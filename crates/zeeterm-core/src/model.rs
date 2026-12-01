@@ -11,6 +11,21 @@ pub const DEFAULT_SSH_PORT: u16 = 22;
 /// `Debug` 里代替密码 / 口令的占位（R-8 第 11 节：带 secret 的请求类型不能把明文打进日志）。
 const SECRET_PLACEHOLDER: &str = "***";
 
+/// 去掉首尾空白；`[2001:db8::1]` 这种带方括号的 IPv6 写成裸地址。
+pub fn normalize_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let inner = inner.trim();
+        if inner.contains(':') {
+            return inner.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// 快速连接串解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickTarget {

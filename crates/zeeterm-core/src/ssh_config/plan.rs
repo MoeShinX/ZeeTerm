@@ -47,6 +47,23 @@ pub struct ImportRow {
     pub notes: Vec<HostNote>,
 }
 
+/// 现有主机里是否已有同协议、地址、端口、用户名的记录（SSH 配置导入和 CSV 导入共用）。
+pub(crate) fn host_exists(
+    existing: &[Host],
+    protocol: Protocol,
+    address: &str,
+    port: u16,
+    username: &str,
+) -> bool {
+    let target = crate::model::normalize_address(address);
+    existing.iter().any(|host| {
+        host.protocol.protocol == protocol
+            && host.port == port
+            && host.username == username
+            && crate::model::normalize_address(&host.host).eq_ignore_ascii_case(&target)
+    })
+}
+
 /// 把解析结果整理成预览行，并标出和现有主机重复的。
 pub fn build_rows(parsed: &ParsedConfig, ctx: &ImportContext<'_>) -> Vec<ImportRow> {
     let fallback = {
@@ -67,12 +84,13 @@ pub fn build_rows(parsed: &ParsedConfig, ctx: &ImportContext<'_>) -> Vec<ImportR
                 .map(str::trim)
                 .filter(|user| !user.is_empty());
             let username = written.unwrap_or(fallback).to_owned();
-            let exists = ctx.hosts.iter().any(|existing| {
-                existing.protocol.protocol == Protocol::Ssh
-                    && existing.port == host.port
-                    && existing.username == username
-                    && existing.host.trim().eq_ignore_ascii_case(&host.address)
-            });
+            let exists = host_exists(
+                ctx.hosts,
+                Protocol::Ssh,
+                &host.address,
+                host.port,
+                &username,
+            );
             ImportRow {
                 alias: host.alias.clone(),
                 address: host.address.clone(),
@@ -181,19 +199,43 @@ enum Hop {
     Unknown(String),
 }
 
-pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_>) -> ImportPlan {
-    let count = rows.len();
+/// 跳板机链规划的输入项（SSH 配置导入和主机 CSV 导入共用）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpInput<'a> {
+    pub name: &'a str,
+    /// 能不能被别的主机当作跳板机引用（SSH 主机且本身合法的才行）。
+    pub eligible_as_jump: bool,
+    pub proxy_jump: &'a ProxyJump,
+}
+
+/// 跳板机链规划的输出：每行的跳板目标、提示，以及按依赖排好的创建顺序。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JumpPlan {
+    pub jumps: Vec<JumpTarget>,
+    pub notes: Vec<Vec<PlanNote>>,
+    pub order: Vec<usize>,
+}
+
+/// 跳板机解析、多级串联、去环、限深和拓扑排序（SSH 配置导入和主机 CSV 导入共用）。
+pub(crate) fn plan_jumps(
+    items: &[JumpInput<'_>],
+    selected: &[bool],
+    existing_hosts: &[Host],
+) -> JumpPlan {
+    let count = items.len();
     let is_selected = |index: usize| selected.get(index).copied().unwrap_or(false);
 
-    let by_alias: HashMap<&str, usize> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (row.alias.as_str(), index))
-        .collect();
+    // 同名行出现多次时保留第一个合法 SSH 行，结果稳定。
+    let mut by_alias: HashMap<&str, usize> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.eligible_as_jump && !item.name.is_empty() {
+            by_alias.entry(item.name).or_insert(index);
+        }
+    }
     // 同名的现有 SSH 主机（跳板机必须是 SSH）：重名时取 id 最小的，结果稳定。
     let mut existing_by_id: HashMap<i64, &Host> = HashMap::new();
     let mut existing_by_name: HashMap<&str, &Host> = HashMap::new();
-    for host in ctx.hosts {
+    for host in existing_hosts {
         existing_by_id.insert(host.id, host);
         if host.protocol.protocol != Protocol::Ssh {
             continue;
@@ -205,7 +247,7 @@ pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_
     }
     let name_of = |target: Ref| -> String {
         match target {
-            Ref::Row(index) => rows[index].alias.clone(),
+            Ref::Row(index) => items[index].name.to_owned(),
             Ref::Existing(id) => existing_by_id
                 .get(&id)
                 .map(|host| host.name.clone())
@@ -234,8 +276,8 @@ pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_
     let mut chains: Vec<Option<Vec<Hop>>> = vec![None; count];
 
     // 第一步：每一行自己的 ProxyJump 取最后一跳。
-    for (index, row) in rows.iter().enumerate() {
-        match &row.proxy_jump {
+    for (index, item) in items.iter().enumerate() {
+        match item.proxy_jump {
             ProxyJump::Unset => {}
             ProxyJump::Disabled => notes[index].push(PlanNote::JumpDisabled),
             ProxyJump::Hops(hops) => {
@@ -340,14 +382,45 @@ pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_
         }
     }
 
-    // 凭据：同一路径只建一条，已有同路径的私钥文件凭据直接复用，重名加后缀。
-    let mut used_names: HashSet<String> = ctx
-        .identities
+    let jumps = (0..count)
+        .map(|index| match jump_of[index] {
+            None => JumpTarget::None,
+            Some(Ref::Row(row)) => JumpTarget::Row(row),
+            Some(Ref::Existing(id)) => JumpTarget::Existing {
+                id,
+                name: name_of(Ref::Existing(id)),
+            },
+        })
+        .collect();
+    JumpPlan {
+        jumps,
+        notes,
+        order,
+    }
+}
+
+/// 私钥文件凭据复用规划的输出（SSH 配置导入和主机 CSV 导入共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyIdentityPlan {
+    pub auth: Vec<PlanAuth>,
+    pub identities: Vec<NewIdentity>,
+}
+
+/// 为勾选了且使用私钥文件的行规划凭据复用与新建：同路径已有 `KeyFile` 凭据复用，
+/// 本次多行共用同路径只建一条，凭据名重名加 ` (2)` 后缀。
+pub(crate) fn plan_key_identities(
+    key_paths: &[Option<&str>],
+    selected: &[bool],
+    existing_identities: &[Identity],
+) -> KeyIdentityPlan {
+    let count = key_paths.len();
+    let is_selected = |index: usize| selected.get(index).copied().unwrap_or(false);
+
+    let mut used_names: HashSet<String> = existing_identities
         .iter()
         .map(|identity| identity.name.to_lowercase())
         .collect();
-    let existing_keys: HashMap<String, i64> = ctx
-        .identities
+    let existing_keys: HashMap<String, i64> = existing_identities
         .iter()
         .filter(|identity| identity.kind == IdentityKind::KeyFile)
         .filter_map(|identity| {
@@ -358,9 +431,9 @@ pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_
     let mut identities: Vec<NewIdentity> = Vec::new();
     let mut planned_keys: HashMap<String, usize> = HashMap::new();
     let mut auth: Vec<PlanAuth> = vec![PlanAuth::Password; count];
-    // 只为勾选了的行算：没勾选的行不会落库，预览里显示认证方式看 `ImportRow::key_path` 就够了。
-    for index in 0..count {
-        let Some(path) = rows[index].key_path.as_ref().filter(|_| is_selected(index)) else {
+
+    for (index, key_path) in key_paths.iter().enumerate() {
+        let Some(path) = key_path.filter(|_| is_selected(index)) else {
             continue;
         };
         let key = path_key(Path::new(path));
@@ -372,31 +445,41 @@ pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_
             let name = unique_name(&key_display_name(path), &mut used_names);
             identities.push(NewIdentity {
                 name,
-                path: path.clone(),
+                path: path.to_owned(),
             });
             planned_keys.insert(key, identities.len() - 1);
             PlanAuth::NewKey(identities.len() - 1)
         };
     }
 
-    let plans = (0..count)
+    KeyIdentityPlan { auth, identities }
+}
+
+pub fn plan_import(rows: &[ImportRow], selected: &[bool], ctx: &ImportContext<'_>) -> ImportPlan {
+    let jump_inputs: Vec<JumpInput<'_>> = rows
+        .iter()
+        .map(|row| JumpInput {
+            name: &row.alias,
+            eligible_as_jump: true,
+            proxy_jump: &row.proxy_jump,
+        })
+        .collect();
+    let jump_plan = plan_jumps(&jump_inputs, selected, ctx.hosts);
+
+    let key_paths: Vec<Option<&str>> = rows.iter().map(|row| row.key_path.as_deref()).collect();
+    let key_plan = plan_key_identities(&key_paths, selected, ctx.identities);
+
+    let plans = (0..rows.len())
         .map(|index| RowPlan {
-            jump: match jump_of[index] {
-                None => JumpTarget::None,
-                Some(Ref::Row(row)) => JumpTarget::Row(row),
-                Some(Ref::Existing(id)) => JumpTarget::Existing {
-                    id,
-                    name: name_of(Ref::Existing(id)),
-                },
-            },
-            auth: auth[index].clone(),
-            notes: notes[index].clone(),
+            jump: jump_plan.jumps[index].clone(),
+            auth: key_plan.auth[index].clone(),
+            notes: jump_plan.notes[index].clone(),
         })
         .collect();
     ImportPlan {
         rows: plans,
-        order,
-        identities,
+        order: jump_plan.order,
+        identities: key_plan.identities,
     }
 }
 

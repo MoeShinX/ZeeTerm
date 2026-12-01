@@ -326,7 +326,7 @@ pub(super) fn display_file(path: &Path, ssh_dir: &Path) -> String {
 }
 
 /// 比较两个路径是不是同一个文件用的键：只做词法整理（`.`、`..`），不碰文件系统；Windows 上不分大小写。
-pub(super) fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
         match component {

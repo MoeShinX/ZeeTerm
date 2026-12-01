@@ -12,8 +12,8 @@
 //! 由界面按语言生成。
 
 mod apply;
-mod load;
-mod plan;
+pub(crate) mod load;
+pub(crate) mod plan;
 mod resolve;
 mod syntax;
 
