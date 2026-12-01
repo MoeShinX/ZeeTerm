@@ -1,11 +1,13 @@
 //! 主机 CSV 预览行与导入计划：纯函数，跳板机链、私钥凭据复用与去重直接复用 `ssh_config::plan`。
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::model::{
     normalize_address, AuthMethod, Host, Identity, Protocol, Proxy, ProxyMode, DEFAULT_SSH_PORT,
     DEFAULT_TELNET_PORT,
 };
+use crate::ssh_config::load::join_native;
 use crate::ssh_config::plan::{host_exists, plan_jumps, plan_key_identities, JumpInput};
 use crate::ssh_config::{JumpTarget, PlanAuth, PlanNote, ProxyJump};
 
@@ -57,6 +59,8 @@ pub struct CsvImportContext<'a> {
     pub hosts: &'a [Host],
     pub identities: &'a [Identity],
     pub proxies: &'a [Proxy],
+    /// 用户目录：`KeyPath` 开头的 `~` 按它展开（连接时私钥路径原样读文件，不展开）；拿不到就原样保留。
+    pub home: Option<&'a Path>,
 }
 
 /// 单行校验错误（有错的行不能勾选导入，错误列表里永不含密码或口令）。
@@ -232,7 +236,7 @@ fn build_one(raw: &RawCsvRow, ctx: &CsvImportContext<'_>) -> CsvRow {
         errors.push(CsvRowError::MissingUsername);
     }
 
-    let key_path_trimmed = raw.key_path.trim().to_owned();
+    let key_path_trimmed = expand_home(raw.key_path.trim(), ctx.home);
     let auth_trimmed = raw.auth.trim();
     let auth_method = match auth_trimmed.to_ascii_lowercase().as_str() {
         "" => {
@@ -434,6 +438,21 @@ pub fn plan_import(
         rows: row_plans,
         order: jump_plan.order,
         key_identities,
+    }
+}
+
+/// `~`、`~/…`、`~\…` 展开成用户目录下的路径（同 SSH 配置导入的 `IdentityFile`）；其余原样。
+fn expand_home(raw: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return raw.to_owned();
+    };
+    match raw
+        .strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\"))
+        .or_else(|| (raw == "~").then_some(""))
+    {
+        Some(rest) => join_native(home, rest).to_string_lossy().into_owned(),
+        None => raw.to_owned(),
     }
 }
 

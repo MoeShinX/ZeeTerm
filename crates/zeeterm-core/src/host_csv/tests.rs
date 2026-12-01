@@ -20,6 +20,7 @@ fn ctx<'a>(
         hosts,
         identities,
         proxies,
+        home: None,
     }
 }
 
@@ -244,6 +245,33 @@ fn splits_group_paths_infers_auth_and_deduplicates_tags() {
     assert!(!rows[2].legacy_algorithms);
 }
 
+#[test]
+fn expands_tilde_in_key_path_with_home_and_keeps_others() {
+    let csv = concat!(
+        "Label,Hostname,Username,KeyPath\n",
+        "slash,192.0.2.1,root,~/.ssh/id_ed25519\n",
+        "backslash,192.0.2.2,root,~\\.ssh\\id_rsa\n",
+        "absolute,192.0.2.3,root,/keys/id_ed25519\n",
+        "not-home,192.0.2.4,root,~other/key\n",
+    );
+    let parsed = parse_csv(csv).expect("解析");
+    let home = std::path::Path::new("/home/tester");
+    let context = CsvImportContext {
+        home: Some(home),
+        ..ctx(&[], &[], &[])
+    };
+    let rows = build_rows(&parsed, &context);
+    let path_of =
+        |index: usize| std::path::PathBuf::from(rows[index].key_path.clone().expect("有私钥路径"));
+    assert_eq!(path_of(0), home.join(".ssh").join("id_ed25519"));
+    assert_eq!(path_of(1), home.join(".ssh").join("id_rsa"));
+    assert_eq!(rows[2].key_path.as_deref(), Some("/keys/id_ed25519"));
+    assert_eq!(rows[3].key_path.as_deref(), Some("~other/key"));
+
+    // 拿不到用户目录时原样保留，不猜
+    let rows = build_rows(&parsed, &ctx(&[], &[], &[]));
+    assert_eq!(rows[0].key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+}
 #[test]
 fn reuses_existing_key_identity_without_overwriting_passphrase_and_notes_it() {
     let identities = vec![sample_key_identity(7, "my-key", "/keys/id_ed25519")];

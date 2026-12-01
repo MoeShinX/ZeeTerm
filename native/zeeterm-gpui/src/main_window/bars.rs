@@ -400,13 +400,24 @@ impl MainWindow {
         );
     }
 
+    /// 返回是否写成功；失败时已经弹了原因。
     pub(crate) fn save_quick_commands(
         &mut self,
         list: &[QuickCommand],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        self.write_setting(|db| bar_settings::write_commands(db, list), window, cx);
+    ) -> bool {
+        let mut saved = false;
+        self.write_setting(
+            |db| {
+                let result = bar_settings::write_commands(db, list);
+                saved = result.is_ok();
+                result
+            },
+            window,
+            cx,
+        );
+        saved
     }
 
     // ---- 发送 ----
