@@ -305,7 +305,7 @@ impl Loader<'_> {
 }
 
 /// 把 `rest`（用 `/` 或 `\` 分隔都行）一段一段接到 `base` 后面，得到当前平台的写法。
-pub(super) fn join_native(base: &Path, rest: &str) -> PathBuf {
+pub(crate) fn join_native(base: &Path, rest: &str) -> PathBuf {
     let mut path = base.to_path_buf();
     for part in rest.split(['/', '\\']).filter(|part| !part.is_empty()) {
         path.push(part);

@@ -3,7 +3,6 @@
 //! 解析、校验、合并去重、替换和上限检查都在 `zeeterm_core::quick_commands`；
 //! 这里负责选文件、预览、合并/替换切换（替换带二次确认）以及调用 `save_quick_commands` 落库。
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ::gpui::{AnyElement, PathPromptOptions, SharedString, px};
@@ -193,8 +192,8 @@ impl MainWindow {
         if plan.limit_error.is_some() {
             return;
         }
-        // 合并模式没有可导入项时不写库；替换模式也不允许用 0 条静默清空（除非明确有合法条目）。
-        if plan.to_import == 0 && mode == QuickImportMode::Merge {
+        // 没有可导入的条目就不写库：替换模式下这等于把现有快捷命令全清掉（还会同步到别的电脑）。
+        if plan.to_import == 0 {
             return;
         }
         if mode == QuickImportMode::Replace {
@@ -214,9 +213,12 @@ impl MainWindow {
         let imported_count = plan.to_import;
         let next = from_records(plan.records);
         self.modal = None;
-        self.save_quick_commands(&next, window, cx);
+        let saved = self.save_quick_commands(&next, window, cx);
         self.focus_content(window, cx);
-        self.notice(&imported_toast(mode, imported_count), window, cx);
+        // 保存失败时 `save_quick_commands` 已经提示了原因，不能再用「导入成功」盖掉它。
+        if saved {
+            self.notice(&imported_toast(mode, imported_count), window, cx);
+        }
         cx.notify();
     }
 
@@ -357,12 +359,7 @@ impl MainWindow {
         tokens: &Tokens,
         entity: &Entity<Self>,
     ) -> AnyElement {
-        let existing_cmds = &self.bar_settings().commands;
         let plan = self.quick_json_plan(parsed, dialog.mode);
-        let existing_keys: HashSet<(&str, &str, Option<&str>)> = existing_cmds
-            .iter()
-            .map(|c| (c.name.as_str(), c.command.as_str(), c.group.as_deref()))
-            .collect();
 
         let source = source_line(&display_path(&dialog.path, &dialog.home));
         let mode_picker = {
@@ -441,12 +438,7 @@ impl MainWindow {
         }
 
         for (idx, entry) in parsed.valid.iter().enumerate() {
-            let is_dup = dialog.mode == QuickImportMode::Merge
-                && existing_keys.contains(&(
-                    entry.item.name.as_str(),
-                    entry.item.command.as_str(),
-                    entry.item.group.as_deref(),
-                ));
+            let is_dup = plan.duplicates.get(idx).copied().unwrap_or(false);
             let first_line = entry
                 .item
                 .command
@@ -553,8 +545,7 @@ impl MainWindow {
             );
         }
 
-        let blocked = plan.limit_error.is_some()
-            || (dialog.mode == QuickImportMode::Merge && plan.to_import == 0);
+        let blocked = plan.limit_error.is_some() || plan.to_import == 0;
         let (btn_label, btn_look) = match dialog.mode {
             QuickImportMode::Merge => (t(QuickJsonMsg::ImportMergeBtn), ButtonLook::Primary),
             QuickImportMode::Replace if dialog.replace_armed => {
@@ -605,7 +596,7 @@ impl MainWindow {
                 |d| {
                     d.child(error_note(
                         SharedString::from(replace_confirm_warning(
-                            existing_cmds.len(),
+                            self.bar_settings().commands.len(),
                             plan.to_import,
                         )),
                         tokens.danger,

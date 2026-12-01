@@ -168,8 +168,10 @@ pub struct QuickImportPlan {
     pub mode: QuickImportMode,
     /// 这次实际会导入的新条数。
     pub to_import: usize,
-    /// 合并模式下因与现有列表重复而跳过的条数。
+    /// 因重复而跳过的条数：合并时和现有列表重复的，以及文件里和前面某条重复的。
     pub skipped_duplicates: usize,
+    /// 和 `ParsedQuickCommands::valid` 一一对应：这一条是否因重复被跳过（预览打标记用）。
+    pub duplicates: Vec<bool>,
     /// 文件中不合法被跳过的条数。
     pub skipped_invalid: usize,
     /// 最终列表总条数。
@@ -422,7 +424,8 @@ pub(crate) fn plan_quick_commands_import_with_id_gen(
         QuickImportMode::Replace => Vec::new(),
     };
 
-    let existing_keys: HashSet<(&str, &str, Option<&str>)> = match mode {
+    // 合并时先放现有的；文件里自己重复的条目（两种模式都算）也只留第一条。
+    let mut seen: HashSet<(&str, &str, Option<&str>)> = match mode {
         QuickImportMode::Merge => existing
             .iter()
             .map(|r| (r.name.as_str(), r.command.as_str(), r.group.as_deref()))
@@ -432,13 +435,16 @@ pub(crate) fn plan_quick_commands_import_with_id_gen(
 
     let mut to_import = 0usize;
     let mut skipped_duplicates = 0usize;
+    let mut duplicates = Vec::with_capacity(parsed.valid.len());
     for entry in &parsed.valid {
         let key = (
             entry.item.name.as_str(),
             entry.item.command.as_str(),
             entry.item.group.as_deref(),
         );
-        if mode == QuickImportMode::Merge && existing_keys.contains(&key) {
+        let duplicate = !seen.insert(key);
+        duplicates.push(duplicate);
+        if duplicate {
             skipped_duplicates += 1;
             continue;
         }
@@ -478,6 +484,7 @@ pub(crate) fn plan_quick_commands_import_with_id_gen(
         mode,
         to_import,
         skipped_duplicates,
+        duplicates,
         skipped_invalid: parsed.invalid.len(),
         resulting_total,
         resulting_bytes,
@@ -696,10 +703,30 @@ mod tests {
         assert_eq!(replace.records.len(), 2);
         assert_eq!(replace.records[0].name, "查看磁盘");
         assert_eq!(replace.records[1].name, "多行示例");
+        assert_eq!(merge.duplicates, vec![true, false]);
+        assert_eq!(replace.duplicates, vec![false, false]);
 
         // 计划结果序列化后必须通过同步设置校验。
         let serialized = serialize_records(&merge.records);
         assert!(validate_value("quick_commands", &Value::String(serialized)).is_ok());
+    }
+
+    #[test]
+    fn duplicates_inside_the_file_keep_only_the_first_in_both_modes() {
+        let text = r#"[
+            {"name": "a", "command": "ls", "group": "g"},
+            {"name": "a", "command": "ls", "group": "g", "enter": false},
+            {"name": "a", "command": "ls"},
+            {"name": "b", "command": "ls", "group": "g"}
+        ]"#;
+        let parsed = parse_quick_commands_json(text).expect("解析");
+        for mode in [QuickImportMode::Merge, QuickImportMode::Replace] {
+            let plan = plan_quick_commands_import(&parsed, &[], mode);
+            assert_eq!(plan.duplicates, vec![false, true, false, false], "{mode:?}");
+            assert_eq!(plan.skipped_duplicates, 1, "{mode:?}");
+            assert_eq!(plan.to_import, 3, "{mode:?}");
+            assert!(plan.records[0].enter, "留下的是第一条");
+        }
     }
 
     #[test]

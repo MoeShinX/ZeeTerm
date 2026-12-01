@@ -185,6 +185,7 @@ impl MainWindow {
             Some(Modal::HostCsvImport(dialog)) => dialog.fallback_group,
             _ => None,
         };
+        let home = real_home();
         let state = match read_and_decode_csv(&path) {
             Ok(text) => match host_csv::parse_csv(&text) {
                 Ok(parsed) => {
@@ -192,6 +193,7 @@ impl MainWindow {
                         hosts: self.store.hosts(),
                         identities: self.store.identities(),
                         proxies: self.store.proxies(),
+                        home: Some(home.as_path()),
                     };
                     let rows = host_csv::build_rows(&parsed, &context);
                     let selected = host_csv::default_selection(&rows);
@@ -207,7 +209,7 @@ impl MainWindow {
         };
         self.modal = Some(Modal::HostCsvImport(Box::new(HostCsvImportDialog {
             path,
-            home: real_home(),
+            home,
             state,
             fallback_group,
             error: None,
@@ -251,10 +253,12 @@ impl MainWindow {
     // ---- 计划与落库 ----
 
     fn host_csv_plan(&self, preview: &CsvPreview) -> CsvImportPlan {
+        // `home` 只在生成预览行时用（展开 `KeyPath` 的 `~`），算计划用不到。
         let context = CsvImportContext {
             hosts: self.store.hosts(),
             identities: self.store.identities(),
             proxies: self.store.proxies(),
+            home: None,
         };
         host_csv::plan_import(&preview.rows, &preview.selected, &context)
     }
