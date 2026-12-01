@@ -241,6 +241,8 @@ mod suggest_tests;
 mod suggest_ui;
 #[cfg(test)]
 mod tab_key_tests;
+#[cfg(test)]
+mod wheel_tests;
 
 pub(crate) use assist_ops::{AssistView, IntegrationError, IntegrationState, StopOutcome};
 use assist_ops::{PaneAssist, WriteOrigin, classify_key};
@@ -4855,39 +4857,80 @@ impl TerminalWorkspace {
             ScrollDelta::Pixels(point) => f32::from(point.y) / row_height.max(1.0),
         };
         let delta = take_whole_lines(&mut self.wheel_remainder, lines);
-
-        let mode = self.mouse_report_mode(event.modifiers.shift);
-        if mode.reports_buttons() && delta != 0 {
-            let action = if delta > 0 {
-                MouseAction::WheelUp
-            } else {
-                MouseAction::WheelDown
-            };
-            // 一次滚轮事件可能跨多行；最多补 5 条，防止触控板刷屏。
-            for _ in 0..delta.unsigned_abs().min(5) {
-                self.report_mouse(
-                    action,
-                    TerminalMouseButton::None,
-                    event.position,
-                    event.modifiers.shift,
-                    event.modifiers.alt,
-                    event.modifiers.control,
-                    mode.sgr,
-                );
-            }
-            cx.notify();
+        if delta == 0 {
             return;
         }
 
-        // 滚的是指针下面的窗格（分屏时不一定是聚焦的那个）；不在任何窗格里就滚聚焦的。
-        if delta != 0 {
-            let under = self.pane_at(event.position);
-            if let Some(tab) = self.tabs.active_mut() {
-                let index = under.unwrap_or(tab.active_pane).min(tab.panes.len() - 1);
-                let pane = &mut tab.panes[index];
-                pane.pump_mut().scroll(delta);
-                pane.refresh();
+        let mode = self.mouse_report_mode(event.modifiers.shift);
+        // 目标窗格与本地滚动一致：指针下面的窗格（分屏时不一定是聚焦的那个），不在任何窗格里就取聚焦的。
+        let under = self.pane_at(event.position);
+        let target_index = self
+            .tabs
+            .active()
+            .map(|tab| under.unwrap_or(tab.active_pane).min(tab.panes.len() - 1));
+        let (alt_screen, alternate_scroll) = target_index
+            .and_then(|idx| self.tabs.active()?.panes.get(idx))
+            .map(|pane| (pane.pump().alt_screen(), pane.pump().alternate_scroll()))
+            .unwrap_or((false, false));
+
+        match crate::terminal_menu::wheel_route(
+            mode,
+            alt_screen,
+            alternate_scroll,
+            event.modifiers.shift,
+        ) {
+            crate::terminal_menu::WheelRoute::MouseReport => {
+                let action = if delta > 0 {
+                    MouseAction::WheelUp
+                } else {
+                    MouseAction::WheelDown
+                };
+                // 一次滚轮事件可能跨多行；最多补 5 条，防止触控板刷屏。
+                for _ in 0..delta.unsigned_abs().min(5) {
+                    self.report_mouse(
+                        action,
+                        TerminalMouseButton::None,
+                        event.position,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                        event.modifiers.control,
+                        mode.sgr,
+                    );
+                }
                 cx.notify();
+            }
+            crate::terminal_menu::WheelRoute::AlternateScroll => {
+                if let Some(index) = target_index
+                    && let Some(tab) = self.tabs.active_mut()
+                    && let Some(pane) = tab.panes.get_mut(index)
+                {
+                    let app_cursor = pane.pump().app_cursor();
+                    let key = if delta > 0 { "up" } else { "down" };
+                    if let Some(bytes) = encode_key(KeyInput {
+                        key,
+                        key_char: None,
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        app_cursor,
+                    }) {
+                        // 一次滚轮事件最多补 5 次，和鼠标上报上限一致，防止触控板刷屏。
+                        for _ in 0..delta.unsigned_abs().min(5) {
+                            let _ = pane.write_as(&bytes, WriteOrigin::Untracked);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            crate::terminal_menu::WheelRoute::LocalScroll => {
+                if let Some(index) = target_index
+                    && let Some(tab) = self.tabs.active_mut()
+                    && let Some(pane) = tab.panes.get_mut(index)
+                {
+                    pane.pump_mut().scroll(delta);
+                    pane.refresh();
+                    cx.notify();
+                }
             }
         }
     }

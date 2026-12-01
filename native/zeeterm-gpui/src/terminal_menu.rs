@@ -48,6 +48,33 @@ pub fn right_click_route(mode: MouseMode, paste_on_right_click: bool, on_link: b
     }
 }
 
+/// 一次滚轮事件该怎么处理（优先级：鼠标上报 > 备用屏方向键 > 本地滚动）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelRoute {
+    /// 远端接管鼠标，发鼠标滚轮上报。
+    MouseReport,
+    /// 备用屏 + DECSET 1007 开着 + 没按 Shift + 远端没接管鼠标：发上 / 下方向键。
+    AlternateScroll,
+    /// 滚本地回滚缓冲。
+    LocalScroll,
+}
+
+/// 滚轮去向判断。`mode` 是已经算过 Shift 的 [`effective_mouse_mode`] 结果。
+pub fn wheel_route(
+    mode: MouseMode,
+    alt_screen: bool,
+    alternate_scroll: bool,
+    shift: bool,
+) -> WheelRoute {
+    if mode.reports_buttons() {
+        WheelRoute::MouseReport
+    } else if alt_screen && alternate_scroll && !shift {
+        WheelRoute::AlternateScroll
+    } else {
+        WheelRoute::LocalScroll
+    }
+}
+
 /// 菜单里的一项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuItem {
@@ -323,8 +350,8 @@ pub fn build_menu(
 mod tests {
     // 不能 `use super::*`：它会带进 gpui 的 `test` 宏，盖住内置的 `#[test]`。
     use super::{
-        Entry, MenuItem, MenuState, RightClick, effective_mouse_mode, link_is_openable,
-        menu_entries, open_link, right_click_route, select_all_range,
+        Entry, MenuItem, MenuState, RightClick, WheelRoute, effective_mouse_mode, link_is_openable,
+        menu_entries, open_link, right_click_route, select_all_range, wheel_route,
     };
     use zeeterm_terminal::MouseMode;
 
@@ -423,6 +450,55 @@ mod tests {
         assert_eq!(right_click_route(mode, false, true), RightClick::Menu);
         // 不按 Shift 时原样交给远端。
         assert_eq!(effective_mouse_mode(reporting(), false), reporting());
+    }
+
+    #[test]
+    fn wheel_route_prioritizes_mouse_report_then_alternate_scroll_then_local() {
+        let plain = MouseMode::default();
+        let remote = reporting();
+
+        // 1. 远端开启鼠标上报：优先级最高，无论是否在备用屏或开没开 1007。
+        for alt in [false, true] {
+            for alt_scroll in [false, true] {
+                assert_eq!(
+                    wheel_route(remote, alt, alt_scroll, false),
+                    WheelRoute::MouseReport
+                );
+            }
+        }
+
+        // 2. 备用屏 + 1007 开着 + 没按 Shift + 无鼠标上报：发方向键。
+        assert_eq!(
+            wheel_route(plain, true, true, false),
+            WheelRoute::AlternateScroll
+        );
+
+        // 3. 按住 Shift 强制走本地：即使在备用屏 + 1007 开着（且不管远端原来开没开鼠标上报）。
+        let shifted = effective_mouse_mode(remote, true);
+        assert_eq!(
+            wheel_route(shifted, true, true, true),
+            WheelRoute::LocalScroll
+        );
+        assert_eq!(
+            wheel_route(plain, true, true, true),
+            WheelRoute::LocalScroll
+        );
+
+        // 4. 1007 关着：即使在备用屏也走本地滚动。
+        assert_eq!(
+            wheel_route(plain, true, false, false),
+            WheelRoute::LocalScroll
+        );
+
+        // 5. 普通屏（非备用屏）：即使 1007 开着也走本地滚动。
+        assert_eq!(
+            wheel_route(plain, false, true, false),
+            WheelRoute::LocalScroll
+        );
+        assert_eq!(
+            wheel_route(plain, false, false, false),
+            WheelRoute::LocalScroll
+        );
     }
 
     #[test]
