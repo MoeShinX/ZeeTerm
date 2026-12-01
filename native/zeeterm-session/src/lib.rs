@@ -544,6 +544,10 @@ impl<F: ByteFilter> SessionPump<F> {
         self.model.alt_screen()
     }
 
+    pub fn alternate_scroll(&self) -> bool {
+        self.model.alternate_scroll()
+    }
+
     /// 可见区两点之间的文字，用于复制。
     pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         self.model.text_between(start, end)
@@ -923,6 +927,26 @@ mod tests {
 
         pump.on_data(7, b"\x1b[?1002l\x1b[?1006l");
         assert!(!pump.mouse_mode().reports_buttons());
+    }
+
+    #[test]
+    fn pump_forwards_alternate_scroll_mode_and_restores_it_on_reset() {
+        let mut pump = pump(PassThrough);
+        assert!(pump.alternate_scroll(), "默认开启 DECSET 1007");
+
+        pump.on_data(7, b"\x1b[?1007l");
+        assert!(!pump.alternate_scroll());
+
+        pump.on_data(7, b"\x1b[?1007h");
+        assert!(pump.alternate_scroll());
+
+        pump.on_data(7, b"\x1b[?1007l");
+        assert!(!pump.alternate_scroll());
+        pump.reset_terminal_for_new_session();
+        assert!(
+            pump.alternate_scroll(),
+            "新会话复位后 DECSET 1007 回到默认开启"
+        );
     }
 
     #[test]
