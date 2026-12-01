@@ -537,20 +537,8 @@ impl HostStore {
     }
 }
 
-/// 去掉首尾空白；`[2001:db8::1]` 这种带方括号的 IPv6 写成裸地址。
-pub fn normalize_address(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        let inner = inner.trim();
-        if inner.contains(':') {
-            return inner.to_owned();
-        }
-    }
-    trimmed.to_owned()
-}
+/// 去掉首尾空白；`[2001:db8::1]` 这种带方括号的 IPv6 写成裸地址（共用核心库实现）。
+pub use zeeterm_core::model::normalize_address;
 
 /// 去掉被内置助手接口当 API Key 用的凭据（界面的凭据列表、主机表单的下拉都只看这份）。
 pub fn without_ai_keys(mut identities: Vec<Identity>, ai_keys: &[i64]) -> Vec<Identity> {

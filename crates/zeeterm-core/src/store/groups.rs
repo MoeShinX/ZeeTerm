@@ -23,6 +23,15 @@ impl Database {
 
     /// 新建或修改一个分组，返回落库之后的结果。
     pub fn group_save(&self, draft: &GroupDraft) -> Result<Group, ZeetermError> {
+        self.with_conn_write(|conn| Self::group_save_in(conn, draft))
+    }
+
+    /// 在**已经开着的事务**里新建或修改一个分组（校验和 [`Database::group_save`] 完全一样）。
+    /// 批量导入（CSV）要把分组和主机放进同一个事务里，所以单独开这个口子。
+    pub(crate) fn group_save_in(
+        conn: &rusqlite::Connection,
+        draft: &GroupDraft,
+    ) -> Result<Group, ZeetermError> {
         let name = draft.name.trim();
         if name.is_empty() {
             return Err(ZeetermError::InvalidInput(Reason::new(
@@ -30,87 +39,82 @@ impl Database {
                 "分组名不能为空",
             )));
         }
-        if draft.id.is_none() && draft.parent_id.is_some() {
-            // 新建时父分组必须存在
-        }
 
-        self.with_conn_write(|conn| {
-            if let Some(parent_id) = draft.parent_id {
-                ensure_group_exists(conn, parent_id)?;
-                if let Some(id) = draft.id {
-                    if id == parent_id {
+        if let Some(parent_id) = draft.parent_id {
+            ensure_group_exists(conn, parent_id)?;
+            if let Some(id) = draft.id {
+                if id == parent_id {
+                    return Err(ZeetermError::InvalidInput(Reason::new(
+                        rk::GROUP_OWN_PARENT,
+                        "分组不能把自己当父分组",
+                    )));
+                }
+                // 不能在子孙下面建父分组，否则树会成环
+                let mut ancestor = Some(parent_id);
+                while let Some(current) = ancestor {
+                    if current == id {
                         return Err(ZeetermError::InvalidInput(Reason::new(
-                            rk::GROUP_OWN_PARENT,
-                            "分组不能把自己当父分组",
+                            rk::GROUP_MOVE_INTO_CHILD,
+                            "不能把分组移到它自己的子分组下面",
                         )));
                     }
-                    // 不能在子孙下面建父分组，否则树会成环
-                    let mut ancestor = Some(parent_id);
-                    while let Some(current) = ancestor {
-                        if current == id {
-                            return Err(ZeetermError::InvalidInput(Reason::new(
-                                rk::GROUP_MOVE_INTO_CHILD,
-                                "不能把分组移到它自己的子分组下面",
-                            )));
-                        }
-                        ancestor = conn
-                            .query_row(
-                                "SELECT parent_id FROM groups WHERE id = ?1",
-                                [current],
-                                |row| row.get::<_, Option<i64>>(0),
-                            )
-                            .ok()
-                            .flatten();
-                    }
-                }
-            }
-
-            let now = crate::store::hosts::now_unix();
-            match draft.id {
-                Some(id) => {
-                    // 同主机：顺序（`sort`）不由「保存分组」决定，`draft.sort` 只是打开对话框时的
-                    // 旧值。保持库里的值；换了父分组就置 0，排到新那一层的末尾（UI-9）。
-                    let (old_parent, old_sort): (Option<i64>, i64) = conn
+                    ancestor = conn
                         .query_row(
-                            "SELECT parent_id, sort FROM groups WHERE id = ?1",
-                            [id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            "SELECT parent_id FROM groups WHERE id = ?1",
+                            [current],
+                            |row| row.get::<_, Option<i64>>(0),
                         )
-                        .map_err(|err| match err {
-                            rusqlite::Error::QueryReturnedNoRows => ZeetermError::NotFound {
-                                entity: Entity::Group,
-                                id,
-                            },
-                            other => other.into(),
-                        })?;
-                    let sort = if old_parent == draft.parent_id {
-                        old_sort
-                    } else {
-                        0
-                    };
-                    conn.execute(
-                        "UPDATE groups SET name = ?1, parent_id = ?2, sort = ?3, updated_at = ?4 \
-                         WHERE id = ?5",
-                        params![name, draft.parent_id, sort, now, id],
-                    )?;
-                    group_get(conn, id)
-                }
-                None => {
-                    conn.execute(
-                        "INSERT INTO groups (uid, name, parent_id, sort, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            crate::store::new_uid(),
-                            name,
-                            draft.parent_id,
-                            draft.sort,
-                            now
-                        ],
-                    )?;
-                    group_get(conn, conn.last_insert_rowid())
+                        .ok()
+                        .flatten();
                 }
             }
-        })
+        }
+
+        let now = crate::store::hosts::now_unix();
+        match draft.id {
+            Some(id) => {
+                // 同主机：顺序（`sort`）不由「保存分组」决定，`draft.sort` 只是打开对话框时的
+                // 旧值。保持库里的值；换了父分组就置 0，排到新那一层的末尾（UI-9）。
+                let (old_parent, old_sort): (Option<i64>, i64) = conn
+                    .query_row(
+                        "SELECT parent_id, sort FROM groups WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|err| match err {
+                        rusqlite::Error::QueryReturnedNoRows => ZeetermError::NotFound {
+                            entity: Entity::Group,
+                            id,
+                        },
+                        other => other.into(),
+                    })?;
+                let sort = if old_parent == draft.parent_id {
+                    old_sort
+                } else {
+                    0
+                };
+                conn.execute(
+                    "UPDATE groups SET name = ?1, parent_id = ?2, sort = ?3, updated_at = ?4 \
+                     WHERE id = ?5",
+                    params![name, draft.parent_id, sort, now, id],
+                )?;
+                group_get(conn, id)
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO groups (uid, name, parent_id, sort, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        crate::store::new_uid(),
+                        name,
+                        draft.parent_id,
+                        draft.sort,
+                        now
+                    ],
+                )?;
+                group_get(conn, conn.last_insert_rowid())
+            }
+        }
     }
 
     /// 删分组：里面的主机和子分组都挂回根目录，不删主机（设计文档 6.1 的规则）。
