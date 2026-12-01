@@ -35,13 +35,11 @@
 - **Windows、Linux、macOS 同一套工作区**，端到端加密同步（WebDAV、S3、GitHub Gist 或 OneDrive），另外最多 5 个云端备份。
 - **凭据安全**：已保存的密码和私钥用操作系统自带的机制加密（DPAPI、Secret Service、macOS 钥匙串）；应用锁盖住窗口，会话照常运行；更新包验签通过才会安装。
 
-## ⚡ 从 Z-SSH 到 GPUI 原生重构
+## ⚡ GPUI 原生绘制
 
-ZeeTerm 是 **[Z-SSH](https://github.com/MoeShinX/Z-SSH) 的 GPUI 原生重构版本**。桌面界面与终端绘制由 Rust 实现，GPUI 负责界面，Alacritty 终端引擎负责终端状态处理。
+ZeeTerm 的桌面界面与终端绘制由 Rust 实现，GPUI 负责界面，Alacritty 终端引擎负责终端状态处理。
 
-**不依赖 Electron，不依赖 WebView2，不使用内嵌浏览器绘制界面。** 桌面程序无需 Node.js 运行时。ZeeTerm 保留共用的 SSH、SFTP、存储与同步核心，将原有 Tauri + React 前端替换为 GPUI 原生绘制。
-
-ZeeTerm 拥有独立的安装目录和数据目录，可以与 Z-SSH 同时安装、使用。
+**不依赖 Electron，不依赖 WebView2，不使用内嵌浏览器绘制界面。** 桌面程序无需 Node.js 运行时。
 
 ![ZeeTerm 工作区：分屏终端、主机树和快捷命令栏](docs/images/terminal-split-zh.png)
 
@@ -117,8 +115,6 @@ Apple Silicon 也可以用 [Homebrew](https://brew.sh/)（cask 暂时没有 Inte
 3. 保存密码时，以及每次更新到新版本后第一次启动时，系统可能会问「ZeeTerm 想要使用钥匙串」，选 **始终允许**。
 
 macOS 版暂时没有应用内自动更新（两种架构都只提示）：用 Homebrew 装的执行 `brew upgrade --cask zeeterm`，手动装的请到 [GitHub Releases](https://github.com/MoeShinX/ZeeTerm/releases/latest) 下载对应架构的包，替换「应用程序」里的 ZeeTerm，数据和已保存的主机不受影响。数据默认保存在 `~/Library/Application Support/ZeeTerm`，`ZEETERM_DATA_DIR` 仍然优先。
-
-**从 Z-SSH 迁移？** ZeeTerm 是全新重写的产品，不再提供从 Z-SSH 导入。如果还需要 Z-SSH，请下载它的[老版本](https://github.com/MoeShinX/Z-SSH/releases)。
 
 ## 🔐 安全与数据管理
 
