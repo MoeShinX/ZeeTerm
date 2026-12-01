@@ -124,6 +124,8 @@ mod history_panel;
 #[cfg(test)]
 #[cfg(debug_assertions)]
 mod history_panel_tests;
+mod host_csv_text;
+mod host_csv_ui;
 mod host_delete;
 mod host_dialog;
 // 连接成功后把「更新保存的密码」写回保险库（`crate::saved_password`）也要用它的规则。

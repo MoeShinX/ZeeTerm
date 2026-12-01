@@ -13,7 +13,7 @@ use ::gpui::{
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -62,8 +62,16 @@ pub(super) enum SidebarMsg {
     NewHost,
     /// 抬头 / 折叠列的「新建分组」。
     NewGroup,
-    /// 抬头 / 折叠列的「从 SSH 配置导入」（V2-U59）。
+    /// 抬头 / 折叠列的「导入 / 导出」菜单按钮（U64）。
+    ImportExport,
+    /// 菜单项：「从 SSH 配置导入…」（V2-U59）。
     ImportSsh,
+    /// 菜单项：「从 CSV 文件导入…」（U64）。
+    ImportCsv,
+    /// 菜单项：「导出主机为 CSV…」（U64）。
+    ExportCsv,
+    /// 菜单项：「导出 CSV 样板…」（U64）。
+    ExportCsvTemplate,
     /// 主题按钮：浅色。
     ThemeLight,
     /// 主题按钮：深色。
@@ -101,7 +109,11 @@ impl Msg for SidebarMsg {
             Self::HostsTitle => "主机",
             Self::NewHost => "新建主机",
             Self::NewGroup => "新建分组",
+            Self::ImportExport => "导入 / 导出",
             Self::ImportSsh => "从 SSH 配置导入…",
+            Self::ImportCsv => "从 CSV 文件导入…",
+            Self::ExportCsv => "导出主机为 CSV…",
+            Self::ExportCsvTemplate => "导出 CSV 样板…",
             Self::ThemeLight => "浅色",
             Self::ThemeDark => "深色",
             Self::ThemeFollowSystem => "跟随系统",
@@ -126,7 +138,11 @@ impl Msg for SidebarMsg {
             Self::HostsTitle => "Hosts",
             Self::NewHost => "New Host",
             Self::NewGroup => "New Group",
+            Self::ImportExport => "Import / Export",
             Self::ImportSsh => "Import from SSH Config…",
+            Self::ImportCsv => "Import from CSV File…",
+            Self::ExportCsv => "Export Hosts to CSV…",
+            Self::ExportCsvTemplate => "Export CSV Template…",
             Self::ThemeLight => "Light",
             Self::ThemeDark => "Dark",
             Self::ThemeFollowSystem => "Follow System",
@@ -150,7 +166,7 @@ impl Msg for SidebarMsg {
 enum HeaderKind {
     NewHost,
     NewGroup,
-    ImportSsh,
+    ImportExport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,12 +186,12 @@ impl HeaderAction {
         match self.kind {
             HeaderKind::NewHost => Icon::new(IconName::Plus),
             HeaderKind::NewGroup => Icon::new(crate::icons::Ico::FolderPlus),
-            HeaderKind::ImportSsh => Icon::new(crate::icons::Ico::FileInput),
+            HeaderKind::ImportExport => Icon::new(crate::icons::Ico::FileInput),
         }
     }
 }
 
-/// 侧栏抬头：新建主机、新建分组、从 SSH 配置导入三个图标（靠右），都有悬停提示。
+/// 侧栏抬头：新建主机、新建分组、导入 / 导出三个图标（靠右），都有悬停提示。
 const HEADER_ACTIONS: [HeaderAction; 3] = [
     HeaderAction {
         id: "tree-new-host",
@@ -188,9 +204,9 @@ const HEADER_ACTIONS: [HeaderAction; 3] = [
         kind: HeaderKind::NewGroup,
     },
     HeaderAction {
-        id: "tree-import-ssh",
-        tooltip: SidebarMsg::ImportSsh,
-        kind: HeaderKind::ImportSsh,
+        id: "tree-import-export",
+        tooltip: SidebarMsg::ImportExport,
+        kind: HeaderKind::ImportExport,
     },
 ];
 
@@ -410,6 +426,14 @@ impl MainWindow {
                         let entity = entity.clone();
                         let kind = action.kind;
                         let tip = t(action.tooltip);
+                        if kind == HeaderKind::ImportExport {
+                            return self.render_import_export_button(
+                                action.id,
+                                px(26.0),
+                                tokens,
+                                &entity,
+                            );
+                        }
                         div()
                             .id(action.id)
                             .flex()
@@ -428,9 +452,10 @@ impl MainWindow {
                                 entity.update(cx, |this, cx| match kind {
                                     HeaderKind::NewHost => this.new_host(window, cx),
                                     HeaderKind::NewGroup => this.new_group(None, window, cx),
-                                    HeaderKind::ImportSsh => this.open_ssh_import(window, cx),
+                                    HeaderKind::ImportExport => {}
                                 });
                             })
+                            .into_any_element()
                     }),
                 ))
             });
@@ -695,12 +720,84 @@ impl MainWindow {
                 t(SidebarMsg::NewGroup),
                 act(&entity, |this, window, cx| this.new_group(None, window, cx)),
             ))
-            .child(icon_button(
-                "tree-collapsed-import-ssh",
-                crate::icons::Ico::FileInput,
-                t(SidebarMsg::ImportSsh),
-                act(&entity, |this, window, cx| this.open_ssh_import(window, cx)),
+            .child(self.render_import_export_button(
+                "tree-collapsed-import-export",
+                px(28.0),
+                tokens,
+                &entity,
             ))
+    }
+
+    /// 侧栏抬头 / 折叠列的「导入 / 导出」弹出菜单按钮（四个入口 + 分隔线，U64）。
+    fn render_import_export_button(
+        &self,
+        id: &'static str,
+        size: ::gpui::Pixels,
+        tokens: &Tokens,
+        entity: &Entity<Self>,
+    ) -> AnyElement {
+        let tokens = *tokens;
+        let entity = entity.clone();
+        Button::new(id)
+            .ghost()
+            .compact()
+            .size(size)
+            .p_0()
+            .icon(Icon::new(crate::icons::Ico::FileInput).size_4())
+            .tooltip(t(SidebarMsg::ImportExport))
+            .dropdown_menu(move |menu, _window, _cx| {
+                let (e_ssh, e_csv, e_exp, e_tpl) = (
+                    entity.clone(),
+                    entity.clone(),
+                    entity.clone(),
+                    entity.clone(),
+                );
+                menu.min_w(px(196.0))
+                    .item(
+                        menu_kit::row(
+                            &tokens,
+                            t(SidebarMsg::ImportSsh),
+                            crate::icons::Ico::FileTerminal,
+                        )
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            e_ssh.update(cx, |this, cx| this.open_ssh_import(window, cx));
+                        }),
+                    )
+                    .item(
+                        menu_kit::row(
+                            &tokens,
+                            t(SidebarMsg::ImportCsv),
+                            crate::icons::Ico::FileInput,
+                        )
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            e_csv.update(cx, |this, cx| this.open_host_csv_import(window, cx));
+                        }),
+                    )
+                    .item(PopupMenuItem::separator())
+                    .item(
+                        menu_kit::row(
+                            &tokens,
+                            t(SidebarMsg::ExportCsv),
+                            crate::icons::Ico::Download,
+                        )
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            e_exp.update(cx, |this, cx| this.export_hosts_csv_prompt(window, cx));
+                        }),
+                    )
+                    .item(
+                        menu_kit::row(
+                            &tokens,
+                            t(SidebarMsg::ExportCsvTemplate),
+                            crate::icons::Ico::FileSpreadsheet,
+                        )
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            e_tpl.update(cx, |this, cx| {
+                                this.export_hosts_csv_template_prompt(window, cx)
+                            });
+                        }),
+                    )
+            })
+            .into_any_element()
     }
 
     /// 活动标签换成了某台主机：树的选中、属性面板和滚动位置都跟过去。
@@ -1554,8 +1651,8 @@ mod tests {
         let tips: Vec<_> = HEADER_ACTIONS.iter().map(|a| t(a.tooltip)).collect();
         assert_eq!(
             tips,
-            ["新建主机", "新建分组", "从 SSH 配置导入…"],
-            "抬头是 +、新建分组、从 SSH 配置导入三个图标"
+            ["新建主机", "新建分组", "导入 / 导出"],
+            "抬头是 +、新建分组、导入 / 导出三个图标"
         );
         let ids: std::collections::HashSet<_> = HEADER_ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(ids.len(), HEADER_ACTIONS.len(), "按钮 id 不重复");
@@ -1603,7 +1700,11 @@ mod tests {
         assert_eq!(SidebarMsg::EmptyHint.zh(), "还没有主机，点上方 + 添加");
         assert_eq!(SidebarMsg::NewHost.zh(), "新建主机");
         assert_eq!(SidebarMsg::NewGroup.zh(), "新建分组");
+        assert_eq!(SidebarMsg::ImportExport.zh(), "导入 / 导出");
         assert_eq!(SidebarMsg::ImportSsh.zh(), "从 SSH 配置导入…");
+        assert_eq!(SidebarMsg::ImportCsv.zh(), "从 CSV 文件导入…");
+        assert_eq!(SidebarMsg::ExportCsv.zh(), "导出主机为 CSV…");
+        assert_eq!(SidebarMsg::ExportCsvTemplate.zh(), "导出 CSV 样板…");
         assert_eq!(SidebarMsg::ThemeLight.zh(), "浅色");
         assert_eq!(SidebarMsg::ThemeDark.zh(), "深色");
         assert_eq!(SidebarMsg::ThemeFollowSystem.zh(), "跟随系统");
@@ -1629,7 +1730,11 @@ mod tests {
             SidebarMsg::EmptyHint,
             SidebarMsg::NewHost,
             SidebarMsg::NewGroup,
+            SidebarMsg::ImportExport,
             SidebarMsg::ImportSsh,
+            SidebarMsg::ImportCsv,
+            SidebarMsg::ExportCsv,
+            SidebarMsg::ExportCsvTemplate,
             SidebarMsg::ThemeLight,
             SidebarMsg::ThemeDark,
             SidebarMsg::ThemeFollowSystem,
