@@ -536,10 +536,7 @@ fn export_uses_bom_crlf_quotes_special_fields_excludes_passwords_and_skips_seria
             name: "inline-k".into(),
             kind: IdentityKind::KeyInline,
             key_path: None,
-            secret: Some(
-                "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----"
-                    .into(),
-            ),
+            secret: Some("fake-inline-key-body".into()),
             passphrase: None,
         })
         .expect("内嵌私钥");
