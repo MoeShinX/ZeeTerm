@@ -49,7 +49,7 @@ ZeeTerm's desktop interface and terminal rendering are implemented in Rust, with
 
 | Capability | What you can do |
 | :--- | :--- |
-| **Terminal workspace** | Work across tabs and split panes, detach tabs into separate windows, customize scrollback, and use themes and keyword highlighting. |
+| **Terminal workspace** | Work across tabs and split panes, detach tabs into separate windows, customize scrollback, use themes and keyword highlighting, and transfer files inline with **ZMODEM** (`rz` / `sz`) over SSH, Telnet, or serial. |
 | **Sessions & authentication** | Organize connections in a searchable session tree. Use passwords, SSH keys, or an SSH agent; connect through proxies and jump hosts; configure port forwarding; or import hosts from your OpenSSH config file (`~/.ssh/config`). |
 | **SFTP file management** | A dual-pane local / remote file manager docked beside the terminal, in a tab or in its own window. Drag to transfer, follow the terminal directory, and manage queued transfers with resume and automatic reconnect. |
 | **Remote editing** | Edit remote files in tabs with syntax highlighting, save conflict checks, and recoverable drafts. |

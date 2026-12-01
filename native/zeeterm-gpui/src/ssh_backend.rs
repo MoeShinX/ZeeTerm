@@ -312,6 +312,32 @@ impl SessionBackend for SshBackend {
             tracing::debug!("终端协议回复没有送出去：命令队列已满或会话已结束");
         }
     }
+
+    fn zmodem_accept_receive(&mut self, generation: u64, dir: PathBuf) {
+        if generation != self.generation {
+            return;
+        }
+        let _ = self.commands.try_send(TermCommand::Zmodem(
+            zeeterm_core::zmodem::ZmodemCommand::AcceptReceive(dir),
+        ));
+    }
+
+    fn zmodem_accept_send(&mut self, generation: u64, files: Vec<PathBuf>) {
+        if generation != self.generation {
+            return;
+        }
+        let _ = self.commands.try_send(TermCommand::Zmodem(
+            zeeterm_core::zmodem::ZmodemCommand::AcceptSend(files),
+        ));
+    }
+
+    fn zmodem_cancel(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let cmd = TermCommand::Zmodem(zeeterm_core::zmodem::ZmodemCommand::Cancel);
+        let _ = self.commands.try_send(cmd);
+    }
 }
 
 /// 一台已认证的连接：复制标签时在同一个 SSH 连接上再开一个 shell。
@@ -922,7 +948,8 @@ async fn run_session(
     terminal: Option<Arc<TerminalState>>,
     terminal_id: String,
 ) {
-    session_loop(
+    let gate = writer.flow_handle();
+    session_loop_with_gate(
         &writer,
         &mut stream,
         &mut commands,
@@ -930,6 +957,7 @@ async fn run_session(
         &events,
         generation,
         terminal.as_deref(),
+        Some(gate.as_ref()),
     )
     .await;
     // 会话结束：AI 终端登记表里摘掉它（停止按钮不能再对着一个没了的终端发 Ctrl+C）。
@@ -938,12 +966,39 @@ async fn run_session(
     drop(stream);
 }
 
-/// 会话任务的主循环（对应 0.2.14 `session_loop` 的 C16 修复）。
-///
-/// 写入（按键、改窗口大小）一次只进行一个，作为"在途"的 future 和关闭信号、读事件
-/// 放在同一个 `select!` 里：远端不再补充 SSH 窗口时写入会一直等，Close 和输出都不能
-/// 被它挡住。在途写入没完成之前不取命令队列，写入顺序不会乱，队列满了发送方丢弃并提示。
-/// 写失败会发 `Error` 事件让界面显示原因，然后结束会话。
+async fn wait_zmodem_done(
+    rx: &mut Option<tokio::sync::oneshot::Receiver<zeeterm_core::zmodem::WorkerDone>>,
+) -> Option<zeeterm_core::zmodem::WorkerDone> {
+    match rx {
+        Some(rx) => rx.await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+fn forward_zmodem_event(
+    ev: zeeterm_core::zmodem::ZmodemBridgeEvent,
+    generation: u64,
+    events: &Sender<SessionEvent>,
+) {
+    use zeeterm_core::zmodem::ZmodemBridgeEvent;
+    let mapped = match ev {
+        ZmodemBridgeEvent::Offer { direction } => SessionEvent::ZmodemOffer {
+            generation,
+            direction,
+        },
+        ZmodemBridgeEvent::Progress(progress) => SessionEvent::ZmodemProgress {
+            generation,
+            progress,
+        },
+        ZmodemBridgeEvent::Finished(outcome) => SessionEvent::ZmodemFinished {
+            generation,
+            outcome,
+        },
+    };
+    let _ = events.send(mapped);
+}
+
+#[cfg(test)]
 async fn session_loop<W: ShellIo, S: ShellSource>(
     writer: &W,
     stream: &mut S,
@@ -953,15 +1008,49 @@ async fn session_loop<W: ShellIo, S: ShellSource>(
     generation: u64,
     terminal: Option<&TerminalState>,
 ) {
+    session_loop_with_gate(
+        writer, stream, commands, signals, events, generation, terminal, None,
+    )
+    .await;
+}
+
+/// 会话任务的主循环（对应 0.2.14 `session_loop` 的 C16 修复）。
+///
+/// 写入（按键、改窗口大小）一次只进行一个，作为"在途"的 future 和关闭信号、读事件
+/// 放在同一个 `select!` 里：远端不再补充 SSH 窗口时写入会一直等，Close 和输出都不能
+/// 被它挡住。在途写入没完成之前不取命令队列，写入顺序不会乱，队列满了发送方丢弃并提示。
+/// 写失败会发 `Error` 事件让界面显示原因，然后结束会话。
+#[allow(clippy::too_many_arguments)]
+async fn session_loop_with_gate<W: ShellIo, S: ShellSource>(
+    writer: &W,
+    stream: &mut S,
+    commands: &mut mpsc::Receiver<TermCommand>,
+    signals: &mut SessionSignals,
+    events: &Sender<SessionEvent>,
+    generation: u64,
+    terminal: Option<&TerminalState>,
+    gate: Option<&FlowGate>,
+) {
+    use zeeterm_core::zmodem::{FeedAction, WorkerDone, ZmodemBridge, ZmodemConfig};
+
     let mut in_flight: Option<BoxFuture<'_, Result<(), String>>> = None;
+    let (zmodem_out_tx, mut zmodem_out_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (zmodem_ev_tx, mut zmodem_ev_rx) = mpsc::unbounded_channel();
+    let mut zmodem = ZmodemBridge::new(ZmodemConfig::default(), zmodem_out_tx, zmodem_ev_tx);
+    let mut zmodem_done: Option<tokio::sync::oneshot::Receiver<WorkerDone>> = None;
+
     loop {
         tokio::select! {
             // 关闭不排在队列和写入后面。发送端被丢掉（后端没了）同样当作关闭。
-            _ = signals.closing.changed() => break,
+            _ = signals.closing.changed() => {
+                zmodem.shutdown();
+                break;
+            }
             // 窗口大小和普通写入一样一次只进行一个（在途写入没完成前不取）；取的永远是最新的尺寸，
             // 堵塞期间改了多次也只发最后一次。发送端没了就是后端被丢掉，按关闭处理。
             changed = signals.resizes.changed(), if in_flight.is_none() => {
                 if changed.is_err() {
+                    zmodem.shutdown();
                     break;
                 }
                 let latest = *signals.resizes.borrow_and_update();
@@ -972,6 +1061,7 @@ async fn session_loop<W: ShellIo, S: ShellSource>(
             result = finish_in_flight(&mut in_flight) => {
                 in_flight = None;
                 if let Err(err) = result {
+                    zmodem.shutdown();
                     let _ = events.send(SessionEvent::Error {
                         generation,
                         message: format!("{}{err}", t(BackendMsg::WriteRemoteFailed)),
@@ -979,21 +1069,81 @@ async fn session_loop<W: ShellIo, S: ShellSource>(
                     break;
                 }
             }
+            Some(ev) = zmodem_ev_rx.recv() => {
+                forward_zmodem_event(ev, generation, events);
+            }
+            Some(bytes) = zmodem_out_rx.recv(), if in_flight.is_none() => {
+                in_flight = Some(writer.write(bytes));
+            }
+            done = wait_zmodem_done(&mut zmodem_done) => {
+                zmodem_done = None;
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    forward_zmodem_event(ev, generation, events);
+                }
+                if let Some(done) = done {
+                    let leftover = zmodem.finish_worker(done);
+                    if !leftover.is_empty() {
+                        if let Some(g) = gate {
+                            g.on_sent(leftover.len());
+                        }
+                        if let Some(terminal) = terminal {
+                            terminal.feed(&leftover);
+                        }
+                        let _ = events.send(SessionEvent::Data {
+                            generation,
+                            bytes: leftover,
+                        });
+                    }
+                    while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                        forward_zmodem_event(ev, generation, events);
+                    }
+                }
+            }
             event = stream.next_event() => {
                 match event {
-                    Some(event) => {
-                        let exit = matches!(event, ShellEvent::Exit(_) | ShellEvent::Closed);
-                        // AI 终端执行要看的状态（备用屏幕 + 提示符尾部）：在原始数据上旁路喂，
-                        // 不受显示过滤影响。
-                        if let (Some(terminal), ShellEvent::Data(bytes)) = (terminal, &event) {
-                            terminal.feed(bytes);
+                    Some(ShellEvent::Data(bytes)) => {
+                        let raw_len = bytes.len();
+                        match zmodem.feed_rx(&bytes) {
+                            FeedAction::Consumed => {
+                                if let Some(g) = gate {
+                                    g.on_ack(raw_len);
+                                }
+                            }
+                            FeedAction::Pass { bytes: pass, .. } => {
+                                let acked = raw_len.saturating_sub(pass.len());
+                                if acked > 0
+                                    && let Some(g) = gate
+                                {
+                                    g.on_ack(acked);
+                                }
+                                if !pass.is_empty() {
+                                    if let Some(terminal) = terminal {
+                                        terminal.feed(&pass);
+                                    }
+                                    let _ = events.send(SessionEvent::Data {
+                                        generation,
+                                        bytes: pass,
+                                    });
+                                }
+                            }
                         }
-                        let _ = events.send(map_core_event(event, generation));
-                        if exit {
-                            break;
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            forward_zmodem_event(ev, generation, events);
                         }
                     }
+                    Some(event) => {
+                        zmodem.shutdown();
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            forward_zmodem_event(ev, generation, events);
+                        }
+                        let _ = events.send(map_core_event(event, generation));
+                        break;
+                    }
                     None => {
+                        zmodem.shutdown();
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            forward_zmodem_event(ev, generation, events);
+                        }
                         let _ = events.send(SessionEvent::Exit {
                             generation,
                             code: None,
@@ -1012,7 +1162,10 @@ async fn session_loop<W: ShellIo, S: ShellSource>(
                     Some(TermCommand::Session(SessionCommand::Resize(size))) => {
                         in_flight = Some(writer.resize(size.cols as u16, size.rows as u16));
                     }
-                    Some(TermCommand::Session(SessionCommand::Close)) | None => break,
+                    Some(TermCommand::Session(SessionCommand::Close)) | None => {
+                        zmodem.shutdown();
+                        break;
+                    }
                     Some(TermCommand::AiWrite { payload, marker, command, agent, slot }) => {
                         // 真正写之前最后核对一次（审计 C04）：排队期间点了停止 / 移出了目标，
                         // 这条旧命令就丢掉，调用方拿到原因，终端里什么都不出现。
@@ -1038,6 +1191,14 @@ async fn session_loop<W: ShellIo, S: ShellSource>(
                     }
                     Some(TermCommand::AiTimedOut { marker }) => {
                         let _ = events.send(SessionEvent::AiRelease { generation, marker });
+                    }
+                    Some(TermCommand::Zmodem(cmd)) => {
+                        if let Some(rx) = zmodem.handle_command(cmd) {
+                            zmodem_done = Some(rx);
+                        }
+                        while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                            forward_zmodem_event(ev, generation, events);
+                        }
                     }
                 }
             }

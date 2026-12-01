@@ -22,6 +22,7 @@ pub mod terminal_assist;
 pub(crate) mod test_util;
 pub mod updater;
 pub mod x11;
+pub mod zmodem;
 
 pub use error::{ErrorWithCode, ZeetermError};
 pub use model::{

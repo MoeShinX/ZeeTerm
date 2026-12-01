@@ -4,8 +4,10 @@
 //! [`SessionEvent`]，界面线程每帧调用 [`SessionDriver::poll`]。测试里的假后端
 //! 不依赖网络，只验证写入 → 回显 → 终端 → 账本这条链路和代次隔离。
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 
+use zeeterm_core::zmodem::{ZmodemDirection, ZmodemOutcome, ZmodemProgress};
 use zeeterm_terminal::Size;
 
 use crate::schedule::PollOutcome;
@@ -53,6 +55,21 @@ pub enum SessionEvent {
     AiRelease {
         generation: u64,
         marker: String,
+    },
+    /// 检测到远端发起 ZMODEM（`sz` / `rz`），等界面选目录或文件。
+    ZmodemOffer {
+        generation: u64,
+        direction: ZmodemDirection,
+    },
+    /// ZMODEM 传输进度更新。
+    ZmodemProgress {
+        generation: u64,
+        progress: ZmodemProgress,
+    },
+    /// ZMODEM 传输结束（成功、取消或失败）。
+    ZmodemFinished {
+        generation: u64,
+        outcome: ZmodemOutcome,
     },
 }
 
@@ -108,6 +125,15 @@ pub trait SessionBackend: Send {
     /// 和写端自己的代次不符就丢掉（重连后旧会话的迟到回复不能进新连接）。
     /// 默认不处理：没有真实远端的写端（回环演示、占位）若把它回显出来，会在屏幕上冒出乱码。
     fn send_reply(&mut self, _generation: u64, _bytes: Vec<u8>) {}
+
+    /// 接受 ZMODEM 接收请求（`sz`），将文件保存到 `dir`。
+    fn zmodem_accept_receive(&mut self, _generation: u64, _dir: PathBuf) {}
+
+    /// 接受 ZMODEM 发送请求（`rz`），将 `files` 发往远端。
+    fn zmodem_accept_send(&mut self, _generation: u64, _files: Vec<PathBuf>) {}
+
+    /// 取消当前等待或进行中的 ZMODEM 传输。
+    fn zmodem_cancel(&mut self, _generation: u64) {}
 }
 
 /// 最简单的写端：命令进通道，由会话线程消费。
@@ -199,6 +225,9 @@ pub struct SessionDriver<F: ByteFilter> {
     exited: Option<SessionExit>,
     /// 上一次 `poll` 是不是因为预算用完而停下的（通道里可能还有积压）。
     backlog: bool,
+    zmodem_offer: Option<ZmodemDirection>,
+    zmodem_progress: Option<ZmodemProgress>,
+    zmodem_finished: Option<ZmodemOutcome>,
 }
 
 impl<F: ByteFilter> SessionDriver<F> {
@@ -208,6 +237,9 @@ impl<F: ByteFilter> SessionDriver<F> {
             events,
             exited: None,
             backlog: false,
+            zmodem_offer: None,
+            zmodem_progress: None,
+            zmodem_finished: None,
         }
     }
 
@@ -280,6 +312,37 @@ impl<F: ByteFilter> SessionDriver<F> {
                     self.pump.ai_release(generation, &marker);
                     changed = true;
                 }
+                SessionEvent::ZmodemOffer {
+                    generation,
+                    direction,
+                } => {
+                    if generation == self.pump.generation() {
+                        self.zmodem_offer = Some(direction);
+                        self.zmodem_progress = None;
+                        self.zmodem_finished = None;
+                        changed = true;
+                    }
+                }
+                SessionEvent::ZmodemProgress {
+                    generation,
+                    progress,
+                } => {
+                    if generation == self.pump.generation() {
+                        self.zmodem_progress = Some(progress);
+                        changed = true;
+                    }
+                }
+                SessionEvent::ZmodemFinished {
+                    generation,
+                    outcome,
+                } => {
+                    if generation == self.pump.generation() {
+                        self.zmodem_offer = None;
+                        self.zmodem_progress = None;
+                        self.zmodem_finished = Some(outcome);
+                        changed = true;
+                    }
+                }
             }
         }
         // 预算用完时通道里多半还有东西；下一次轮询接着处理。
@@ -320,6 +383,18 @@ impl<F: ByteFilter> SessionDriver<F> {
 
     pub fn pump_mut(&mut self) -> &mut SessionPump<F> {
         &mut self.pump
+    }
+
+    pub fn take_zmodem_offer(&mut self) -> Option<ZmodemDirection> {
+        self.zmodem_offer.take()
+    }
+
+    pub fn zmodem_progress(&self) -> Option<&ZmodemProgress> {
+        self.zmodem_progress.as_ref()
+    }
+
+    pub fn take_zmodem_finished(&mut self) -> Option<ZmodemOutcome> {
+        self.zmodem_finished.take()
     }
 }
 
