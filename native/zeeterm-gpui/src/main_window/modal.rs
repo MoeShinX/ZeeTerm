@@ -307,6 +307,8 @@ pub enum Modal {
     SshImport(Box<super::ssh_import::SshImportDialog>),
     /// 从 CSV 文件导入主机：预览、勾选、导入（U64）；状态较大，装箱。
     HostCsvImport(Box<super::host_csv_ui::HostCsvImportDialog>),
+    /// 从 JSON 文件导入快捷命令：预览、合并/替换、导入（U64）；状态较大，装箱。
+    QuickJsonImport(Box<super::quick_json_ui::QuickJsonImportDialog>),
     /// 设置 → 凭据的「新建密码 / 私钥文件 / 导入私钥」：新建凭据对话框；表单状态在
     /// `MainWindow::keychain`（编辑已选中的凭据仍用列表下方的表单，不走这里）。
     Identity,
@@ -374,6 +376,7 @@ impl Modal {
                     | Self::Identity
                     | Self::SshImport(_)
                     | Self::HostCsvImport(_)
+                    | Self::QuickJsonImport(_)
                     | Self::CrashReport(_)
             ))
             || matches!(self, Self::HostProps(_))
@@ -630,6 +633,7 @@ impl MainWindow {
             Some(Modal::InstallKey(_)) => self.submit_install_key(window, cx),
             Some(Modal::SshImport(_)) => self.ssh_import_confirm(window, cx),
             Some(Modal::HostCsvImport(_)) => self.host_csv_confirm(window, cx),
+            Some(Modal::QuickJsonImport(_)) => self.quick_json_confirm(true, window, cx),
             Some(Modal::Unsaved(_)) => self.answer_unsaved(true, window, cx),
             // 恢复提示每一项有自己的按钮，回车不替用户选。
             Some(Modal::Recovery(_)) => {}
@@ -818,6 +822,10 @@ impl MainWindow {
             Modal::HostCsvImport(dialog) => (
                 super::host_csv_ui::DIALOG_WIDTH,
                 self.host_csv_import_body(dialog, tokens, cx),
+            ),
+            Modal::QuickJsonImport(dialog) => (
+                super::quick_json_ui::DIALOG_WIDTH,
+                self.quick_json_import_body(dialog, tokens, cx),
             ),
             Modal::CommandPalette(dialog) => (560.0, self.palette_body(dialog, tokens, cx)),
         };
