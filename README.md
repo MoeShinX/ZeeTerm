@@ -37,11 +37,9 @@
 
 ## ⚡ Rebuilt for native rendering
 
-ZeeTerm is the **GPUI native rebuild of [Z-SSH](https://github.com/MoeShinX/Z-SSH)**. Its desktop interface and terminal rendering are implemented in Rust, with GPUI handling the UI and the Alacritty terminal engine maintaining terminal state.
+ZeeTerm's desktop interface and terminal rendering are implemented in Rust, with GPUI handling the UI and the Alacritty terminal engine maintaining terminal state.
 
-**No Electron. No WebView2. No embedded browser UI.** The desktop application does not require a Node.js runtime. It retains the shared SSH, SFTP, storage, and synchronization core while replacing the Tauri + React frontend with native rendering.
-
-ZeeTerm installs separately from Z-SSH, uses its own data directory, and can coexist with it.
+**No Electron. No WebView2. No embedded browser UI.** The desktop application does not require a Node.js runtime.
 
 ![ZeeTerm workspace: split terminal panes, host tree and snippets bar](docs/images/terminal-split.png)
 
@@ -117,8 +115,6 @@ On Apple Silicon you can also use [Homebrew](https://brew.sh/) (the cask does no
 3. When you save a password, and the first time you start a newly updated version, macOS may ask whether "ZeeTerm wants to use the keychain". Choose **Always Allow**.
 
 There is no in-app auto-update on macOS yet (both architectures only show a notice). To update, run `brew upgrade --cask zeeterm`, or download the new version for your architecture from [GitHub Releases](https://github.com/MoeShinX/ZeeTerm/releases/latest) and replace ZeeTerm in Applications; your data and saved hosts are not affected. Data is stored in `~/Library/Application Support/ZeeTerm` (`ZEETERM_DATA_DIR` still takes priority).
-
-**Coming from Z-SSH?** ZeeTerm is a fresh rewrite and does not import Z-SSH data. If you still need Z-SSH, download one of its [older releases](https://github.com/MoeShinX/Z-SSH/releases).
 
 ## 🔐 Security & data ownership
 

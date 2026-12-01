@@ -10,9 +10,9 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE.
 
-ZeeTerm is derived from Z-SSH (https://github.com/MoeShinX/Z-SSH), an earlier
-SSH client by the same authors; the core library under crates/ and the first
-version of the native application under native/ come from it.
+ZeeTerm is derived from Z-SSH, an earlier SSH client by the same authors; the
+core library under crates/ and the first version of the native application
+under native/ come from it.
 
 --------------------------------------------------------------------------------
 Third-party code
