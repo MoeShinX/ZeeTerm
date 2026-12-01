@@ -11,6 +11,7 @@ pub mod host_csv;
 pub mod model;
 pub mod pathnorm;
 pub mod process_util;
+pub mod quick_commands;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;

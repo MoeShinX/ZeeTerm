@@ -306,46 +306,13 @@ fn rule_for(key: &str) -> Option<Rule> {
     })
 }
 
-/// 快捷命令最多这么多条、整个列表序列化后最多这么多字节。
-pub const QUICK_COMMANDS_MAX: usize = 500;
-pub const QUICK_COMMANDS_MAX_BYTES: usize = 256 * 1024;
+/// 快捷命令最多这么多条、整个列表序列化后最多这么多字节（定义在 `crate::quick_commands` 共用）。
+pub use crate::quick_commands::{QUICK_COMMANDS_MAX, QUICK_COMMANDS_MAX_BYTES};
 
-/// 快捷命令列表（设置里存的是 JSON 数组序列化成的字符串）：每条要有 id、name、command，
-/// group 可选，enter 是布尔，no_suggest（排除自动建议）可选布尔，color 可选（短字符串、无控制字符；不限定成现在的预设 id，
-/// 以后加新颜色时老版本不会把整份同步配置判成坏的）。不认识的字段一律忽略，不会判坏。命令正文允许换行和 Tab（多行命令），别的控制字符不收——
-/// 它会原样发进别人的终端，ESC 之类的控制序列能改终端状态。
+/// 快捷命令列表（设置里存的是 JSON 数组序列化成的字符串）：与导入模块共用同一套校验规则
+/// （见 `crate::quick_commands::check_sync_quick_commands`）。
 fn check_quick_commands(value: &Value) -> bool {
-    let Some(text) = value.as_str() else {
-        return false;
-    };
-    if text.len() > QUICK_COMMANDS_MAX_BYTES {
-        return false;
-    }
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
-        return false;
-    };
-    let field = |item: &Value, key: &str, max: usize, multiline: bool| -> bool {
-        match item.get(key) {
-            Some(Value::String(text)) => {
-                text.chars().count() <= max
-                    && !text
-                        .chars()
-                        .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
-            }
-            _ => false,
-        }
-    };
-    items.len() <= QUICK_COMMANDS_MAX
-        && items.iter().all(|item| {
-            item.is_object()
-                && field(item, "id", 64, false)
-                && field(item, "name", 100, false)
-                && field(item, "command", 8000, true)
-                && (item.get("group").is_none() || field(item, "group", 50, false))
-                && (item.get("color").is_none() || field(item, "color", 20, false))
-                && item.get("enter").is_none_or(Value::is_boolean)
-                && item.get("no_suggest").is_none_or(Value::is_boolean)
-        })
+    crate::quick_commands::check_sync_quick_commands(value)
 }
 
 /// 高亮规则最多这么多条（和界面 `MAX_RULES` 一致）。
