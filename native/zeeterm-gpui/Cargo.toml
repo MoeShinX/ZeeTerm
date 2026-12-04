@@ -1,6 +1,6 @@
 [package]
 name = "zeeterm-gpui"
-description = "ZeeTerm: native (GPUI) SSH client application for Windows"
+description = "ZeeTerm: native (GPUI) SSH client application"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 # ZeeTerm 开发约定
 
-ZeeTerm 是 Z-SSH 的 GPUI 原生版：只面向 Windows 10/11 x64 的 SSH 客户端（终端、SFTP、远端编辑器、AI 运维助手），全部用 Rust 写，界面是 GPUI。本仓库只含原生版需要的部分：`crates/`（共用核心库）、`native/`（应用本体与安装包）、`scripts/`。
+ZeeTerm 是 Z-SSH 的 GPUI 原生版：面向 Windows 10/11 x64、Linux（x86_64 / ARM64）和 macOS（Apple Silicon / Intel，预览）的 SSH 客户端（终端、SFTP、远端编辑器、AI 运维助手），全部用 Rust 写，界面是 GPUI。本仓库只含原生版需要的部分：`crates/`（共用核心库）、`native/`（应用本体与安装包）、`scripts/`。
 
 ## 工作方式
 
@@ -18,7 +18,7 @@ ZeeTerm 是 Z-SSH 的 GPUI 原生版：只面向 Windows 10/11 x64 的 SSH 客�
 
 ## 环境
 
-- Windows 10/11 x64、Rust（版本由 `rust-toolchain.toml` 固定，MSVC 工具链）、VS 2022 C++ 生成工具。打安装包还要 NSIS。
+- Windows 10/11 x64、Rust（版本由 `rust-toolchain.toml` 固定，MSVC 工具链）、VS 2022 C++ 生成工具。打安装包还要 NSIS。Linux、macOS 的构建前提见 README / CI。
 - **构建不能依赖 CMake / NASM**：`russh` 必须关掉默认特性，用 `ring` 后端。
 - cargo 下载失败时按自己的环境走本地代理（例如 `HTTPS_PROXY=http://127.0.0.1:<端口>`）。
 
@@ -32,7 +32,7 @@ ZeeTerm 是 Z-SSH 的 GPUI 原生版：只面向 Windows 10/11 x64 的 SSH 客�
 
 ## 可移植性
 
-ZeeTerm 要能在**别人的 Windows 10/11** 上用，不能只照着开发这台电脑写。
+ZeeTerm 要能在**别人的电脑**上用，不能只照着开发这台电脑写。
 
 - 要照顾的差异：不同的用户名（含空格、含中文，如 `C:\Users\张 三`）、不同的安装方式、不同版本、没装某个智能体、配置文件不存在或写法不同。
 - 任务卡里写的"本机是 xx 版本 / 装在某处 / 配置里有 xx"只是**一个测试用例**，不是唯一要支持的情况：实现按"一般情况"写（版本按 `--help` / `--version` 探测，路径按候选清单找，配置按容错读）。
