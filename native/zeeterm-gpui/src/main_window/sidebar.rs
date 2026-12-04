@@ -11,7 +11,7 @@ use ::gpui::{
     px,
 };
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::*;
@@ -186,7 +186,7 @@ impl HeaderAction {
         match self.kind {
             HeaderKind::NewHost => Icon::new(IconName::Plus),
             HeaderKind::NewGroup => Icon::new(crate::icons::Ico::FolderPlus),
-            HeaderKind::ImportExport => Icon::new(crate::icons::Ico::FileInput),
+            HeaderKind::ImportExport => Icon::new(crate::icons::Ico::ArrowUpDown),
         }
     }
 }
@@ -430,8 +430,10 @@ impl MainWindow {
                             return self.render_import_export_button(
                                 action.id,
                                 px(26.0),
+                                true,
                                 tokens,
                                 &entity,
+                                cx,
                             );
                         }
                         div()
@@ -723,8 +725,10 @@ impl MainWindow {
             .child(self.render_import_export_button(
                 "tree-collapsed-import-export",
                 px(28.0),
+                false,
                 tokens,
                 &entity,
+                cx,
             ))
     }
 
@@ -733,17 +737,33 @@ impl MainWindow {
         &self,
         id: &'static str,
         size: ::gpui::Pixels,
+        muted: bool,
         tokens: &Tokens,
         entity: &Entity<Self>,
+        cx: &App,
     ) -> AnyElement {
         let tokens = *tokens;
         let entity = entity.clone();
+        // 抬头里要和旁边的「新建主机 / 新建分组」一样是暗色图标、悬停出底色。Button 自己已经登记了
+        // 悬停样式，再叠一次 `.hover()` 会在调试版触发 GPUI 的「hover style already set」断言，
+        // 所以颜色只能通过自定义配色交给 Button。
+        let muted_variant = muted.then(|| {
+            ButtonCustomVariant::new(cx)
+                .foreground(tokens.text_muted)
+                .hover(tokens.hover)
+                .active(tokens.hover)
+        });
         Button::new(id)
-            .ghost()
+            .map(|b| match muted_variant {
+                Some(variant) => b
+                    .custom(variant)
+                    .rounded(px(crate::app_theme::CARD_RADIUS - 4.0)),
+                None => b.ghost(),
+            })
             .compact()
             .size(size)
             .p_0()
-            .icon(Icon::new(crate::icons::Ico::FileInput).size_4())
+            .icon(Icon::new(crate::icons::Ico::ArrowUpDown).size_4())
             .tooltip(t(SidebarMsg::ImportExport))
             .dropdown_menu(move |menu, _window, _cx| {
                 let (e_ssh, e_csv, e_exp, e_tpl) = (
