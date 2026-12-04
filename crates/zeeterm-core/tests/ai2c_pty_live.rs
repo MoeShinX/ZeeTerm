@@ -21,7 +21,7 @@ use zeeterm_core::ai::pty::{
 use zeeterm_core::ai::shell_kind::{
     build_shell_probe_command, classify_shell_name, parse_shell_probe_output, SHELL_PROBE_TIMEOUT,
 };
-use zeeterm_core::ssh::{Connection, Pooled, ShellEvent, ShellSession};
+use zeeterm_core::ssh::{Connection, ShellEvent, ShellSession};
 
 use common::{serial, TempKnownHosts, TestServer};
 
@@ -393,7 +393,7 @@ async fn shell_probe_detects_posix_on_the_test_server() {
     let kind = probe_shell_kind(&connection).await;
     let Some(kind) = kind else {
         println!("跳过 shell_probe_detects_posix_on_the_test_server：三次探测都没跑完（链路慢？）");
-        connection.close().await;
+        let _ = connection.disconnect().await;
         return;
     };
     assert_eq!(
@@ -402,7 +402,7 @@ async fn shell_probe_detects_posix_on_the_test_server() {
         "测试服务器要识别成 POSIX（认不出说明分类或探测命令有问题）"
     );
     println!("远端 shell 探测：测试服务器识别为 POSIX");
-    connection.close().await;
+    let _ = connection.disconnect().await;
 }
 
 /// 取一段文本的尾部（诊断输出用）。

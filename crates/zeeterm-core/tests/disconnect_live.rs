@@ -4,8 +4,8 @@
 //! 验证：
 //!
 //! - 挂在这条连接上的所有 shell 都收到结束（界面据此显示"已断开"）
-//! - 池子里那条连接被剔除
-//! - 再打开会新建连接、重新认证
+//! - `Connection::is_closed()` 变为 true
+//! - 再通过 `Connection::connect_chain` 重建连接可以重新认证并正常打开 shell
 //!
 //! 需要测试服务器；环境变量不全时跳过并打印原因。
 
@@ -22,8 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
 use zeeterm_core::ssh::{
-    AuthConfig, ChainHop, ConnectionPool, HostKeyDecision, PoolConfig, PromptKind, ShellEvent,
-    ShellSession,
+    AuthConfig, ChainHop, Connection, HostKeyDecision, PromptKind, ShellEvent, ShellSession,
 };
 
 use common::{run_marker, serial, MockInteractor, TempKnownHosts, TestServer};
@@ -32,8 +31,8 @@ use common::{run_marker, serial, MockInteractor, TempKnownHosts, TestServer};
 const MARKER_TIMEOUT: Duration = Duration::from_secs(15);
 /// 掐线之后等会话发现的时限。keepalive 大约 90 秒能发现；TCP 断开是立刻的。
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
-/// 等池子剔除死连接的时限。
-const POOL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 等连接本身上报已关闭的时限。
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 本机的小 TCP 转发器：把流量转给测试服务器，可以把**已经建立**的连接一键切断，
 /// 之后还能继续接新的连接。
@@ -116,15 +115,15 @@ async fn wait_shell_ends(shell: &mut ShellSession, limit: Duration) -> bool {
 }
 
 #[tokio::test]
-async fn a_cut_connection_takes_down_all_shells_and_leaves_the_pool() {
-    if !common::full_live("a_cut_connection_takes_down_all_shells_and_leaves_the_pool") {
+async fn a_cut_connection_takes_down_all_shells() {
+    if !common::full_live("a_cut_connection_takes_down_all_shells") {
         return;
     }
     let _serial = serial().await;
     let server = match TestServer::from_env() {
         Ok(server) => server,
         Err(reason) => {
-            println!("跳过 a_cut_connection_takes_down_all_shells_and_leaves_the_pool：{reason}");
+            println!("跳过 a_cut_connection_takes_down_all_shells：{reason}");
             return;
         }
     };
@@ -136,9 +135,6 @@ async fn a_cut_connection_takes_down_all_shells_and_leaves_the_pool() {
         HostKeyDecision::TrustAndSave,
         vec![Some(&server.password), Some(&server.password)],
     ));
-    let pool = ConnectionPool::new(PoolConfig {
-        idle_timeout: Duration::from_secs(1),
-    });
 
     // 穿过本机转发器连测试服务器：链路中间有一个可以被切断的点
     let hop = ChainHop {
@@ -152,24 +148,17 @@ async fn a_cut_connection_takes_down_all_shells_and_leaves_the_pool() {
         legacy_algorithms: false,
     };
 
-    let guard = pool
-        .acquire(
-            5,
-            "v1",
-            vec![hop.clone()],
-            Arc::clone(&interactor) as Arc<_>,
-        )
-        .await
-        .expect("经本机转发建连接失败");
+    let connection =
+        Connection::connect_chain(vec![hop.clone()], Arc::clone(&interactor) as Arc<_>)
+            .await
+            .expect("经本机转发建连接失败");
 
     // 同一条连接上开两个 shell，先确认都能用
-    let mut first = guard
-        .connection()
+    let mut first = connection
         .open_shell(80, 24)
         .await
         .expect("开第一个 shell 失败");
-    let mut second = guard
-        .connection()
+    let mut second = connection
         .open_shell(80, 24)
         .await
         .expect("开第二个 shell 失败");
@@ -197,41 +186,35 @@ async fn a_cut_connection_takes_down_all_shells_and_leaves_the_pool() {
     assert!(second_ended, "第二个 shell 没有发现断开");
     println!("两个 shell 都收到了断开");
 
-    // 池子里这条连接要被剔除
-    let deadline = Instant::now() + POOL_TIMEOUT;
+    // 连接本身也要变成已关闭
+    let deadline = Instant::now() + CLOSE_TIMEOUT;
     loop {
-        if pool.connection_of(5).is_none() {
+        if connection.is_closed() {
             break;
         }
         if Instant::now() >= deadline {
-            panic!("断开的连接还留在池子里");
+            panic!("断开的连接没有标记为 is_closed");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    drop((first, second));
-    drop(guard);
+    drop((first, second, connection));
 
     // 再打开：新建连接、重新认证（指纹已经存过，看密码问题出现了两次）
-    let again = pool
-        .acquire(5, "v1", vec![hop], Arc::clone(&interactor) as Arc<_>)
+    let again = Connection::connect_chain(vec![hop], Arc::clone(&interactor) as Arc<_>)
         .await
         .expect("断线之后应该能重新建连接");
-    assert!(again.is_fresh(), "断线之后打开的必须是新连接");
     assert_eq!(
         interactor.asked_kinds(),
         vec![PromptKind::Password, PromptKind::Password],
         "重建时要重新认证"
     );
-    let mut shell = again
-        .connection()
-        .open_shell(80, 24)
-        .await
-        .expect("开 shell 失败");
+    let mut shell = again.open_shell(80, 24).await.expect("开 shell 失败");
     let out = run_marker(&mut shell, "CUT_AGAIN", MARKER_TIMEOUT).await;
     assert!(
         out.contains("ZEETERM_CUT_AGAIN_42"),
         "重建后的会话不可用：{}",
         server.sanitize(&out)
     );
+    let _ = again.disconnect().await;
     println!("断线后重新打开会新建连接并重新认证");
 }
