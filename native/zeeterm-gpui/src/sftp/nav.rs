@@ -2,6 +2,7 @@
 //! 右键点击时的选择处理。动作怎么执行（删除、改名、传输……）在 `ops` / `transfer`。
 
 use std::path::PathBuf;
+use std::sync::{OnceLock, mpsc};
 
 use ::gpui::{KeyDownEvent, Window};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -48,17 +49,78 @@ pub(super) fn last_local_dir(host_id: i64) -> Option<String> {
     crate::main_window::page_logic::setting_text(Some(&raw)).filter(|dir| !dir.trim().is_empty())
 }
 
-/// 在后台线程里记下本地栏现在所在的目录（界面线程不等数据库）。写失败不打扰用户，下次回到下载文件夹而已。
-fn remember_last_local(host_id: i64, dir: String) {
-    std::thread::spawn(move || {
-        let Ok(db) = crate::host_db::open_database() else {
+/// 合并一批「记录本地栏目录」请求：同一主机连续多条只保留最后一条，不同主机互不影响，
+/// 保持各主机最终更新的先后顺序。
+fn coalesce_last_local(batch: Vec<(i64, String)>) -> Vec<(i64, String)> {
+    let mut out: Vec<(i64, String)> = Vec::new();
+    for (host_id, dir) in batch {
+        if let Some(pos) = out.iter().position(|(id, _)| *id == host_id) {
+            out.remove(pos);
+        }
+        out.push((host_id, dir));
+    }
+    out
+}
+
+/// 进程内唯一一条后台写入线程的通道：第一次记录本地栏目录时懒建。
+static LAST_LOCAL_WRITER: OnceLock<Option<mpsc::Sender<(i64, String)>>> = OnceLock::new();
+
+fn last_local_writer() -> Option<&'static mpsc::Sender<(i64, String)>> {
+    LAST_LOCAL_WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("sftp-last-local".into())
+                .spawn(move || run_last_local_writer(rx, write_last_local_batch))
+            {
+                Ok(_) => Some(tx),
+                Err(err) => {
+                    tracing::debug!(%err, "启动本地栏目录写入线程失败");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// 后台写入循环：每收到一条就把通道里积压的请求全部取出按主机合并再落盘；
+/// 某次打开数据库或写盘失败时只记 debug 日志，不退出线程，下一条照常重试。
+fn run_last_local_writer<F>(rx: mpsc::Receiver<(i64, String)>, mut write_batch: F)
+where
+    F: FnMut(&[(i64, String)]),
+{
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            batch.push(next);
+        }
+        let coalesced = coalesce_last_local(batch);
+        write_batch(&coalesced);
+    }
+}
+
+fn write_last_local_batch(entries: &[(i64, String)]) {
+    let db = match crate::host_db::open_database() {
+        Ok(db) => db,
+        Err(err) => {
+            tracing::debug!(%err, "打开数据库记录本地栏目录失败");
             return;
-        };
-        let value = crate::main_window::page_logic::setting_json(&dir);
-        if let Err(err) = db.setting_set(&last_local_key(host_id), &value) {
+        }
+    };
+    for (host_id, dir) in entries {
+        let value = crate::main_window::page_logic::setting_json(dir);
+        if let Err(err) = db.setting_set(&last_local_key(*host_id), &value) {
             tracing::debug!(%err, "记录本地栏最后所在的目录失败");
         }
-    });
+    }
+}
+
+/// 在单条后台写入线程里按投递顺序记下本地栏现在所在的目录（界面线程不等数据库）。
+/// 写失败不打扰用户，下次回到下载文件夹而已。
+fn remember_last_local(host_id: i64, dir: String) {
+    if let Some(tx) = last_local_writer() {
+        let _ = tx.send((host_id, dir));
+    }
 }
 
 impl SftpDemo {
@@ -751,5 +813,92 @@ impl SftpDemo {
         }
         let selected = pane.selected();
         (selected.len() == 1).then(|| selected[0].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::{coalesce_last_local, run_last_local_writer};
+
+    #[test]
+    fn coalesce_last_local_keeps_last_per_host_and_preserves_order() {
+        assert!(coalesce_last_local(Vec::new()).is_empty());
+
+        // 同一台主机连续多次换目录：只留最后一次。
+        let same_host = coalesce_last_local(vec![
+            (1, "/a".to_owned()),
+            (1, "/a/b".to_owned()),
+            (1, "/a/b/c".to_owned()),
+        ]);
+        assert_eq!(same_host, vec![(1, "/a/b/c".to_owned())]);
+
+        // 不同主机互不影响，顺序保持不变。
+        let distinct = coalesce_last_local(vec![
+            (1, "/first".to_owned()),
+            (2, "/second".to_owned()),
+            (3, "/third".to_owned()),
+        ]);
+        assert_eq!(
+            distinct,
+            vec![
+                (1, "/first".to_owned()),
+                (2, "/second".to_owned()),
+                (3, "/third".to_owned()),
+            ]
+        );
+
+        // 交错投递：同一主机合并为最后一条，并按最终更新顺序排列。
+        let mixed = coalesce_last_local(vec![
+            (1, "/h1/a".to_owned()),
+            (2, "/h2/x".to_owned()),
+            (1, "/h1/b".to_owned()),
+            (3, "/h3/m".to_owned()),
+            (2, "/h2/y".to_owned()),
+        ]);
+        assert_eq!(
+            mixed,
+            vec![
+                (1, "/h1/b".to_owned()),
+                (3, "/h3/m".to_owned()),
+                (2, "/h2/y".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_coalesces_queued_updates_and_survives_failed_batches() {
+        let (tx, rx) = mpsc::channel();
+        // 先连续塞进通道再启动循环，模拟快速换目录时通道已有积压。
+        tx.send((1, "/a".to_owned())).unwrap();
+        tx.send((2, "/x".to_owned())).unwrap();
+        tx.send((1, "/b".to_owned())).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut calls = 0usize;
+            run_last_local_writer(rx, |batch| {
+                calls += 1;
+                // 第一批模拟打开数据库失败（直接返回），线程不能退出；第二批应照常收到并写入。
+                let ok = calls > 1;
+                let _ = done_tx.send((ok, batch.to_vec()));
+            });
+        });
+
+        let (first_ok, first_batch) = done_rx.recv().unwrap();
+        assert!(!first_ok);
+        assert_eq!(
+            first_batch,
+            vec![(2, "/x".to_owned()), (1, "/b".to_owned())]
+        );
+
+        // 失败后继续投递新目录：后台线程仍活着并按新值写入。
+        tx.send((1, "/c".to_owned())).unwrap();
+        drop(tx);
+        let (second_ok, second_batch) = done_rx.recv().unwrap();
+        assert!(second_ok);
+        assert_eq!(second_batch, vec![(1, "/c".to_owned())]);
+        worker.join().unwrap();
     }
 }
