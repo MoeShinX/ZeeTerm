@@ -18,7 +18,6 @@ pub mod keygen;
 pub mod known_hosts;
 pub mod latency;
 pub mod os_probe;
-pub mod pool;
 pub mod processes;
 pub mod session_log;
 pub mod shell;
@@ -50,7 +49,6 @@ pub use interact::{
     SavedHostKey,
 };
 pub use known_hosts::KnownHosts;
-pub use pool::{ConnectionGuard, ConnectionPool, PoolConfig, Pooled};
 pub use processes::{
     classify_kill_failure, collect_processes, elapsed_label, kill_command, kill_verdict,
     parse_processes, processes_command, same_process, terminate_process, validate_pid, KillError,
