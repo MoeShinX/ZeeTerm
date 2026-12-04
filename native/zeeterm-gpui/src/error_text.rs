@@ -925,6 +925,37 @@ mod tests {
     use super::{CoreErrorMsg, error_text, error_text_in, fill, message_for};
     use crate::i18n::{Lang, Msg};
 
+    /// 快速连接粘贴 ssh 命令写法时新增的两条原因，中英文都要说清楚是哪一种问题。
+    #[test]
+    fn quick_connect_ssh_command_errors_read_well_in_both_languages() {
+        let twice =
+            zeeterm_core::model::parse_quick_target("ssh ops@192.0.2.10:22 -p 2222").unwrap_err();
+        let option =
+            zeeterm_core::model::parse_quick_target("ssh -i key ops@192.0.2.10").unwrap_err();
+        let (twice_zh, twice_en) = (
+            error_text_in(Lang::Zh, &twice),
+            error_text_in(Lang::En, &twice),
+        );
+        assert!(twice_zh.contains("端口写了两次"), "{twice_zh}");
+        assert!(twice_en.contains("port is given twice"), "{twice_en}");
+        let (option_zh, option_en) = (
+            error_text_in(Lang::Zh, &option),
+            error_text_in(Lang::En, &option),
+        );
+        assert!(
+            option_zh.contains("'-i'") && option_zh.contains("-p"),
+            "{option_zh}"
+        );
+        assert!(
+            option_en.contains("'-i'") && option_en.contains("-p"),
+            "{option_en}"
+        );
+        assert!(
+            !option_en.chars().any(|c| ('一'..='鿿').contains(&c)),
+            "{option_en}"
+        );
+    }
+
     /// 每一条模板都要有两个语言、且不能是空串。
     #[test]
     fn every_template_has_both_languages() {
