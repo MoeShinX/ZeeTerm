@@ -117,6 +117,13 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 窗口测试没有组件库的 Root（`push_notification` 会 panic）：同 `notice`，测试里只记下说了什么。
+        #[cfg(all(test, debug_assertions))]
+        {
+            let _ = (&window, &cx);
+            self.test_notices.push(message.to_owned());
+        }
+        #[cfg(not(all(test, debug_assertions)))]
         window.push_notification(Notification::success(message.to_owned()), cx);
     }
 

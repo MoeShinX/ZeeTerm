@@ -96,6 +96,8 @@ mod dev_acts_u59;
 #[cfg(debug_assertions)]
 mod dev_acts_u6;
 #[cfg(debug_assertions)]
+mod dev_acts_u67;
+#[cfg(debug_assertions)]
 mod dev_acts_u7;
 // U12 / U18 / U21 是双模式：MainWindow 上挂着 `DevFake` 假数据槽，生产 UI（connections_ui /
 // processes_ui）在 release 里调它的 always-None 查询，所以这三个模块无门禁（假数据逻辑和
@@ -162,6 +164,11 @@ mod quick_expand_tests;
 mod quick_json_text;
 mod quick_json_ui;
 mod quick_panel;
+mod quick_save;
+// 保存成功会发通知：窗口测试里通知只记进 `test_notices`（只在 debug 的测试里有）。
+#[cfg(test)]
+#[cfg(debug_assertions)]
+mod quick_save_tests;
 mod recovery_ui;
 mod reveal_ui;
 pub mod scope_targets;
