@@ -73,6 +73,10 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "quick.ipv6_needs_bracket" => {
             "An IPv6 address must be wrapped in brackets, e.g. root@[::1]:2222"
         }
+        "quick.port_twice" => "The port is given twice: use either -p or :port, and only once",
+        "quick.unsupported_option" => {
+            "The ssh option '{option}' is not supported; quick connect only accepts user@host plus -p port"
+        }
         "ai.endpoint_name_bad" => "The endpoint name cannot be empty or longer than 100 characters",
         "ai.endpoint_url_bad" => {
             "The endpoint URL must start with http:// or https:// and cannot contain spaces or control characters"
