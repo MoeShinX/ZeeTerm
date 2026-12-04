@@ -416,11 +416,15 @@ impl OrderState {
 // ---- 搜索框里的快速连接串 ----
 
 /// 搜索框里的文字像不像 `user@host:port` 这类快速连接串（同 `looksLikeQuickTarget`）：
-/// 没有空白，并且有 `@`，或者是 `host` / `host:port`。不认识的词仍然当搜索。
+/// 没有空白，并且有 `@`，或者是 `host` / `host:port`；粘贴来的 `ssh user@host -p 端口`
+/// 命令写法（以 `ssh ` 开头，或带 `@` 和 `-p`）也算，交给解析器去认、去报错。不认识的词仍然当搜索。
 pub fn looks_like_quick_target(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.is_empty() {
         return false;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return looks_like_ssh_command(trimmed);
     }
     if trimmed.contains('@') {
         return true;
@@ -435,6 +439,19 @@ pub fn looks_like_quick_target(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
     let port_ok = port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
     host_ok && port_ok
+}
+
+/// `ssh user@host -p 2222` 这类命令写法：以 `ssh` 词开头（大小写不敏感），或者有 `@` 又有 `-p` 词。
+fn looks_like_ssh_command(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace();
+    if words.next().is_some_and(|w| w.eq_ignore_ascii_case("ssh")) {
+        return true;
+    }
+    let port_flag = |w: &str| {
+        w.strip_prefix("-p")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+    };
+    trimmed.contains('@') && trimmed.split_whitespace().any(port_flag)
 }
 
 // ---- 同一层的排序操作 ----
@@ -1152,6 +1169,26 @@ mod tests {
             assert!(looks_like_quick_target(yes), "{yes}");
         }
         for no in ["", "  ", "two words", "web 1", "host:", "host:abc", "中文"] {
+            assert!(!looks_like_quick_target(no), "{no}");
+        }
+        // 粘贴来的 ssh 命令写法：交给解析器认（含它要报错的那些）。
+        for yes in [
+            "ssh root@192.0.2.1 -p 2222",
+            "SSH -p2222 root@192.0.2.1",
+            "ssh  root@192.0.2.1",
+            "root@192.0.2.1 -p 2222",
+            "root@192.0.2.1 -p2222",
+            "ssh -i key root@192.0.2.1",
+        ] {
+            assert!(looks_like_quick_target(yes), "{yes}");
+        }
+        // 没有 ssh 开头、也没有 @ 加 -p 的带空格文字仍是搜索；`sshd` 之类的词不算命令名。
+        for no in [
+            "sshd config",
+            "root@192.0.2.1 -x",
+            "web 1 -p 22",
+            "root@192.0.2.1 -python",
+        ] {
             assert!(!looks_like_quick_target(no), "{no}");
         }
         assert_eq!(

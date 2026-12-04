@@ -235,8 +235,10 @@ impl crate::i18n::Msg for ModalMsg {
     }
 }
 
-/// 快速连接输入的检查：要写成 `user@host[:port]`，解析规则同主机页搜索框里回车（`parse_quick_target`）。
-pub fn quick_target_check(text: &str) -> Result<(), String> {
+/// 快速连接输入的检查：要写成 `user@host[:port]`（也认粘贴来的 `ssh user@host -p 端口`），解析规则同主机页
+/// 搜索框里回车（`parse_quick_target`）。通过时返回规范写法 `user@host:port`：往下传的是它，不是用户粘进来的
+/// 原文，标签名、标题栏的二次解析和对话框里显示的地址才只有一种写法。
+pub fn quick_target_check(text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(crate::i18n::t(QuickMsg::Empty).to_owned());
@@ -245,7 +247,7 @@ pub fn quick_target_check(text: &str) -> Result<(), String> {
         return Err(crate::i18n::t(QuickMsg::Format).to_owned());
     }
     zeeterm_core::model::parse_quick_target(text)
-        .map(|_| ())
+        .map(|target| target.display())
         .map_err(|err| crate::error_text::error_text(&err))
 }
 
@@ -748,9 +750,9 @@ impl MainWindow {
     fn submit_quick_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.quick_target.read(cx).value().trim().to_owned();
         match quick_target_check(&text) {
-            Ok(()) => {
+            Ok(target) => {
                 self.modal = None;
-                self.open_quick_dialog(text, window, cx);
+                self.open_quick_dialog(target, window, cx);
             }
             Err(message) => {
                 if let Some(Modal::QuickTarget(dialog)) = &mut self.modal {
@@ -1218,6 +1220,32 @@ mod tests {
         assert!(quick_target_check("ops@192.0.2.10").is_ok());
         assert!(quick_target_check("  ops@192.0.2.10:2222 ").is_ok());
         assert!(quick_target_check("ops@[2001:db8::1]:22").is_ok());
+    }
+
+    #[test]
+    fn the_welcome_quick_connect_hands_on_the_canonical_form_for_every_spelling() {
+        for (text, canonical) in [
+            ("ops@192.0.2.10", "ops@192.0.2.10:22"),
+            ("ssh ops@192.0.2.10 -p 22022", "ops@192.0.2.10:22022"),
+            ("ssh -p2222 ops@[2001:db8::1]", "ops@[2001:db8::1]:2222"),
+            ("  SSH   ops@192.0.2.10  ", "ops@192.0.2.10:22"),
+        ] {
+            assert_eq!(quick_target_check(text).as_deref(), Ok(canonical), "{text}");
+        }
+        // 规范写法再解析一次得到同一个地址：标题栏会对标签里存的字符串再解析一次。
+        let again = quick_target_check("ops@[2001:db8::1]:2222").unwrap();
+        assert_eq!(quick_target_check(&again), Ok(again.clone()));
+    }
+
+    #[test]
+    fn the_welcome_quick_connect_names_the_problem_of_a_pasted_ssh_command() {
+        for text in [
+            "ssh ops@192.0.2.10:22 -p 2222",
+            "ssh -i key ops@192.0.2.10",
+            "ssh ops@192.0.2.10 -p",
+        ] {
+            assert!(quick_target_check(text).is_err(), "{text}");
+        }
     }
 
     #[test]

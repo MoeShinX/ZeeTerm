@@ -506,12 +506,12 @@ impl MainWindow {
         let text = self.vault_query.read(cx).value().trim().to_owned();
         if text.contains('@') && looks_like_quick_target(&text) {
             match zeeterm_core::model::parse_quick_target(&text) {
-                Ok(_) => {
-                    self.open_quick_dialog(text, window, cx);
+                Ok(target) => {
+                    self.open_quick_dialog(target.display(), window, cx);
                     return;
                 }
                 Err(err) => {
-                    self.notice_error(&err.to_string(), window, cx);
+                    self.notice_error(&crate::error_text::error_text(&err), window, cx);
                     return;
                 }
             }
