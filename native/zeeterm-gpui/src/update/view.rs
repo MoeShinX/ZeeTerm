@@ -542,7 +542,7 @@ fn command_block(command: String, tokens: &Tokens) -> AnyElement {
             .text_size(crate::typography::ui_text_px(NOTES_TEXT_SIZE))
             .text_color(tokens.text)
             .selectable(true)
-            .selection_format(SelectionFormat::Source)
+            .selection_format(SelectionFormat::Plain)
             // 内容只有一条命令 / 一个路径，但和更新说明一样不给图片和链接任何出路。
             .image_source(|_| {
                 ImageSource::Resource(Resource::Embedded("zeeterm-no-remote-images".into()))
@@ -591,7 +591,7 @@ fn notes_view(markdown: SharedString, tokens: &Tokens) -> TextView {
         .text_size(crate::typography::ui_text_px(NOTES_TEXT_SIZE))
         .text_color(tokens.text)
         .selectable(true)
-        .selection_format(SelectionFormat::Source)
+        .selection_format(SelectionFormat::Plain)
         .style(
             TextViewStyle::default()
                 .paragraph_gap(rems(0.5))
@@ -645,6 +645,8 @@ mod tests {
     #[test]
     fn the_notes_view_blocks_remote_images_and_routes_links_through_the_https_gate() {
         let body = production_source();
+        // 选中复制给看到的字（命令代码块不带围栏，说明里的行内代码不带反引号）。
+        assert!(!body.contains(concat!("SelectionFormat::", "Source")));
         // 图片：每个 TextView 都得覆盖 image_source，指向不存在的内嵌资源。
         assert!(body.contains(".image_source("));
         assert!(body.contains("zeeterm-no-remote-images"));
