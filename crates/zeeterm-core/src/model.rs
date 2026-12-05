@@ -46,23 +46,60 @@ impl QuickTarget {
     }
 }
 
-/// 解析 `user@host`、`user@host:port`、`user@[::1]:2222`。
+/// 解析 `user@host`、`user@host:port`、`user@[::1]:2222`，以及粘贴来的 `ssh` 命令写法：
+/// `ssh user@host -p 2222`、`ssh -p2222 user@host`、`user@host -p 2222`。
 ///
 /// 用户名是必须的：快速连接入口只接受带用户名的写法，裸主机名留给主机库。
 /// IPv6 必须加方括号，否则 `::` 里的冒号和端口分隔符无法区分。
+///
+/// 命令写法里除 `-p` 以外的选项一律报错：悄悄忽略 `-i` / `-J` 会让连接走错认证或路由。
 pub fn parse_quick_target(s: &str) -> Result<QuickTarget, ZeetermError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err(ZeetermError::QuickTargetMissingUser);
     }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err(ZeetermError::QuickTargetFormat(Reason::new(
-            rk::QUICK_NO_WHITESPACE,
-            "地址中不能包含空白字符",
-        )));
+
+    let mut tokens = trimmed.split_whitespace().peekable();
+    // 只有整个词就是 `ssh` 才算命令名：`ssh@host` 里的 `ssh` 是用户名。单独一个 `ssh`
+    // 去掉后什么都不剩，下面会当作缺用户名。
+    if tokens.peek().is_some_and(|t| t.eq_ignore_ascii_case("ssh")) {
+        tokens.next();
     }
 
-    let (user, rest) = match trimmed.split_once('@') {
+    let mut target: Option<&str> = None;
+    let mut flag_port: Option<&str> = None;
+    while let Some(token) = tokens.next() {
+        if !token.starts_with('-') {
+            if target.is_some() {
+                return Err(ZeetermError::QuickTargetFormat(Reason::new(
+                    rk::QUICK_NO_WHITESPACE,
+                    "地址中不能包含空白字符",
+                )));
+            }
+            target = Some(token);
+            continue;
+        }
+        let Some(attached) = token.strip_prefix("-p") else {
+            return Err(quick_unsupported_option(token));
+        };
+        // `-p2222` 连写，或 `-p 2222` 分开写；后者的端口在下一个词里。
+        let value = if attached.is_empty() {
+            tokens.next().unwrap_or("")
+        } else {
+            attached
+        };
+        if flag_port.replace(value).is_some() {
+            return Err(quick_port_twice());
+        }
+    }
+
+    // 先校验 -p 的值：`ssh -p root@host` 报"端口非法"比"缺用户名"更接近真实原因。
+    let flag_port = flag_port.map(parse_port).transpose()?;
+    let Some(target) = target else {
+        return Err(ZeetermError::QuickTargetMissingUser);
+    };
+
+    let (user, rest) = match target.split_once('@') {
         Some(("", _)) | None => return Err(ZeetermError::QuickTargetMissingUser),
         Some((user, rest)) => (user, rest),
     };
@@ -75,14 +112,35 @@ pub fn parse_quick_target(s: &str) -> Result<QuickTarget, ZeetermError> {
         return Err(ZeetermError::QuickTargetEmptyHost);
     }
 
+    let port = match (port, flag_port) {
+        (Some(_), Some(_)) => return Err(quick_port_twice()),
+        (Some(raw), None) => parse_port(&raw)?,
+        (None, Some(port)) => port,
+        (None, None) => DEFAULT_SSH_PORT,
+    };
+
     Ok(QuickTarget {
         username: user.to_owned(),
         host,
-        port: match port {
-            Some(raw) => parse_port(&raw)?,
-            None => DEFAULT_SSH_PORT,
-        },
+        port,
     })
+}
+
+fn quick_port_twice() -> ZeetermError {
+    ZeetermError::QuickTargetFormat(Reason::new(
+        rk::QUICK_PORT_TWICE,
+        "端口写了两次：-p 和 :端口 只能用一种，且只能写一次",
+    ))
+}
+
+fn quick_unsupported_option(option: &str) -> ZeetermError {
+    ZeetermError::QuickTargetFormat(
+        Reason::new(
+            rk::QUICK_UNSUPPORTED_OPTION,
+            format!("不支持 ssh 选项 '{option}'：快速连接只支持 user@host 加 -p 端口"),
+        )
+        .with("option", option),
+    )
 }
 
 /// 拆出 host 和可选的端口原文，端口合法性交给 [`parse_port`]，这样错误信息
@@ -584,6 +642,148 @@ mod tests {
     #[test]
     fn empty_input_is_rejected() {
         assert!(matches!(err("   "), ZeetermError::QuickTargetMissingUser));
+    }
+
+    fn quick(user: &str, host: &str, port: u16) -> QuickTarget {
+        QuickTarget {
+            username: user.to_owned(),
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    fn reason_key(e: ZeetermError) -> &'static str {
+        match e {
+            ZeetermError::QuickTargetFormat(reason) => reason.key(),
+            other => panic!("应该是 QuickTargetFormat：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ssh_command_with_trailing_port_flag() {
+        assert_eq!(
+            ok("ssh root@192.0.2.10 -p 22022"),
+            quick("root", "192.0.2.10", 22022)
+        );
+    }
+
+    #[test]
+    fn ssh_command_with_leading_port_flag() {
+        assert_eq!(
+            ok("ssh -p 22022 root@192.0.2.10"),
+            quick("root", "192.0.2.10", 22022)
+        );
+    }
+
+    #[test]
+    fn port_flag_without_ssh_prefix() {
+        assert_eq!(
+            ok("root@192.0.2.10 -p 22022"),
+            quick("root", "192.0.2.10", 22022)
+        );
+    }
+
+    #[test]
+    fn ssh_command_without_port_uses_default() {
+        assert_eq!(ok("ssh root@192.0.2.10"), quick("root", "192.0.2.10", 22));
+    }
+
+    #[test]
+    fn attached_port_flag_and_bracketed_ipv6() {
+        assert_eq!(
+            ok("ssh -p2222 root@[2001:db8::1]"),
+            quick("root", "2001:db8::1", 2222)
+        );
+        assert_eq!(
+            ok("ssh root@192.0.2.10 -p2222"),
+            quick("root", "192.0.2.10", 2222)
+        );
+    }
+
+    #[test]
+    fn uppercase_ssh_and_extra_whitespace_are_tolerated() {
+        assert_eq!(
+            ok("  SSH   root@192.0.2.10    -p   2200  "),
+            quick("root", "192.0.2.10", 2200)
+        );
+        assert_eq!(
+            ok("Ssh	root@192.0.2.10	-p	2200"),
+            quick("root", "192.0.2.10", 2200)
+        );
+    }
+
+    #[test]
+    fn a_user_called_ssh_is_not_mistaken_for_the_command() {
+        assert_eq!(ok("ssh@192.0.2.10"), quick("ssh", "192.0.2.10", 22));
+        assert_eq!(ok("ssh ssh@192.0.2.10"), quick("ssh", "192.0.2.10", 22));
+    }
+
+    #[test]
+    fn port_given_twice_is_rejected_with_its_own_reason() {
+        for text in [
+            "ssh root@192.0.2.10:22 -p 2222",
+            "ssh -p 2222 root@192.0.2.10:2222",
+            "ssh -p 22 -p 22 root@192.0.2.10",
+            "ssh -p22 root@192.0.2.10 -p 2222",
+            "ssh -p 2222 root@[2001:db8::1]:2222",
+        ] {
+            assert_eq!(reason_key(err(text)), "quick.port_twice", "{text}");
+        }
+    }
+
+    #[test]
+    fn other_ssh_options_are_rejected_not_ignored() {
+        for text in [
+            "ssh -i key root@192.0.2.10",
+            "ssh root@192.0.2.10 -J 192.0.2.1",
+            "ssh -o StrictHostKeyChecking=no root@192.0.2.10",
+            "ssh -l root 192.0.2.10",
+            "ssh -4 root@192.0.2.10",
+            "ssh root@192.0.2.10 -p 22 -v",
+            "root@192.0.2.10 --",
+        ] {
+            assert_eq!(reason_key(err(text)), "quick.unsupported_option", "{text}");
+        }
+        let reason = match err("ssh -i key root@192.0.2.10") {
+            ZeetermError::QuickTargetFormat(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason.params(), [("option", "-i".to_owned())]);
+    }
+
+    #[test]
+    fn port_flag_without_a_port_is_a_bad_port() {
+        for text in ["ssh root@192.0.2.10 -p", "ssh root@192.0.2.10 -p "] {
+            assert!(
+                matches!(err(text), ZeetermError::QuickTargetBadPort(p) if p.is_empty()),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            err("ssh -p root@192.0.2.10"),
+            ZeetermError::QuickTargetBadPort(p) if p == "root@192.0.2.10"
+        ));
+        assert!(matches!(
+            err("ssh -p 99999 root@192.0.2.10"),
+            ZeetermError::QuickTargetBadPort(p) if p == "99999"
+        ));
+    }
+
+    #[test]
+    fn bare_ssh_or_ssh_without_a_target_is_missing_user() {
+        for text in ["ssh", "SSH", "ssh   ", "ssh -p 22", "ssh 192.0.2.10"] {
+            assert!(
+                matches!(err(text), ZeetermError::QuickTargetMissingUser),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_addresses_still_hit_the_whitespace_error() {
+        for text in ["ops @host", "ssh root@192.0.2.10 root@192.0.2.11"] {
+            assert_eq!(reason_key(err(text)), "quick.no_whitespace", "{text}");
+        }
     }
 
     #[test]

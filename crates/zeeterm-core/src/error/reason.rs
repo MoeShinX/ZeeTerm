@@ -358,6 +358,8 @@ pub mod keys {
         QUICK_IPV6_NO_BRACKET = "quick.ipv6_missing_bracket";
         QUICK_AFTER_BRACKET = "quick.after_bracket";
         QUICK_IPV6_NEEDS_BRACKET = "quick.ipv6_needs_bracket";
+        QUICK_PORT_TWICE = "quick.port_twice";
+        QUICK_UNSUPPORTED_OPTION = "quick.unsupported_option";
         ENDPOINT_NAME_BAD = "ai.endpoint_name_bad";
         ENDPOINT_URL_BAD = "ai.endpoint_url_bad";
         DEFAULT_MODEL_BAD = "ai.default_model_bad";

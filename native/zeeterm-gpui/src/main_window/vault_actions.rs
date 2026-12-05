@@ -117,6 +117,13 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 窗口测试没有组件库的 Root（`push_notification` 会 panic）：同 `notice`，测试里只记下说了什么。
+        #[cfg(all(test, debug_assertions))]
+        {
+            let _ = (&window, &cx);
+            self.test_notices.push(message.to_owned());
+        }
+        #[cfg(not(all(test, debug_assertions)))]
         window.push_notification(Notification::success(message.to_owned()), cx);
     }
 
@@ -506,12 +513,12 @@ impl MainWindow {
         let text = self.vault_query.read(cx).value().trim().to_owned();
         if text.contains('@') && looks_like_quick_target(&text) {
             match zeeterm_core::model::parse_quick_target(&text) {
-                Ok(_) => {
-                    self.open_quick_dialog(text, window, cx);
+                Ok(target) => {
+                    self.open_quick_dialog(target.display(), window, cx);
                     return;
                 }
                 Err(err) => {
-                    self.notice_error(&err.to_string(), window, cx);
+                    self.notice_error(&crate::error_text::error_text(&err), window, cx);
                     return;
                 }
             }

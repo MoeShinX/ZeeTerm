@@ -17,8 +17,10 @@ use super::key_dialogs::{GenerateKeyDialog, InstallKeyDialog};
 use super::modal_drag;
 use super::page_logic::{delete_group_message, flatten_groups, forbidden_parents};
 use super::quick_commands::Field as QuickField;
+use super::quick_save::{QuickSaveMsg, default_save_name, plan_quick_save};
 use super::widgets::{
-    ButtonLook, Choice, error_note, field, modal_card_dense, modal_scrim, note, select, text_button,
+    ButtonLook, Choice, check_card, error_note, field, modal_card_dense, modal_scrim, note, select,
+    text_button,
 };
 use crate::app_theme::Tokens;
 use crate::typography::{Role, Typo as _};
@@ -102,7 +104,9 @@ impl crate::i18n::Msg for QuickMsg {
             Self::Empty => "请输入 用户名@主机地址",
             Self::Format => "要写成 用户名@主机地址，比如 user@host:22",
             Self::Title => "快速连接",
-            Self::Hint => "输入 用户名@主机地址（可以带 :端口），直接连，不会保存到主机库。",
+            Self::Hint => {
+                "输入 用户名@主机地址（可以带 :端口），也可以直接粘贴 ssh user@host -p 端口。下一步可以选择是否保存到主机库。"
+            }
             Self::To => "连接到",
             Self::NotePrefix => "直接连 ",
             Self::NoteSuffix => "，不会保存到主机库。",
@@ -119,7 +123,7 @@ impl crate::i18n::Msg for QuickMsg {
             Self::Format => "Use user@host, for example user@host:22",
             Self::Title => "Quick Connect",
             Self::Hint => {
-                "Enter user@host (optionally with :port). It connects directly and is not saved to the host library."
+                "Enter user@host (optionally with :port), or paste ssh user@host -p port. The next step lets you choose whether to save it to the host library."
             }
             Self::To => "Connect to",
             Self::NotePrefix => "Connect directly to ",
@@ -235,8 +239,10 @@ impl crate::i18n::Msg for ModalMsg {
     }
 }
 
-/// 快速连接输入的检查：要写成 `user@host[:port]`，解析规则同主机页搜索框里回车（`parse_quick_target`）。
-pub fn quick_target_check(text: &str) -> Result<(), String> {
+/// 快速连接输入的检查：要写成 `user@host[:port]`（也认粘贴来的 `ssh user@host -p 端口`），解析规则同主机页
+/// 搜索框里回车（`parse_quick_target`）。通过时返回规范写法 `user@host:port`：往下传的是它，不是用户粘进来的
+/// 原文，标签名、标题栏的二次解析和对话框里显示的地址才只有一种写法。
+pub fn quick_target_check(text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(crate::i18n::t(QuickMsg::Empty).to_owned());
@@ -245,13 +251,20 @@ pub fn quick_target_check(text: &str) -> Result<(), String> {
         return Err(crate::i18n::t(QuickMsg::Format).to_owned());
     }
     zeeterm_core::model::parse_quick_target(text)
-        .map(|_| ())
+        .map(|target| target.display())
         .map_err(|err| crate::error_text::error_text(&err))
 }
 
 pub struct QuickDialog {
+    /// 规范写法 `user@host:port`（见 [`quick_target_check`]）。
     pub target: String,
     pub password: Entity<InputState>,
+    /// 「保存到主机库」勾选框：默认不勾，不勾时只开临时标签、不写库。
+    pub save: bool,
+    /// 勾上之后才显示的名称输入框，默认值是主机地址。
+    pub name: Entity<InputState>,
+    /// 名称为空 / 保存失败的原因：留在对话框里，不关、不连接，输入的内容不丢。
+    pub error: Option<String>,
 }
 
 /// 新建 / 编辑快捷命令的对话框。输入框（名称、分组、命令）是主窗口 `quick_ui` 里的，这里是其余字段和
@@ -560,9 +573,20 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let default_name = zeeterm_core::model::parse_quick_target(&target)
+            .map(|parsed| default_save_name(&parsed))
+            .unwrap_or_default();
+        name.update(cx, |state, cx| state.set_value(default_name, window, cx));
         let focus = password.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        self.modal = Some(Modal::Quick(QuickDialog { target, password }));
+        self.modal = Some(Modal::Quick(QuickDialog {
+            target,
+            password,
+            save: false,
+            name,
+            error: None,
+        }));
         cx.notify();
     }
 
@@ -748,9 +772,9 @@ impl MainWindow {
     fn submit_quick_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.quick_target.read(cx).value().trim().to_owned();
         match quick_target_check(&text) {
-            Ok(()) => {
+            Ok(target) => {
                 self.modal = None;
-                self.open_quick_dialog(text, window, cx);
+                self.open_quick_dialog(target, window, cx);
             }
             Err(message) => {
                 if let Some(Modal::QuickTarget(dialog)) = &mut self.modal {
@@ -762,11 +786,78 @@ impl MainWindow {
     }
 
     fn submit_quick_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::Quick(dialog)) = self.modal.take() else {
+        let Some(Modal::Quick(dialog)) = &self.modal else {
             return;
         };
+        if !dialog.save {
+            let Some(Modal::Quick(dialog)) = self.modal.take() else {
+                return;
+            };
+            let password = dialog.password.read(cx).value().to_string();
+            self.quick_connect(&dialog.target, password, window, cx);
+            return;
+        }
+        let target = dialog.target.clone();
+        let name = dialog.name.read(cx).value().to_string();
         let password = dialog.password.read(cx).value().to_string();
-        self.quick_connect(&dialog.target, password, window, cx);
+        match self.save_quick_target(&target, &name, &password) {
+            Ok(saved) => {
+                self.modal = None;
+                // 搜索框里那串地址已经用掉了：清掉，回来时主机页是完整的（同 `quick_connect`）。
+                let query = self.vault_query.clone();
+                query.update(cx, |input, cx| input.set_value("", window, cx));
+                self.tree.selected_host = Some(saved.id);
+                self.notice_success(
+                    &format!(
+                        "{}{}{}",
+                        crate::i18n::t(QuickSaveMsg::SavedPrefix),
+                        saved.name,
+                        crate::i18n::t(QuickSaveMsg::SavedSuffix)
+                    ),
+                    window,
+                    cx,
+                );
+                // 保存成功后走普通主机的连接流程（X11 提示、密码询问都照常），标签是主机标签。
+                self.open_host(saved.id, window, cx);
+            }
+            Err(message) => {
+                if let Some(Modal::Quick(dialog)) = &mut self.modal {
+                    dialog.error = Some(message);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// 勾上 / 取消「保存到主机库」。
+    pub(super) fn quick_save_toggle(&mut self, save: bool, cx: &mut Context<Self>) {
+        if let Some(Modal::Quick(dialog)) = &mut self.modal {
+            dialog.save = save;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 和正式主机表单同一条保存路径：`plan_save` → `save_host_plan`。
+    fn save_quick_target(
+        &mut self,
+        target: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<zeeterm_core::model::Host, String> {
+        let parsed = zeeterm_core::model::parse_quick_target(target)
+            .map_err(|err| crate::error_text::error_text(&err))?;
+        let plan = plan_quick_save(
+            &parsed,
+            name,
+            password,
+            self.store.identities(),
+            self.store.hosts(),
+        )
+        .map_err(|error| error.message)?;
+        self.store
+            .save_host_plan(plan)
+            .map_err(|error| error.message)
     }
 
     // ---- 画 ----
@@ -1157,6 +1248,18 @@ impl MainWindow {
     ) -> AnyElement {
         let cancel = cx.entity();
         let connect = cancel.clone();
+        let toggle = cancel.clone();
+        let (note_prefix, note_suffix) = if dialog.save {
+            (
+                crate::i18n::t(QuickSaveMsg::NoteSavePrefix),
+                crate::i18n::t(QuickSaveMsg::NoteSaveSuffix),
+            )
+        } else {
+            (
+                crate::i18n::t(QuickMsg::NotePrefix),
+                crate::i18n::t(QuickMsg::NoteSuffix),
+            )
+        };
         v_flex()
             .gap_4()
             .child(
@@ -1168,12 +1271,7 @@ impl MainWindow {
                             .child(crate::i18n::t(QuickMsg::Title)),
                     )
                     .child(note(
-                        format!(
-                            "{}{}{}",
-                            crate::i18n::t(QuickMsg::NotePrefix),
-                            dialog.target,
-                            crate::i18n::t(QuickMsg::NoteSuffix)
-                        ),
+                        format!("{note_prefix}{}{note_suffix}", dialog.target),
                         tokens,
                     )),
             )
@@ -1183,6 +1281,30 @@ impl MainWindow {
                 Input::new(&dialog.password),
                 tokens,
             ))
+            .child(check_card(
+                "quick-save",
+                crate::i18n::t(QuickSaveMsg::Save),
+                Some(crate::i18n::t(QuickSaveMsg::SaveHint)),
+                dialog.save,
+                tokens,
+                move |value, _, cx| {
+                    toggle.update(cx, |this, cx| this.quick_save_toggle(value, cx));
+                },
+            ))
+            .when(dialog.save, |column| {
+                column.child(field(
+                    crate::i18n::t(QuickSaveMsg::NameLabel),
+                    None,
+                    Input::new(&dialog.name),
+                    tokens,
+                ))
+            })
+            .children(
+                dialog
+                    .error
+                    .clone()
+                    .map(|error| error_note(error, tokens.danger)),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -1218,6 +1340,32 @@ mod tests {
         assert!(quick_target_check("ops@192.0.2.10").is_ok());
         assert!(quick_target_check("  ops@192.0.2.10:2222 ").is_ok());
         assert!(quick_target_check("ops@[2001:db8::1]:22").is_ok());
+    }
+
+    #[test]
+    fn the_welcome_quick_connect_hands_on_the_canonical_form_for_every_spelling() {
+        for (text, canonical) in [
+            ("ops@192.0.2.10", "ops@192.0.2.10:22"),
+            ("ssh ops@192.0.2.10 -p 22022", "ops@192.0.2.10:22022"),
+            ("ssh -p2222 ops@[2001:db8::1]", "ops@[2001:db8::1]:2222"),
+            ("  SSH   ops@192.0.2.10  ", "ops@192.0.2.10:22"),
+        ] {
+            assert_eq!(quick_target_check(text).as_deref(), Ok(canonical), "{text}");
+        }
+        // 规范写法再解析一次得到同一个地址：标题栏会对标签里存的字符串再解析一次。
+        let again = quick_target_check("ops@[2001:db8::1]:2222").unwrap();
+        assert_eq!(quick_target_check(&again), Ok(again.clone()));
+    }
+
+    #[test]
+    fn the_welcome_quick_connect_names_the_problem_of_a_pasted_ssh_command() {
+        for text in [
+            "ssh ops@192.0.2.10:22 -p 2222",
+            "ssh -i key ops@192.0.2.10",
+            "ssh ops@192.0.2.10 -p",
+        ] {
+            assert!(quick_target_check(text).is_err(), "{text}");
+        }
     }
 
     #[test]
