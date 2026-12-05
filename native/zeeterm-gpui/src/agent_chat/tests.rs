@@ -1861,3 +1861,22 @@ fn the_time_budget_also_ends_a_beat_but_always_makes_progress() {
     {}
     assert_eq!(seen, (0..10).collect::<Vec<_>>());
 }
+
+/// 对话正文和历史记录里选中文字复制的是看到的字：`netplan` 这样的行内代码不该带着反引号进剪贴板
+/// （Markdown 原文走消息上的「复制」按钮）。
+#[test]
+fn selecting_chat_text_copies_what_is_shown_not_the_markdown_source() {
+    for (file, source) in [
+        ("view.rs", include_str!("view.rs")),
+        ("history_view.rs", include_str!("history_view.rs")),
+    ] {
+        assert!(
+            source.contains("SelectionFormat::Plain"),
+            "{file} 的正文要按看到的字复制"
+        );
+        assert!(
+            !source.contains(concat!("SelectionFormat::", "Source")),
+            "{file} 里不该再有按原文复制的选区"
+        );
+    }
+}

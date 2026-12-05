@@ -208,7 +208,9 @@ impl AgentChatDemo {
         let view = TextView::markdown(id, source)
             .text_sm()
             .selectable(true)
-            .selection_format(SelectionFormat::Source)
+            // 选中复制给看到的字：行内代码不带反引号、加粗不带星号，粘进终端就能用。
+            // 要 Markdown 原文用消息上的「复制」按钮（`assistant_copy_text`）。
+            .selection_format(SelectionFormat::Plain)
             // 所有图片都换成不存在的内嵌资源：既不读远端，也不读本地文件。
             .image_source(|_| {
                 ImageSource::Resource(Resource::Embedded("zeeterm-no-remote-images".into()))
