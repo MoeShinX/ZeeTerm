@@ -501,6 +501,12 @@ impl TerminalModel {
     }
 
     fn expire_sync_at(&mut self, now: Instant) -> bool {
+        self.expire_sync_stamped(now, unix_now())
+    }
+
+    /// 到期判断看真实时钟 `now`，放出来的那批行记 `stamp`：从 `feed_at` / `feed_local_at`
+    /// 进来时用调用方给的「现在几点」，和同一批其余行的时间一致（慢机器上测试也不会混进真实时间）。
+    fn expire_sync_stamped(&mut self, now: Instant, stamp: Option<i64>) -> bool {
         let Some(deadline) = self.processor.sync_timeout().sync_timeout() else {
             return false;
         };
@@ -510,7 +516,7 @@ impl TerminalModel {
         // 攒着的输出这一下全部应用，滚出的行数可能远超余量：先给网格抬高上限，免得悄悄丢行没人数。
         self.reserve_scroll(0);
         self.processor.stop_sync(&mut self.term);
-        self.track_rows(unix_now());
+        self.track_rows(stamp);
         self.revision += 1;
         self.content_revision += 1;
         true
@@ -524,7 +530,7 @@ impl TerminalModel {
     /// [`Self::feed_local`]，但「现在几点」由调用方给（给每一行记收到的时间用；测试用它造时间）。
     pub fn feed_local_at(&mut self, bytes: &[u8], now: Option<i64>) {
         // 同步更新已经超时的话，先结束它：否则这段本地文字也会被攒进同步缓冲。
-        self.expire_sync();
+        self.expire_sync_stamped(Instant::now(), now);
         let kept = {
             let mut queue = self
                 .replies
@@ -566,7 +572,7 @@ impl TerminalModel {
             return 0;
         }
         // 上一轮开的同步更新要是已经超时（远端没发结束序列），先结束它，新来的字节才不会继续被攒着。
-        self.expire_sync();
+        self.expire_sync_stamped(Instant::now(), now);
         // 先给"不终止的 OSC"封顶：解析器自己的 OSC 缓冲没有上限，远端一直不结束就会无限吃内存。
         // 没超限时这里零拷贝；超限时 `bytes` 是改写后的字节（插了 CAN、丢了超限的尾部），
         // 下面的扫描和切段都按它做，账本（返回值、`stream_pos`）仍按原始长度记。
@@ -2995,6 +3001,28 @@ mod tests {
         assert_sync_matches_plain(2000, 50, 1);
         // 回滚上限为 0，没有回滚也要对。
         assert_sync_matches_plain(3000, 0, 997);
+    }
+
+    /// 同步块在两次 feed 之间到期（慢机器上一个字节一个字节喂就会这样）：到期放出来的行记的是
+    /// 调用方给的时间，不是真实时钟。CI 的 macOS Intel 机器上上面那条测试曾因此偶发失败。
+    #[test]
+    fn rows_released_by_a_sync_timeout_inside_feed_at_keep_the_callers_time() {
+        let mut term = model(5, 20, 100);
+        let mut data = b"\x1b[?2026h".to_vec();
+        for i in 0..10 {
+            data.extend_from_slice(format!("L{i}\r\n").as_bytes());
+        }
+        term.feed_at(&data, Some(77));
+        // 超过解析器的 150 ms 同步期限，下一次 feed 开头会先结束这个同步块。
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        term.feed_at(b"tail", Some(77));
+        term.scroll_to_top();
+        let rows = term.gutter_rows();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|row| row.time == Some(77)),
+            "到期放出来的行要记调用方的时间：{rows:?}"
+        );
     }
 
     #[test]
