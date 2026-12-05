@@ -401,7 +401,7 @@ impl AgentChatDemo {
                     TextView::markdown(("agent-chat-history-markdown", index), text.clone())
                         .text_sm()
                         .selectable(true)
-                        .selection_format(SelectionFormat::Source)
+                        .selection_format(SelectionFormat::Plain)
                         // 和历史对话一样：所有图片都换成不存在的内嵌资源。
                         .image_source(|_| {
                             ImageSource::Resource(Resource::Embedded(
