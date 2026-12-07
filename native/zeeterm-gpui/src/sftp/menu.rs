@@ -37,6 +37,7 @@ pub(super) enum MenuAction {
     Create,
     Permissions,
     Refresh,
+    Reconnect,
     Properties,
     CompressTarGz,
     CompressZip,
@@ -70,6 +71,7 @@ impl MenuAction {
             Self::Create => Ico::FilePlus.into(),
             Self::Permissions => Ico::ShieldCheck.into(),
             Self::Refresh => IconName::RefreshCw.into(),
+            Self::Reconnect => Ico::RotateCcw.into(),
             Self::Properties => IconName::Info.into(),
             Self::CompressTarGz | Self::CompressZip => Ico::FileArchive.into(),
             Self::ExtractFolder | Self::ExtractHere => Ico::PackageOpen.into(),
@@ -152,6 +154,14 @@ fn feature_pending() -> &'static str {
     t(super::SftpMsg::MenuFeaturePending)
 }
 
+/// 远端栏当前的连接状态：决定空白处右键「重新连接」能否点击。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectionState {
+    Connected,
+    Connecting,
+    Down,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct MenuContext {
     pub(super) side: Side,
@@ -164,6 +174,8 @@ pub(super) struct MenuContext {
     pub(super) clipboard: Option<(Side, usize)>,
     pub(super) features: MenuFeatures,
     pub(super) archive: Option<ArchiveMenuState>,
+    /// 远端栏的连接状态（本地栏恒为 `Connected`）。
+    pub(super) connection: ConnectionState,
 }
 
 fn item(
@@ -420,14 +432,32 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
     );
 
     if context.blank {
-        return tidy_separators(vec![
+        let mut nodes = vec![
             paste,
             MenuNode::Separator,
             new_menu,
             MenuNode::Separator,
             refresh,
-            properties,
-        ]);
+        ];
+        if is_remote {
+            let reason = match context.connection {
+                ConnectionState::Down => None,
+                ConnectionState::Connecting => Some(t(super::SftpMsg::MenuConnecting).to_owned()),
+                ConnectionState::Connected => {
+                    Some(t(super::SftpMsg::MenuAlreadyConnected).to_owned())
+                }
+            };
+            nodes.push(MenuNode::Separator);
+            nodes.push(item(
+                MenuAction::Reconnect,
+                crate::main_window::reconnect_label(),
+                reason,
+                None,
+            ));
+        }
+        nodes.push(MenuNode::Separator);
+        nodes.push(properties);
+        return tidy_separators(nodes);
     }
 
     let builtin = if context.features.builtin_editor {
@@ -603,9 +633,9 @@ mod tests {
 
     use super::super::model::{Entry, EntryKind, TargetKind};
     use super::{
-        ArchiveMenuState, EDIT_MAX_BYTES, MenuAction, MenuContext, MenuFeatures, MenuNode, Side,
-        archive_pending_reason, build_menu, build_transfer_menu, not_utf8_reason, paste_reason,
-        tidy_separators,
+        ArchiveMenuState, ConnectionState, EDIT_MAX_BYTES, MenuAction, MenuContext, MenuFeatures,
+        MenuNode, Side, archive_pending_reason, build_menu, build_transfer_menu, not_utf8_reason,
+        paste_reason, tidy_separators,
     };
 
     const FEATURES: MenuFeatures = MenuFeatures {
@@ -639,6 +669,7 @@ mod tests {
             clipboard: None,
             features: FEATURES,
             archive: None,
+            connection: ConnectionState::Connected,
         }
     }
 
@@ -667,15 +698,61 @@ mod tests {
 
     #[test]
     fn a_blank_menu_has_paste_new_refresh_and_properties() {
-        let nodes = build_menu(&context(Side::Remote, true, vec![]));
-        assert_eq!(labels(&nodes), ["粘贴", "新建", "刷新", "属性"]);
-        // 粘贴这一步还没接上：置灰并写明；属性可用（当前目录自己）。
+        let remote = build_menu(&context(Side::Remote, true, vec![]));
         assert_eq!(
-            reason(&nodes, MenuAction::Paste).as_deref(),
+            labels(&remote),
+            ["粘贴", "新建", "刷新", "重新连接", "属性"]
+        );
+        // 粘贴这一步还没接上：置灰并写明；属性可用（当前目录自己）；已连接时「重新连接」置灰。
+        assert_eq!(
+            reason(&remote, MenuAction::Paste).as_deref(),
             Some("这个功能还在做")
         );
-        assert_eq!(reason(&nodes, MenuAction::Properties), None);
-        assert_eq!(reason(&nodes, MenuAction::Mkdir), None);
+        assert_eq!(
+            reason(&remote, MenuAction::Reconnect).as_deref(),
+            Some("已连接")
+        );
+        assert_eq!(reason(&remote, MenuAction::Properties), None);
+        assert_eq!(reason(&remote, MenuAction::Mkdir), None);
+
+        let local = build_menu(&context(Side::Local, true, vec![]));
+        assert_eq!(labels(&local), ["粘贴", "新建", "刷新", "属性"]);
+        assert!(find(&local, MenuAction::Reconnect).is_none());
+    }
+
+    #[test]
+    fn reconnect_is_only_on_remote_blank_and_enabled_only_when_down() {
+        // 远端空白处、连接正常 → 有这一项且置灰。
+        let connected = build_menu(&context(Side::Remote, true, vec![]));
+        assert_eq!(
+            reason(&connected, MenuAction::Reconnect).as_deref(),
+            Some("已连接")
+        );
+
+        // 远端空白处、正在连接 → 有这一项且置灰。
+        let mut connecting_ctx = context(Side::Remote, true, vec![]);
+        connecting_ctx.connection = ConnectionState::Connecting;
+        let connecting = build_menu(&connecting_ctx);
+        assert_eq!(
+            reason(&connecting, MenuAction::Reconnect).as_deref(),
+            Some("正在连接…")
+        );
+
+        // 远端空白处、断开 / 失败 → 可点。
+        let mut down_ctx = context(Side::Remote, true, vec![]);
+        down_ctx.connection = ConnectionState::Down;
+        let down = build_menu(&down_ctx);
+        assert_eq!(reason(&down, MenuAction::Reconnect), None);
+
+        // 本地空白处 → 没有这一项（即使连接状态为 Down 也不出现）。
+        let mut local_ctx = context(Side::Local, true, vec![]);
+        local_ctx.connection = ConnectionState::Down;
+        assert!(find(&build_menu(&local_ctx), MenuAction::Reconnect).is_none());
+
+        // 远端栏选中文件时 → 没有这一项（即使断开也不出现）。
+        let mut file_ctx = context(Side::Remote, false, vec![entry("a.txt", EntryKind::File)]);
+        file_ctx.connection = ConnectionState::Down;
+        assert!(find(&build_menu(&file_ctx), MenuAction::Reconnect).is_none());
     }
 
     #[test]
@@ -1180,6 +1257,7 @@ mod icon_tests {
             Create,
             Permissions,
             Refresh,
+            Reconnect,
             Properties,
             CompressTarGz,
             CompressZip,
