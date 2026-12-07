@@ -570,6 +570,11 @@ pub struct RemoteEditor {
     active_save: Option<ActiveSave>,
     /// 保存失败 / 断线之后「重新连接」成功要不要自动再保存一次。
     retry_save: Option<SaveKind>,
+    /// 本次用户主动保存已经自动重连过一次：若补存再遇断线，不再自动重连，交给用户手动点按钮。
+    auto_reconnect_used: bool,
+    /// 测试用：拦截真实拨号，由用例直接喂入 `Connected` / `ConnectFailed`。
+    #[cfg(test)]
+    suppress_dial: bool,
     /// 另存为（副本）输入框：相对路径按当前文件的父目录解析。
     save_as_input: Entity<InputState>,
     save_as_open: bool,
@@ -742,6 +747,9 @@ impl RemoteEditor {
             next_save_id: 1,
             active_save: None,
             retry_save: None,
+            auto_reconnect_used: false,
+            #[cfg(test)]
+            suppress_dial: false,
             save_as_input,
             save_as_open: false,
             saving_as: false,
@@ -980,6 +988,11 @@ impl RemoteEditor {
     /// 自己开通道：连接池里有同配置的活连接就复用，没有就重新握手。
     fn dial(&mut self, cx: &mut Context<Self>) {
         self.reconnecting = true;
+        #[cfg(test)]
+        if self.suppress_dial {
+            cx.notify();
+            return;
+        }
         let host_id = self.host_id;
         let sender = self.sender.clone();
         match runtime() {
@@ -1089,23 +1102,27 @@ impl RemoteEditor {
                     self.disconnected = false;
                     self.adopt_channel(channel, cx);
                 } else {
-                    self.status = crate::i18n::t(StatusMsg::ServerChanged).to_owned();
+                    let message = crate::i18n::t(StatusMsg::ServerChanged).to_owned();
+                    self.status = message.clone();
                     self.server_prompt = Some(ServerPrompt {
                         channel,
                         current: dialed,
                     });
+                    self.fail_close_save(&message);
                 }
             }
             RemoteEditEvent::ConnectFailed(message) => {
                 self.reconnecting = false;
-                self.status = format!(
+                let status = format!(
                     "{}{message}",
                     crate::i18n::t(StatusMsg::ConnectFailedPrefix)
                 );
+                self.status = status.clone();
                 self.disconnected = true;
                 if self.phase == Phase::Connecting {
                     self.phase = Phase::Failed;
                 }
+                self.fail_close_save(&status);
             }
             RemoteEditEvent::Loaded { opened, stamp } => {
                 self.apply_loaded(opened, stamp, window, cx);
@@ -1140,6 +1157,7 @@ impl RemoteEditor {
                 self.conflict = None;
                 self.disconnected = false;
                 self.retry_save = None;
+                self.auto_reconnect_used = false;
                 self.external_changed = false;
                 self.version = Some(version);
                 let size_text = byte_count(size as u64);
@@ -1208,6 +1226,10 @@ impl RemoteEditor {
                 self.watch.set_saving(false);
                 if disconnected {
                     self.disconnected = true;
+                    if take_auto_reconnect(&mut self.auto_reconnect_used, self.reconnecting) {
+                        self.reconnect(cx);
+                        return;
+                    }
                     self.status = crate::i18n::t(StatusMsg::DisconnectedKeepEditing).to_owned();
                 } else {
                     self.status = message.clone();
@@ -1398,28 +1420,34 @@ impl RemoteEditor {
 
     // ---- 保存 ----
 
+    /// 用户主动触发一次保存：重置「本次保存只自动重连一次」的额度。
+    fn user_save(&mut self, kind: SaveKind, cx: &mut Context<Self>) {
+        self.auto_reconnect_used = false;
+        self.start_save(kind, cx);
+    }
+
     /// 保存按钮和 Ctrl+S 共用：属主保不住就不替换，由 [`Self::owner_prompt`] 问用户。
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
-        self.start_save(SaveKind::Checked(OwnerMode::Require), cx);
+        self.user_save(SaveKind::Checked(OwnerMode::Require), cx);
     }
 
     /// 属主提示条上的「仍然保存」：用户同意属主变化，再走一遍同样的保存（含版本核对）。
     pub(crate) fn save_allowing_owner_change(&mut self, cx: &mut Context<Self>) {
         self.owner_prompt = None;
-        self.start_save(SaveKind::Checked(OwnerMode::Allow), cx);
+        self.user_save(SaveKind::Checked(OwnerMode::Allow), cx);
     }
 
     /// 属主提示条上的「直接写入原文件」：不换文件、截断后原地重写，属主和权限都不变，
     /// 代价是中途断线可能留下半截文件（提示条上写明了）。
     pub(crate) fn save_in_place(&mut self, cx: &mut Context<Self>) {
         self.owner_prompt = None;
-        self.start_save(SaveKind::Checked(OwnerMode::InPlace), cx);
+        self.user_save(SaveKind::Checked(OwnerMode::InPlace), cx);
     }
 
     /// 冲突提示条上的「覆盖远端」。
     pub(crate) fn overwrite_remote(&mut self, cx: &mut Context<Self>) {
         self.conflict = None;
-        self.start_save(SaveKind::Overwrite(OwnerMode::Require), cx);
+        self.user_save(SaveKind::Overwrite(OwnerMode::Require), cx);
     }
 
     /// 先把当前文本抓出来，剩下的等待交给 runtime。
@@ -1440,8 +1468,12 @@ impl RemoteEditor {
         let Some(channel) = self.channel.clone() else {
             self.disconnected = true;
             self.retry_save = Some(kind);
-            self.status = crate::i18n::t(StatusMsg::DisconnectedKeepEditing).to_owned();
-            cx.notify();
+            if take_auto_reconnect(&mut self.auto_reconnect_used, self.reconnecting) {
+                self.reconnect(cx);
+            } else {
+                self.status = crate::i18n::t(StatusMsg::DisconnectedKeepEditing).to_owned();
+                cx.notify();
+            }
             return;
         };
         let Some(expected) = self.version else {
@@ -2415,6 +2447,16 @@ fn close_decision(confirmed: bool, unsaved: bool) -> CloseDecision {
     }
 }
 
+/// 每次用户保存遇到断线时要不要自动发起一次重连：同一次保存里只自动重连一次，
+/// 避免后台循环重试；已经在重连中时不重复发起。
+fn take_auto_reconnect(auto_reconnect_used: &mut bool, reconnecting: bool) -> bool {
+    if *auto_reconnect_used || reconnecting {
+        return false;
+    }
+    *auto_reconnect_used = true;
+    true
+}
+
 /// 工具栏「查找」/「替换」按下去是关面板还是开面板：同一模式已经开着 → 关；
 /// 没开，或开着的是另一个模式 → 打开（切到）按下的那个模式。
 fn search_button_closes(open: bool, open_in_replace: bool, pressed_replace: bool) -> bool {
@@ -2470,8 +2512,9 @@ pub fn open_remote_editor_window(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveSave, CloseDecision, CloseSave, CloseSaveStep, apply_saved_snapshot, close_decision,
-        needs_draft, parse_goto, search_button_closes, word_at,
+        ActiveSave, ChannelSource, CloseDecision, CloseSave, CloseSaveStep, OpenSpec, Phase,
+        RemoteEditEvent, RemoteEditor, StatusMsg, apply_saved_snapshot, close_decision,
+        draft_file_in, needs_draft, parse_goto, search_button_closes, take_auto_reconnect, word_at,
     };
 
     fn snapshot(id: u64, revision: u64, text: &str) -> Option<ActiveSave> {
@@ -2681,5 +2724,215 @@ mod tests {
         assert_eq!(word_at("foo  bar", 4), None);
         assert_eq!(word_at("你好 world", 3), Some(0..6));
         assert_eq!(word_at("", 0), None);
+    }
+
+    #[test]
+    fn auto_reconnect_allows_once_per_user_save() {
+        let mut used = false;
+        // 第一次断线 → 允许自动重连，同时消耗本次保存的额度。
+        assert!(take_auto_reconnect(&mut used, false));
+        assert!(used);
+        // 同一次保存里第二次断线 → 不再自动重连。
+        assert!(!take_auto_reconnect(&mut used, false));
+        // 已经在重连中时不重复发起，也不消耗未用过的额度。
+        let mut fresh = false;
+        assert!(!take_auto_reconnect(&mut fresh, true));
+        assert!(!fresh);
+        // 用户重新点保存（清零额度）→ 又可以自动重连一次。
+        used = false;
+        assert!(take_auto_reconnect(&mut used, false));
+        assert!(used);
+    }
+
+    #[::gpui::test]
+    fn save_auto_reconnects_once_and_respects_server_identity(cx: &mut ::gpui::TestAppContext) {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::identity::ServerIdentity;
+        use crate::settings_store::AppSettings;
+        use crate::ssh_backend::runtime;
+        use crate::test_sftp_server::{Options, TempRoot, spawn};
+        use crate::test_ssh_server::connect_trusting;
+        use zeeterm_core::sftp::SftpChannel;
+
+        let rt = runtime().expect("runtime");
+        let root = TempRoot::new("u68-editor-root");
+        root.write("note.txt", b"v1");
+        let known_hosts = TempRoot::new("u68-editor-kh");
+        let drafts_dir = TempRoot::new("u68-editor-drafts");
+
+        let (addr, _conn1, initial_channel) = rt.block_on(async {
+            let addr = spawn(root.path().into(), 0, Options { posix_rename: true })
+                .await
+                .expect("起假 SFTP 服务器");
+            let conn = Arc::new(connect_trusting(addr, known_hosts.path()).await);
+            let channel = Arc::new(SftpChannel::open(&conn).await.expect("开初始 SFTP 通道"));
+            (addr, conn, channel)
+        });
+        let same_identity = ServerIdentity::from_channel(&initial_channel);
+        let different_identity = ServerIdentity {
+            target: "other@other.example:22".to_owned(),
+            host_key: Some("SHA256:different-host-key".to_owned()),
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppSettings::init_for_test(cx);
+        });
+
+        let draft_root = drafts_dir.path().to_path_buf();
+        let window = cx.add_window(|window, cx| {
+            let mut editor = RemoteEditor::new(
+                window,
+                cx,
+                OpenSpec {
+                    host_id: 999_001,
+                    host_label: "web-1".to_owned(),
+                    path: "/note.txt".to_owned(),
+                    source: ChannelSource::Ready(initial_channel),
+                },
+                false,
+            );
+            editor.suppress_dial = true;
+            editor.data_dir = draft_root.clone();
+            editor.draft_path = draft_file_in(&draft_root, 999_001, "/note.txt");
+            editor
+        });
+
+        // 等初始文件加载完成。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (phase, status) = window
+                .update(cx, |editor, window, cx| {
+                    editor.poll_events(window, cx);
+                    (editor.phase, editor.status.clone())
+                })
+                .expect("更新窗口");
+            if phase == Phase::Ready {
+                break;
+            }
+            assert_ne!(phase, Phase::Failed, "加载失败：{status}");
+            assert!(Instant::now() < deadline, "等待文件加载超时：{status}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 场景 1：没有通道时点保存 → 自动发起重连 → 收到同身份 Connected → 自动补存成功。
+        let (_conn2, fresh_channel) = rt.block_on(async {
+            let conn = Arc::new(connect_trusting(addr, known_hosts.path()).await);
+            let channel = Arc::new(SftpChannel::open(&conn).await.expect("开重连 SFTP 通道"));
+            (conn, channel)
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("v2".to_owned(), window, cx);
+                editor.channel = None;
+                editor.save(cx);
+                assert!(editor.disconnected);
+                assert!(editor.reconnecting);
+                assert!(editor.auto_reconnect_used);
+                assert!(editor.retry_save.is_some());
+                assert_eq!(editor.status, crate::i18n::t(StatusMsg::Reconnecting));
+                editor.apply(
+                    RemoteEditEvent::Connected(fresh_channel, same_identity.clone()),
+                    window,
+                    cx,
+                );
+                assert!(!editor.reconnecting);
+                assert!(editor.active_save.is_some(), "连上同身份后应自动发起补存");
+            })
+            .expect("更新窗口");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = window
+                .update(cx, |editor, window, cx| {
+                    editor.poll_events(window, cx);
+                    editor.active_save.is_none()
+                })
+                .expect("更新窗口");
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待自动补存超时");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(root.read("note.txt").as_deref(), Some(&b"v2"[..]));
+        window
+            .update(cx, |editor, _, _| {
+                assert!(!editor.disconnected);
+                assert!(!editor.auto_reconnect_used);
+                assert!(editor.retry_save.is_none());
+            })
+            .expect("更新窗口");
+
+        // 场景 2：自动重连后补存再次遇到断线 → 不再循环重连，停在手动按钮提示；用户再次点保存才重新发起一次。
+        let (_conn3, second_channel) = rt.block_on(async {
+            let conn = Arc::new(connect_trusting(addr, known_hosts.path()).await);
+            let channel = Arc::new(SftpChannel::open(&conn).await.expect("开第二次重连通道"));
+            (conn, channel)
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("v3".to_owned(), window, cx);
+                editor.channel = None;
+                editor.save(cx);
+                assert!(editor.reconnecting);
+                assert!(editor.auto_reconnect_used);
+                editor.apply(
+                    RemoteEditEvent::Connected(second_channel, same_identity),
+                    window,
+                    cx,
+                );
+                let save_id = editor.active_save.as_ref().expect("补存应已启动").id;
+                editor.apply(
+                    RemoteEditEvent::SaveFailed {
+                        save_id,
+                        message: "lost again".to_owned(),
+                        disconnected: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(editor.disconnected);
+                assert!(!editor.reconnecting, "同一次保存里第二次断线不能再自动重连");
+                assert_eq!(
+                    editor.status,
+                    crate::i18n::t(StatusMsg::DisconnectedKeepEditing)
+                );
+
+                // 用户重新点保存：清零额度，又可以自动重连一次。
+                editor.channel = None;
+                editor.save(cx);
+                assert!(editor.reconnecting);
+                assert!(editor.auto_reconnect_used);
+            })
+            .expect("更新窗口");
+
+        // 场景 3：身份不同 → 弹 server_prompt、绝不写入远端文件。
+        let (_conn4, third_channel) = rt.block_on(async {
+            let conn = Arc::new(connect_trusting(addr, known_hosts.path()).await);
+            let channel = Arc::new(SftpChannel::open(&conn).await.expect("开第三次重连通道"));
+            (conn, channel)
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                editor.reconnecting = false;
+                editor.set_text("wrong-server".to_owned(), window, cx);
+                editor.channel = None;
+                editor.save(cx);
+                assert!(editor.reconnecting);
+                editor.apply(
+                    RemoteEditEvent::Connected(third_channel, different_identity),
+                    window,
+                    cx,
+                );
+                assert!(editor.server_prompt.is_some());
+                assert!(editor.active_save.is_none());
+                editor.shutdown();
+            })
+            .expect("更新窗口");
+        // 远端文件内容不能被「身份不同」那次写入覆盖。
+        assert_ne!(root.read("note.txt").as_deref(), Some(&b"wrong-server"[..]));
     }
 }

@@ -14,6 +14,7 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Attrs, File, FileAttributes, Handle, Name, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
 use tokio::net::TcpListener;
 
@@ -159,6 +160,8 @@ impl server::Handler for Ssh {
             root: self.root.clone(),
             options: self.options,
             listed: HashSet::new(),
+            files: HashMap::new(),
+            next_file: 1,
         };
         tokio::spawn(russh_sftp::server::run(channel.into_stream(), sftp));
         Ok(())
@@ -170,6 +173,9 @@ struct Sftp {
     options: Options,
     /// 已经把内容读完的目录句柄（再读就回 EOF）。
     listed: HashSet<String>,
+    /// 打开的文件句柄（供远端编辑器测试和本地假 SFTP 验收读写文件）。
+    files: HashMap<String, std::fs::File>,
+    next_file: u64,
 }
 
 fn ok(id: u32) -> Status {
@@ -264,7 +270,75 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         self.listed.remove(&handle);
+        self.files.remove(&handle);
         Ok(ok(id))
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let real = self.real(&filename)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(pflags.contains(OpenFlags::READ))
+            .write(pflags.contains(OpenFlags::WRITE))
+            .append(pflags.contains(OpenFlags::APPEND))
+            .truncate(pflags.contains(OpenFlags::TRUNCATE));
+        if pflags.contains(OpenFlags::CREATE) && pflags.contains(OpenFlags::EXCLUDE) {
+            opts.create_new(true);
+        } else if pflags.contains(OpenFlags::CREATE) {
+            opts.create(true);
+        }
+        let file = opts.open(&real).map_err(|err| code_of(&err))?;
+        let handle = format!("f{}", self.next_file);
+        self.next_file += 1;
+        self.files.insert(handle.clone(), file);
+        Ok(Handle { id, handle })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let file = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| code_of(&err))?;
+        let mut buf = vec![0u8; len.min(256 * 1024) as usize];
+        let n = file.read(&mut buf).map_err(|err| code_of(&err))?;
+        if n == 0 {
+            return Err(StatusCode::Eof);
+        }
+        buf.truncate(n);
+        Ok(Data { id, data: buf })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        let file = self.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| code_of(&err))?;
+        file.write_all(&data).map_err(|err| code_of(&err))?;
+        Ok(ok(id))
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        let file = self.files.get(&handle).ok_or(StatusCode::Failure)?;
+        let meta = file.metadata().map_err(|err| code_of(&err))?;
+        Ok(Attrs {
+            id,
+            attrs: FileAttributes::from(&meta),
+        })
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
