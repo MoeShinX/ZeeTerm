@@ -53,6 +53,7 @@ fn action_of(raw: &str) -> Result<MenuAction, String> {
         "create" => MenuAction::Create,
         "perms" => MenuAction::Permissions,
         "refresh" => MenuAction::Refresh,
+        "reconnect" => MenuAction::Reconnect,
         "props" => MenuAction::Properties,
         "tgz" => MenuAction::CompressTarGz,
         "zip" => MenuAction::CompressZip,

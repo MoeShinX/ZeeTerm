@@ -143,6 +143,17 @@ impl SftpDemo {
             } else {
                 None
             },
+            connection: if side == Side::Remote {
+                if self.is_down() {
+                    super::menu::ConnectionState::Down
+                } else if !self.fixture && self.phase == super::Phase::Connecting {
+                    super::menu::ConnectionState::Connecting
+                } else {
+                    super::menu::ConnectionState::Connected
+                }
+            } else {
+                super::menu::ConnectionState::Connected
+            },
         }
     }
 
@@ -221,6 +232,9 @@ impl SftpDemo {
                 }
             }
             MenuAction::Refresh => self.refresh(side, cx),
+            MenuAction::Reconnect if side == Side::Remote => {
+                let _ = self.reconnect(cx);
+            }
             MenuAction::Properties => {
                 let entries = if blank { Vec::new() } else { entries };
                 self.open_properties(side, entries, window, cx);

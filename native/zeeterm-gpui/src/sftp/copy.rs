@@ -42,6 +42,7 @@ pub(super) fn paste_block_reason(side: Side, target_dir: &str) -> Option<String>
             properties: false,
         },
         archive: None,
+        connection: super::menu::ConnectionState::Connected,
     })
 }
 
