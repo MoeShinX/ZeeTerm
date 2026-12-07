@@ -432,10 +432,11 @@ pub(super) async fn save_remote<B: EditBackend + ?Sized>(
                 });
             }
             Err(err) => {
-                return SaveOutcome::Failed(format!(
-                    "{}{err}",
-                    crate::i18n::t(RemoteMsg::ReadRemoteFailedPrefix)
-                ));
+                let message = format!("{}{err}", crate::i18n::t(RemoteMsg::ReadRemoteFailedPrefix));
+                if matches!(err, SftpError::Disconnected(_)) {
+                    return SaveOutcome::Disconnected(message);
+                }
+                return SaveOutcome::Failed(message);
             }
         }
     }
@@ -1207,6 +1208,45 @@ mod tests {
         assert_eq!(
             backend.0.get("/srv/app/gone.txt").as_deref(),
             Some(&b"mine"[..])
+        );
+    }
+
+    #[test]
+    fn a_disconnect_during_version_read_is_reported_as_disconnected() {
+        struct DroppedRead;
+        impl EditBackend for DroppedRead {
+            fn stat<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<(RemoteSnapshot, bool), SftpError>> {
+                Box::pin(async { Err(SftpError::Disconnected("lost".to_owned())) })
+            }
+            fn read_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _limit: u64,
+            ) -> BoxFuture<'a, Result<Vec<u8>, SftpError>> {
+                Box::pin(async { Err(SftpError::Disconnected("channel closed".to_owned())) })
+            }
+            fn write_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _data: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SftpError>> {
+                Box::pin(async { Err(SftpError::Disconnected("channel closed".to_owned())) })
+            }
+        }
+
+        let outcome = block_on(save_remote(
+            &DroppedRead,
+            "/srv/app/conf.txt",
+            b"updated",
+            Some(version_of(b"old")),
+            OwnerMode::Require,
+        ));
+        assert!(
+            matches!(outcome, SaveOutcome::Disconnected(_)),
+            "版本检查阶段遇到断线也要标为 Disconnected，才能触发自动重连：{outcome:?}"
         );
     }
 
