@@ -91,6 +91,8 @@ enum StatusMsg {
     ReadFailedNoSave,
     NoRemoteVersion,
     Saving,
+    SaveWaitingPrefix,
+    SaveWaitingSuffix,
     ConflictParked,
     DisconnectedCannotReadRemote,
     ReadingRemoteNow,
@@ -163,6 +165,8 @@ impl crate::i18n::Msg for StatusMsg {
             Self::ReadFailedNoSave => "文件没有读取成功，不能保存",
             Self::NoRemoteVersion => "还没有读到远端版本，不能保存",
             Self::Saving => "正在保存…",
+            Self::SaveWaitingPrefix => "服务器还没响应，已等 ",
+            Self::SaveWaitingSuffix => " 秒…",
             Self::ConflictParked => "冲突先放着：编辑内容还在，再保存会重新核对远端",
             Self::DisconnectedCannotReadRemote => "连接已经断开，读不了远端内容",
             Self::ReadingRemoteNow => "正在读取远端现在的内容…",
@@ -244,6 +248,8 @@ impl crate::i18n::Msg for StatusMsg {
             Self::ReadFailedNoSave => "The file could not be read; saving is not possible",
             Self::NoRemoteVersion => "No remote version has been read yet; saving is not possible",
             Self::Saving => "Saving…",
+            Self::SaveWaitingPrefix => "Server has not responded yet (",
+            Self::SaveWaitingSuffix => "s)…",
             Self::ConflictParked => {
                 "The conflict is left open: your edits are kept and saving again re-checks the remote file"
             }
@@ -421,6 +427,28 @@ struct ActiveSave {
     revision: u64,
     /// 点保存那一刻的文本；成功后它成为新基线。
     text: String,
+    /// 本次保存发出的时刻：超过 10 秒还没回来时用于每秒刷新状态栏等待提示。
+    started_at: std::time::Instant,
+    /// 状态栏最近一次展示的等待秒数（未到 10 秒时为 `None`），避免每 100ms 重复重绘。
+    shown_wait_secs: Option<u64>,
+}
+
+/// 保存超过这个时长还没回来时，状态栏切换为「已等 N 秒」提示。
+const SAVE_WAIT_NOTICE_SECS: u64 = 10;
+
+/// 按保存已等待的秒数算出状态栏提示：不足 10 秒保持「正在保存…」，
+/// 满 10 秒起显示「服务器还没响应，已等 N 秒…」。
+fn saving_status_text(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < SAVE_WAIT_NOTICE_SECS {
+        crate::i18n::t(StatusMsg::Saving).to_owned()
+    } else {
+        format!(
+            "{}{secs}{}",
+            crate::i18n::t(StatusMsg::SaveWaitingPrefix),
+            crate::i18n::t(StatusMsg::SaveWaitingSuffix),
+        )
+    }
 }
 
 /// 只接受当前保存的回调；先换基线再判断剩余修改，撤销回旧基线也不能漏掉。
@@ -815,6 +843,7 @@ impl RemoteEditor {
                 let draft_due = ticks.is_multiple_of(DRAFT_TICKS);
                 let alive = this.update_in(cx, move |this, window, cx| {
                     this.poll_events(window, cx);
+                    this.refresh_save_wait(cx);
                     this.refresh_cursor(cx);
                     this.refresh_marks(cx);
                     this.refresh_registration(cx);
@@ -1066,6 +1095,21 @@ impl RemoteEditor {
             cx.emit(EditorEvent::Changed);
             cx.notify();
         }
+    }
+
+    /// 保存超过 10 秒仍未返回时，每秒刷新一次状态栏等待提示（借用现有 100ms tick，不另起定时器）。
+    fn refresh_save_wait(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &mut self.active_save else {
+            return;
+        };
+        let elapsed = active.started_at.elapsed();
+        let secs = elapsed.as_secs();
+        if secs < SAVE_WAIT_NOTICE_SECS || active.shown_wait_secs == Some(secs) {
+            return;
+        }
+        active.shown_wait_secs = Some(secs);
+        self.status = saving_status_text(elapsed);
+        cx.notify();
     }
 
     /// 用户（或程序）改了文字。
@@ -1501,6 +1545,8 @@ impl RemoteEditor {
             id,
             revision: self.revision,
             text,
+            started_at: std::time::Instant::now(),
+            shown_wait_secs: None,
         });
         self.watch.set_saving(true);
         self.status = crate::i18n::t(StatusMsg::Saving).to_owned();
@@ -2514,7 +2560,8 @@ mod tests {
     use super::{
         ActiveSave, ChannelSource, CloseDecision, CloseSave, CloseSaveStep, OpenSpec, Phase,
         RemoteEditEvent, RemoteEditor, StatusMsg, apply_saved_snapshot, close_decision,
-        draft_file_in, needs_draft, parse_goto, search_button_closes, take_auto_reconnect, word_at,
+        draft_file_in, needs_draft, parse_goto, saving_status_text, search_button_closes,
+        take_auto_reconnect, word_at,
     };
 
     fn snapshot(id: u64, revision: u64, text: &str) -> Option<ActiveSave> {
@@ -2522,6 +2569,8 @@ mod tests {
             id,
             revision,
             text: text.to_owned(),
+            started_at: std::time::Instant::now(),
+            shown_wait_secs: None,
         })
     }
 
@@ -2724,6 +2773,36 @@ mod tests {
         assert_eq!(word_at("foo  bar", 4), None);
         assert_eq!(word_at("你好 world", 3), Some(0..6));
         assert_eq!(word_at("", 0), None);
+    }
+
+    #[test]
+    fn saving_status_text_switches_at_ten_seconds() {
+        use std::time::Duration;
+
+        assert_eq!(
+            saving_status_text(Duration::ZERO),
+            crate::i18n::t(StatusMsg::Saving)
+        );
+        assert_eq!(
+            saving_status_text(Duration::from_millis(9_999)),
+            crate::i18n::t(StatusMsg::Saving)
+        );
+        assert_eq!(
+            saving_status_text(Duration::from_secs(10)),
+            format!(
+                "{}10{}",
+                crate::i18n::t(StatusMsg::SaveWaitingPrefix),
+                crate::i18n::t(StatusMsg::SaveWaitingSuffix)
+            )
+        );
+        assert_eq!(
+            saving_status_text(Duration::from_millis(25_700)),
+            format!(
+                "{}25{}",
+                crate::i18n::t(StatusMsg::SaveWaitingPrefix),
+                crate::i18n::t(StatusMsg::SaveWaitingSuffix)
+            )
+        );
     }
 
     #[test]
