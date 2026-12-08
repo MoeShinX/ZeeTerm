@@ -831,6 +831,12 @@ async fn connect_ssh_prepared(
     })
 }
 
+/// 把一条确认已死的 SSH 连接从连接池里摘掉（按 `Arc::ptr_eq` 精准匹配，不误伤已经换上的新连接）。
+/// 之后再按同一主机拨号就会重新握手，不再复用这条半死连接。
+pub fn forget_connection(connection: &Arc<Connection>) -> bool {
+    pool().forget_where(|factory| Arc::ptr_eq(&factory.connection, connection))
+}
+
 /// 拿一台主机的已认证连接，只建连接、不开 shell（SFTP 窗口用）。
 ///
 /// 池里已经有同配置的活连接就直接复用；同时来的请求合并成一次握手；否则拨号链重新握手。

@@ -203,6 +203,17 @@ impl<T: PoolItem> Pool<T> {
         }
     }
 
+    /// 按条件摘掉池里确认已死的条目（手里只有底层 `Arc<Connection>`、没有池键时用）。
+    /// 只删 `Slot::Ready` 且满足条件的那一条，不碰正在建的或已经换上的新连接。
+    pub fn forget_where(&self, mut pred: impl FnMut(&T) -> bool) -> bool {
+        let mut state = self.inner.lock();
+        let before = state.slots.len();
+        state
+            .slots
+            .retain(|_, slot| !matches!(slot, Slot::Ready(ready) if pred(&ready.item)));
+        state.slots.len() < before
+    }
+
     /// 拿这个键的连接：池里有就直接给；有人正在握手就等那一次；否则用 `dial` 握手。
     ///
     /// `dial` 只有真的要拨号时才会被调用，且跑在池自己的任务里（所以需要运行时）。
@@ -905,5 +916,28 @@ mod tests {
         );
         pool.forget("k", &fresh);
         assert!(pool.get("k").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forget_where_removes_only_matching_ready_slot() {
+        let pool = pool(Duration::from_secs(60));
+        let net = Net::new();
+        let first = pool
+            .acquire("a", net.dial(Duration::ZERO))
+            .await
+            .expect("a")
+            .item;
+        let second = pool
+            .acquire("b", net.dial(Duration::ZERO))
+            .await
+            .expect("b")
+            .item;
+
+        assert!(pool.forget_where(|item| std::ptr::eq(item, first.as_ref())));
+        assert!(pool.get("a").is_none());
+        assert!(pool.get("b").is_some_and(|got| Arc::ptr_eq(&got, &second)));
+        // 再次按同一条旧连接摘除返回 false，不误伤别的条目。
+        assert!(!pool.forget_where(|item| std::ptr::eq(item, first.as_ref())));
+        assert!(pool.get("b").is_some_and(|got| Arc::ptr_eq(&got, &second)));
     }
 }

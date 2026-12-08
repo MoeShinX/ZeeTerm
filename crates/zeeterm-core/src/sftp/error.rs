@@ -333,7 +333,9 @@ impl From<SftpClientError> for SftpError {
                     SftpError::Remote(message)
                 }
             }
-            SftpClientError::Timeout => timeout_error(crate::sftp::session::REQUEST_TIMEOUT_SECS),
+            SftpClientError::Timeout => {
+                timeout_error(crate::sftp::session::effective_request_timeout_secs())
+            }
             SftpClientError::Limited(message) => SftpError::RemoteReason(
                 Reason::new(
                     reason_keys::SFTP_LIMITED,
