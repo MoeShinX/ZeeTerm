@@ -341,11 +341,11 @@ pub(super) enum SaveOutcome {
 async fn write_gate<B: EditBackend + ?Sized>(
     backend: &B,
     path: &str,
-) -> tokio::sync::OwnedMutexGuard<()> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, SftpError> {
     static GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let real = backend
         .real_path(path)
-        .await
+        .await?
         .unwrap_or_else(|| path.to_owned());
     let key = format!(
         "{}\0{}",
@@ -363,7 +363,7 @@ async fn write_gate<B: EditBackend + ?Sized>(
         }
         Arc::clone(map.entry(key).or_default())
     };
-    gate.lock_owned().await
+    Ok(gate.lock_owned().await)
 }
 
 /// 写入口统一的大小检查：编码后的字节超过 [`MAX_BYTES`] 就拒绝，调用方在碰远端之前先过这一关
@@ -407,7 +407,17 @@ pub(super) async fn save_remote<B: EditBackend + ?Sized>(
     if let Err(message) = check_save_size(bytes) {
         return SaveOutcome::Failed(message);
     }
-    let _gate = write_gate(backend, path).await;
+    let _gate = match write_gate(backend, path).await {
+        Ok(gate) => gate,
+        Err(err) => {
+            let message = format!("{}{err}", crate::i18n::t(RemoteMsg::SaveFailedPrefix));
+            return if err.is_disconnect() {
+                SaveOutcome::Disconnected(message)
+            } else {
+                SaveOutcome::Failed(message)
+            };
+        }
+    };
     if let Some(expected) = expected {
         match backend.read_all(path, MAX_BYTES as u64).await {
             Ok(current) => {
@@ -546,7 +556,9 @@ pub(super) async fn save_beside<B: EditBackend + ?Sized>(
 ) -> Result<String, String> {
     validate_remote_name(name).map_err(|reason| crate::error_text::reason_text(&reason))?;
     let target = sibling_remote_path(original, name.trim());
-    let _gate = write_gate(backend, &target).await;
+    let _gate = write_gate(backend, &target)
+        .await
+        .map_err(|err| format!("{}{err}", crate::i18n::t(RemoteMsg::SaveAsFailedPrefix)))?;
     match create_new_file(backend, &target, bytes).await {
         Ok(()) => Ok(target),
         Err(NewFileFailure::Exists) => Err(format!(
@@ -1248,6 +1260,109 @@ mod tests {
             matches!(outcome, SaveOutcome::Disconnected(_)),
             "版本检查阶段遇到断线也要标为 Disconnected，才能触发自动重连：{outcome:?}"
         );
+    }
+
+    #[test]
+    fn real_path_transport_failure_stops_save_while_none_falls_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeeterm_core::sftp::error::timeout_error;
+
+        struct RealPathProbe {
+            mode: &'static str,
+            reads: AtomicUsize,
+            writes: AtomicUsize,
+        }
+        impl EditBackend for RealPathProbe {
+            fn stat<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<(RemoteSnapshot, bool), SftpError>> {
+                Box::pin(async { unreachable!("不该调 stat") })
+            }
+            fn real_path<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
+                Box::pin(async move {
+                    match self.mode {
+                        "timeout" => Err(timeout_error(60)),
+                        "disconnect" => Err(SftpError::Disconnected("lost".to_owned())),
+                        _ => Ok(None),
+                    }
+                })
+            }
+            fn read_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _limit: u64,
+            ) -> BoxFuture<'a, Result<Vec<u8>, SftpError>> {
+                Box::pin(async move {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(b"old".to_vec())
+                })
+            }
+            fn write_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _data: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SftpError>> {
+                Box::pin(async move {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        // 传输层超时：不继续读版本、不写。
+        let timed_out = RealPathProbe {
+            mode: "timeout",
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let out = block_on(save_remote(
+            &timed_out,
+            "/srv/a.txt",
+            b"new",
+            Some(version_of(b"old")),
+            OwnerMode::Require,
+        ));
+        assert!(matches!(out, SaveOutcome::Failed(_)), "{out:?}");
+        assert_eq!(timed_out.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(timed_out.writes.load(Ordering::SeqCst), 0);
+
+        // 传输层断线：直接报 Disconnected，不继续读版本、不写。
+        let dropped = RealPathProbe {
+            mode: "disconnect",
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let out = block_on(save_remote(
+            &dropped,
+            "/srv/a.txt",
+            b"new",
+            Some(version_of(b"old")),
+            OwnerMode::Require,
+        ));
+        assert!(matches!(out, SaveOutcome::Disconnected(_)), "{out:?}");
+        assert_eq!(dropped.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.writes.load(Ordering::SeqCst), 0);
+
+        // 路径解析不到（Ok(None)）：照旧退回原路径完成保存。
+        let missing = RealPathProbe {
+            mode: "none",
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let out = block_on(save_remote(
+            &missing,
+            "/srv/a.txt",
+            b"new",
+            Some(version_of(b"old")),
+            OwnerMode::Require,
+        ));
+        assert!(matches!(out, SaveOutcome::Saved { .. }), "{out:?}");
+        assert_eq!(missing.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(missing.writes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

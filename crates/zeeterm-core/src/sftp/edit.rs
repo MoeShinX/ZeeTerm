@@ -90,10 +90,11 @@ pub trait EditBackend: Send + Sync {
     }
 
     /// 符号链接解析后的真实路径（锁和传输队列一样按真实路径加）。
-    /// 解析失败返回 `None`，调用方退回原路径。
-    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<String>> {
+    /// 路径本身解析不了（如目标还不存在）返回 `Ok(None)`，调用方退回原路径；
+    /// 传输层失败（断线、请求超时）返回 `Err(err)`，不能静默吞掉再继续等下一轮。
+    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
         let _ = path;
-        Box::pin(async { None })
+        Box::pin(async { Ok(None) })
     }
 
     /// 直接写原文件（截断后整段重写，不换文件）：`OwnerMode::InPlace` 用。
@@ -243,8 +244,14 @@ impl EditBackend for SftpChannel {
         Some(self.server_key().to_owned())
     }
 
-    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move { self.realpath(path).await.ok() })
+    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
+        Box::pin(async move {
+            match self.realpath(path).await {
+                Ok(real) => Ok(Some(real)),
+                Err(err) if err.is_transport_failure() => Err(err),
+                Err(_) => Ok(None),
+            }
+        })
     }
 
     fn write_in_place<'a>(
@@ -375,6 +382,7 @@ pub async fn overwrite_in_place<B: EditBackend + ?Sized>(
     let target = backend
         .real_path(path)
         .await
+        .map_err(OverwriteError::Failed)?
         .unwrap_or_else(|| path.to_owned());
     // 和传输队列、AI 写文件、编辑器"临时文件+改名"共用同一把进程级远端目标锁：
     // 键 = 服务器身份 + 真实路径。守卫活到 write_in_place 的 future 结束，覆盖
@@ -433,7 +441,7 @@ impl<T: EditBackend + ?Sized> EditBackend for Arc<T> {
     fn server_identity(&self) -> Option<String> {
         (**self).server_identity()
     }
-    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<String>> {
+    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
         (**self).real_path(path)
     }
     fn write_in_place<'a>(

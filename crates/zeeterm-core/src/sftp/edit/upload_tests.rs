@@ -89,11 +89,11 @@ impl EditBackend for FsBackend {
         crate::ai::files::RemoteFs::server_key(self.0.as_ref())
     }
 
-    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<String>> {
+    fn real_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
         Box::pin(async move {
-            crate::ai::files::RemoteFs::realpath(self.0.as_ref(), path)
+            Ok(crate::ai::files::RemoteFs::realpath(self.0.as_ref(), path)
                 .await
-                .ok()
+                .ok())
         })
     }
 
