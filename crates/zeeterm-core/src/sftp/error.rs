@@ -117,6 +117,26 @@ impl SftpError {
         }
     }
 
+    /// 这次错误是不是 SFTP 请求超时（服务器在时限内没有应答）。
+    /// `Remote` 可能是经过 `RemoteFs` 字符串化后传回来的超时消息（如 `upload_via_fs`），按同样特征识别。
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            SftpError::RemoteReason(reason) => reason.key() == reason_keys::SFTP_REQUEST_TIMEOUT,
+            SftpError::Remote(message) => {
+                message.contains("SFTP 请求超时")
+                    || message
+                        .to_ascii_lowercase()
+                        .contains("sftp request timed out")
+            }
+            _ => false,
+        }
+    }
+
+    /// 传输层失败（断线或请求超时）：`real_path` 等需要区分「路径不存在」与「链路出事」的地方用它。
+    pub fn is_transport_failure(&self) -> bool {
+        self.is_disconnect() || self.is_timeout()
+    }
+
     /// 这个错误重试有没有意义（连接类、临时性错误可以重试；权限/不存在不行）。
     pub fn is_retryable(&self) -> bool {
         matches!(
