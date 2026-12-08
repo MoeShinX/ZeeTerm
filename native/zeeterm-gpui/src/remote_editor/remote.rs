@@ -392,6 +392,67 @@ fn check_save_size(bytes: &[u8]) -> Result<(), String> {
     ))
 }
 
+/// 保存遇到 SFTP 请求超时后，发 `keepalive@openssh.com` 探活的限时。
+const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 保存遇到 SFTP 请求超时后，用底层 SSH 连接做一次探活的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeResult {
+    /// SSH 往返成功：连接还活着，只是服务器慢。
+    Alive,
+    /// 探活超时：判定连接已死。
+    TimedOut,
+    /// 探活报错（连接已关等）：判定连接已死。
+    Failed,
+}
+
+/// 超时探活后的决策：把错误转成 `SaveOutcome`，并告诉调用方要不要把这条连接从池里摘掉。
+fn decide_after_timeout_probe(message: String, probe: ProbeResult) -> (SaveOutcome, bool) {
+    match probe {
+        ProbeResult::Alive => (SaveOutcome::Failed(message), false),
+        ProbeResult::TimedOut | ProbeResult::Failed => (SaveOutcome::Disconnected(message), true),
+    }
+}
+
+/// 异步探活：`Connection::measure_rtt(5s)`，不能阻塞界面线程。
+async fn probe_connection(connection: &zeeterm_core::ssh::Connection) -> ProbeResult {
+    match connection.measure_rtt(LIVENESS_PROBE_TIMEOUT).await {
+        Ok(Some(_)) => ProbeResult::Alive,
+        Ok(None) => ProbeResult::TimedOut,
+        Err(_) => ProbeResult::Failed,
+    }
+}
+
+/// 把保存链路里任何一步（`write_gate`、`read_all`、`overwrite`）的 SFTP 错误归类：
+/// - 已经明确断线 → `Disconnected`；
+/// - SFTP 请求超时 → 先做一次探活；确认死了就摘连接并转成 `Disconnected`，还活着就报普通失败；
+/// - 其他错误 → 普通失败。
+async fn classify_save_error<P, PFut, F>(
+    err: SftpError,
+    prefix: &str,
+    probe: P,
+    forget_dead: F,
+) -> SaveOutcome
+where
+    P: FnOnce() -> PFut,
+    PFut: std::future::Future<Output = ProbeResult>,
+    F: FnOnce(),
+{
+    let message = format!("{prefix}{err}");
+    if err.is_disconnect() {
+        return SaveOutcome::Disconnected(message);
+    }
+    if err.is_timeout() {
+        let result = probe().await;
+        let (outcome, should_forget) = decide_after_timeout_probe(message, result);
+        if should_forget {
+            forget_dead();
+        }
+        return outcome;
+    }
+    SaveOutcome::Failed(message)
+}
+
 /// 保存：重读当前内容 → 比版本 → 一致才交给核心的 [`EditBackend::overwrite`]。
 ///
 /// `expected` 为 `None` 是用户在冲突提示里选了「覆盖远端」：不比版本，直接写（远端被删了也照写，等于重建）。
@@ -404,18 +465,48 @@ pub(super) async fn save_remote<B: EditBackend + ?Sized>(
     expected: Option<RemoteVersion>,
     owner: OwnerMode,
 ) -> SaveOutcome {
+    save_remote_with_probe(
+        backend,
+        path,
+        bytes,
+        expected,
+        owner,
+        || async { ProbeResult::Alive },
+        || {},
+    )
+    .await
+}
+
+/// 带可注入探活与摘连接回调的保存实现：生产走 [`save_event`] 注入真实的 `measure_rtt(5s)` 和
+/// `forget_connection`，单测注入假探活验证超时后的三种分支。
+async fn save_remote_with_probe<B, P, PFut, F>(
+    backend: &B,
+    path: &str,
+    bytes: &[u8],
+    expected: Option<RemoteVersion>,
+    owner: OwnerMode,
+    probe: P,
+    forget_dead: F,
+) -> SaveOutcome
+where
+    B: EditBackend + ?Sized,
+    P: FnOnce() -> PFut,
+    PFut: std::future::Future<Output = ProbeResult>,
+    F: FnOnce(),
+{
     if let Err(message) = check_save_size(bytes) {
         return SaveOutcome::Failed(message);
     }
     let _gate = match write_gate(backend, path).await {
         Ok(gate) => gate,
         Err(err) => {
-            let message = format!("{}{err}", crate::i18n::t(RemoteMsg::SaveFailedPrefix));
-            return if err.is_disconnect() {
-                SaveOutcome::Disconnected(message)
-            } else {
-                SaveOutcome::Failed(message)
-            };
+            return classify_save_error(
+                err,
+                crate::i18n::t(RemoteMsg::SaveFailedPrefix),
+                probe,
+                forget_dead,
+            )
+            .await;
         }
     };
     if let Some(expected) = expected {
@@ -442,11 +533,13 @@ pub(super) async fn save_remote<B: EditBackend + ?Sized>(
                 });
             }
             Err(err) => {
-                let message = format!("{}{err}", crate::i18n::t(RemoteMsg::ReadRemoteFailedPrefix));
-                if matches!(err, SftpError::Disconnected(_)) {
-                    return SaveOutcome::Disconnected(message);
-                }
-                return SaveOutcome::Failed(message);
+                return classify_save_error(
+                    err,
+                    crate::i18n::t(RemoteMsg::ReadRemoteFailedPrefix),
+                    probe,
+                    forget_dead,
+                )
+                .await;
             }
         }
     }
@@ -461,12 +554,13 @@ pub(super) async fn save_remote<B: EditBackend + ?Sized>(
             to: change.to,
         },
         Err(OverwriteError::Failed(err)) => {
-            let message = format!("{}{err}", crate::i18n::t(RemoteMsg::SaveFailedPrefix));
-            if matches!(err, SftpError::Disconnected(_)) {
-                SaveOutcome::Disconnected(message)
-            } else {
-                SaveOutcome::Failed(message)
-            }
+            classify_save_error(
+                err,
+                crate::i18n::t(RemoteMsg::SaveFailedPrefix),
+                probe,
+                forget_dead,
+            )
+            .await
         }
     }
 }
@@ -481,7 +575,19 @@ pub(super) async fn save_event(
     owner: OwnerMode,
     save_id: u64,
 ) -> RemoteEditEvent {
-    match save_remote(channel, path, bytes, expected, owner).await {
+    let outcome = save_remote_with_probe(
+        channel,
+        path,
+        bytes,
+        expected,
+        owner,
+        || probe_connection(channel.connection()),
+        || {
+            crate::ssh_backend::forget_connection(channel.connection());
+        },
+    )
+    .await;
+    match outcome {
         SaveOutcome::Saved {
             version,
             size,
@@ -1363,6 +1469,111 @@ mod tests {
         assert!(matches!(out, SaveOutcome::Saved { .. }), "{out:?}");
         assert_eq!(missing.reads.load(Ordering::SeqCst), 1);
         assert_eq!(missing.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn timeout_probe_decides_disconnect_and_forget_for_all_three_cases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeeterm_core::sftp::error::timeout_error;
+
+        // 纯决策函数覆盖三种探活结果。
+        let (out, forget) =
+            decide_after_timeout_probe("保存失败：超时".to_owned(), ProbeResult::Alive);
+        assert!(matches!(out, SaveOutcome::Failed(_)));
+        assert!(!forget);
+
+        let (out, forget) =
+            decide_after_timeout_probe("保存失败：超时".to_owned(), ProbeResult::TimedOut);
+        assert!(matches!(out, SaveOutcome::Disconnected(_)));
+        assert!(forget);
+
+        let (out, forget) =
+            decide_after_timeout_probe("保存失败：超时".to_owned(), ProbeResult::Failed);
+        assert!(matches!(out, SaveOutcome::Disconnected(_)));
+        assert!(forget);
+
+        // 注入假后端：分别在 real_path / read_all / overwrite 三个阶段返回超时，
+        // 核对探活存活（普通失败、不摘连接）与探活超时/报错（Disconnected、摘连接一次）。
+        struct TimeoutAt(&'static str);
+        impl EditBackend for TimeoutAt {
+            fn stat<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<(RemoteSnapshot, bool), SftpError>> {
+                Box::pin(async { unreachable!("不该调 stat") })
+            }
+            fn real_path<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<Option<String>, SftpError>> {
+                Box::pin(async move {
+                    if self.0 == "real_path" {
+                        Err(timeout_error(60))
+                    } else {
+                        Ok(None)
+                    }
+                })
+            }
+            fn read_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _limit: u64,
+            ) -> BoxFuture<'a, Result<Vec<u8>, SftpError>> {
+                Box::pin(async move {
+                    if self.0 == "read_all" {
+                        Err(timeout_error(60))
+                    } else {
+                        Ok(b"old".to_vec())
+                    }
+                })
+            }
+            fn write_all<'a>(
+                &'a self,
+                _path: &'a str,
+                _data: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SftpError>> {
+                Box::pin(async move {
+                    if self.0 == "overwrite" {
+                        Err(SftpError::Remote(
+                            "服务器 60 秒没有响应（SFTP 请求超时）".to_owned(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        for stage in ["real_path", "read_all", "overwrite"] {
+            for (probe, want_disconnected, want_forget) in [
+                (ProbeResult::Alive, false, 0usize),
+                (ProbeResult::TimedOut, true, 1usize),
+                (ProbeResult::Failed, true, 1usize),
+            ] {
+                let forgotten = AtomicUsize::new(0);
+                let out = block_on(save_remote_with_probe(
+                    &TimeoutAt(stage),
+                    "/srv/a.txt",
+                    b"new",
+                    Some(version_of(b"old")),
+                    OwnerMode::Require,
+                    || async move { probe },
+                    || {
+                        forgotten.fetch_add(1, Ordering::SeqCst);
+                    },
+                ));
+                assert_eq!(
+                    matches!(out, SaveOutcome::Disconnected(_)),
+                    want_disconnected,
+                    "stage={stage} probe={probe:?} out={out:?}"
+                );
+                assert_eq!(
+                    forgotten.load(Ordering::SeqCst),
+                    want_forget,
+                    "stage={stage} probe={probe:?}"
+                );
+            }
+        }
     }
 
     #[test]

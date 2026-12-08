@@ -45,9 +45,23 @@ pub const REQUEST_TIMEOUT_SECS: u64 = 60;
 /// 应答要等服务器拷完才回来，耗时跟文件大小成正比，不是链路延迟，不能按常规的 60 秒算。
 pub const SERVER_SIDE_REQUEST_TIMEOUT_SECS: u64 = 30 * 60;
 
+/// 常规请求超时（秒）：出货版恒为 [`REQUEST_TIMEOUT_SECS`]；调试版可用
+/// `ZEETERM_SFTP_REQUEST_TIMEOUT_SECS` 临时调短，方便验证半死连接超时链路。
+pub(crate) fn effective_request_timeout_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("ZEETERM_SFTP_REQUEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+    {
+        return secs;
+    }
+    REQUEST_TIMEOUT_SECS
+}
+
 /// 握手之后给会话设上常规请求的超时。
 fn apply_request_timeout(raw: &RawSftpSession) {
-    raw.set_timeout(REQUEST_TIMEOUT_SECS);
+    raw.set_timeout(effective_request_timeout_secs());
 }
 
 /// `posix-rename@openssh.com`（重命名时目标存在也能覆盖）。
@@ -210,7 +224,7 @@ impl<'a> LongRequestGuard<'a> {
 impl Drop for LongRequestGuard<'_> {
     fn drop(&mut self) {
         if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.raw.set_timeout(REQUEST_TIMEOUT_SECS);
+            self.raw.set_timeout(effective_request_timeout_secs());
         }
     }
 }
@@ -254,6 +268,11 @@ impl SftpChannel {
             _connection: Arc::clone(connection),
             long_requests: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// 这条通道所属的 SSH 连接（供上层在 SFTP 超时后探活与摘除连接池条目）。
+    pub fn connection(&self) -> &Arc<Connection> {
+        &self._connection
     }
 
     pub fn caps(&self) -> &SftpCaps {
