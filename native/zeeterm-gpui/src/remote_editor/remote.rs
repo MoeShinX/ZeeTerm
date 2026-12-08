@@ -395,6 +395,20 @@ fn check_save_size(bytes: &[u8]) -> Result<(), String> {
 /// 保存遇到 SFTP 请求超时后，发 `keepalive@openssh.com` 探活的限时。
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 保存成功后顺手补读远端标记的限时：只是为了更新外部修改基线，不能拖住「已保存」。
+const POST_SAVE_STAMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 限时补读远端标记：超时或出错都返回 `None`，让 `Saved` 事件立刻发出。
+async fn read_stamp_within<F>(limit: Duration, read: F) -> Option<RemoteStamp>
+where
+    F: std::future::Future<Output = Result<RemoteStamp, SftpError>>,
+{
+    tokio::time::timeout(limit, read)
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 /// 保存遇到 SFTP 请求超时后，用底层 SSH 连接做一次探活的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbeResult {
@@ -596,7 +610,7 @@ pub(super) async fn save_event(
             save_id,
             version,
             size,
-            stamp: read_stamp(channel, path).await.ok(),
+            stamp: read_stamp_within(POST_SAVE_STAMP_TIMEOUT, read_stamp(channel, path)).await,
             owner_changed,
         },
         SaveOutcome::Conflict(remote) => RemoteEditEvent::Conflict { save_id, remote },
@@ -1574,6 +1588,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn post_save_stamp_timeout_returns_none_without_stalling_saved() {
+        let start = std::time::Instant::now();
+        let hanging = block_on(read_stamp_within(
+            Duration::from_millis(40),
+            std::future::pending::<Result<RemoteStamp, SftpError>>(),
+        ));
+        assert_eq!(hanging, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "补读属性超时应尽快返回，实际耗时 {:?}",
+            start.elapsed()
+        );
+
+        let stamp = RemoteStamp {
+            size: Some(42),
+            mtime: Some(1234),
+            uid: Some(1000),
+            gid: Some(1000),
+        };
+        let quick = block_on(read_stamp_within(Duration::from_millis(100), async {
+            Ok(stamp)
+        }));
+        assert_eq!(quick, Some(stamp));
+
+        let err = block_on(read_stamp_within(Duration::from_millis(100), async {
+            Err(SftpError::Disconnected("lost".to_owned()))
+        }));
+        assert_eq!(err, None);
     }
 
     #[test]
