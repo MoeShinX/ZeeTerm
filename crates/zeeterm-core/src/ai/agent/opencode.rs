@@ -11,7 +11,8 @@
 //! 子进程树（含 zeeterm-mcp）一起杀。
 //!
 //! 启动方式实测（1.19.0）：
-//! - 就绪标志是 stdout 的 `opencode server listening on http://127.0.0.1:<port>`；
+//! - 就绪标志是 stdout 的 `opencode server listening on http://127.0.0.1:<port>`（较新的版本去掉了开头的
+//!   `opencode `，两种都认，见 [`parse_ready_line`]）；
 //! - 鉴权是 HTTP Basic（`OPENCODE_SERVER_PASSWORD` 环境变量，用户名固定 `opencode`）；
 //! - npm 全局装的 `.cmd` 包装脚本先拆出真实 exe；拆不出时直接交给标准库启动（它会用
 //!   cmd 专用的参数转义，见 `discovery::build_command`）。
@@ -875,8 +876,11 @@ async fn wait_ready<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// 从一行 stdout 里认出就绪地址。
+///
+/// 老版本打印 `opencode server listening on http://…`，新版本去掉了开头的 `opencode `，
+/// 只打 `server listening on http://…`（issue #37）。两种都认：只找共同的后半段。
 pub fn parse_ready_line(line: &str) -> Option<String> {
-    let marker = "opencode server listening on ";
+    let marker = "server listening on ";
     let idx = line.find(marker)?;
     let url = line[idx + marker.len()..].trim();
     let url = url.strip_suffix('.').unwrap_or(url).trim();
@@ -1637,6 +1641,21 @@ pub(crate) mod tests {
             Some("http://127.0.0.1:12345")
         );
         assert!(parse_ready_line("something else").is_none());
+    }
+
+    /// 新版 opencode 不再在就绪行前面写 `opencode `（issue #37）。
+    #[test]
+    fn parses_the_ready_line_without_the_opencode_prefix() {
+        assert_eq!(
+            parse_ready_line("server listening on http://127.0.0.1:36195").as_deref(),
+            Some("http://127.0.0.1:36195")
+        );
+        assert_eq!(
+            parse_ready_line("INFO server listening on http://127.0.0.1:36195.").as_deref(),
+            Some("http://127.0.0.1:36195")
+        );
+        // 不是 http 地址的不算就绪。
+        assert!(parse_ready_line("server listening on /tmp/opencode.sock").is_none());
     }
 
     #[cfg(windows)]
