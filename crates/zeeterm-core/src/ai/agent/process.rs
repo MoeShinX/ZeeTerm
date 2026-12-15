@@ -5,6 +5,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::error::Reason;
+
 use super::scrub;
 
 /// 最近若干行输出（出错时一起报出去）。
@@ -40,19 +42,64 @@ pub fn push_tail(tail: &TailBuf, line: &str, keep: usize) {
 /// 尾巴整段文字最多留这么多字符（留最后的，那里才是出错前最后一刻的输出）。
 const MAX_TAIL_TEXT_CHARS: usize = 1500;
 
+/// 已经脱敏、限长的 stdout / stderr 尾巴（供结构化 `Reason` 参数和中文 `tail_text` 共用）。
+pub struct TailParts {
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+impl TailParts {
+    /// 拼成中文后缀（`""` 或 `"，stdout 尾部：…"`），与 [`tail_text`] 逐字一致。
+    pub fn to_zh_suffix(&self) -> String {
+        let mut out = String::new();
+        if let Some(stdout) = &self.stdout {
+            out.push_str(&format!("，stdout 尾部：{stdout}"));
+        }
+        if let Some(stderr) = &self.stderr {
+            out.push_str(&format!("，stderr 尾部：{stderr}"));
+        }
+        out
+    }
+}
+
+/// 取出单个流（stdout 或 stderr）经脱敏和限长后的尾巴正文；空缓冲返回 `None`。
+fn scrubbed_stream_tail(buf: &TailBuf) -> Option<String> {
+    let tail = buf.lock().ok()?;
+    if tail.is_empty() {
+        return None;
+    }
+    // 缓冲里的行进来时已经脱敏过；这里再过一遍是兜底（有调用方直接改过缓冲）。
+    let joined = scrub::scrub_line(&tail.join(" | "));
+    Some(clip_tail(&joined))
+}
+
+/// 分别取出 stdout / stderr 经脱敏、限长后的尾巴；[`tail_text`] 直接复用它，保证两条路走同一套规则。
+pub fn tail_parts(stdout: &TailBuf, stderr: &TailBuf) -> TailParts {
+    TailParts {
+        stdout: scrubbed_stream_tail(stdout),
+        stderr: scrubbed_stream_tail(stderr),
+    }
+}
+
+/// 把已脱敏、限长的输出尾巴附到 [`Reason`]：中文原文走 `append_zh`，结构化参数带 `stdout_tail` / `stderr_tail`
+/// 供界面按当前语言拼出整句。
+pub fn attach_tails(mut reason: Reason, tails: &TailParts) -> Reason {
+    let zh_suffix = tails.to_zh_suffix();
+    if !zh_suffix.is_empty() {
+        reason = reason.append_zh(&zh_suffix);
+    }
+    if let Some(stdout) = &tails.stdout {
+        reason = reason.with("stdout_tail", stdout);
+    }
+    if let Some(stderr) = &tails.stderr {
+        reason = reason.with("stderr_tail", stderr);
+    }
+    reason
+}
+
 /// 把 stdout / stderr 的尾巴拼成一段可读文本，给错误提示和日志用：已脱敏、限长。
 pub fn tail_text(stdout: &TailBuf, stderr: &TailBuf) -> String {
-    let mut parts = Vec::new();
-    for (label, buf) in [("stdout", stdout), ("stderr", stderr)] {
-        if let Ok(tail) = buf.lock() {
-            if !tail.is_empty() {
-                // 缓冲里的行进来时已经脱敏过；这里再过一遍是兜底（有调用方直接改过缓冲）。
-                let joined = scrub::scrub_line(&tail.join(" | "));
-                parts.push(format!("，{label} 尾部：{}", clip_tail(&joined)));
-            }
-        }
-    }
-    parts.concat()
+    tail_parts(stdout, stderr).to_zh_suffix()
 }
 
 /// 只留最后 [`MAX_TAIL_TEXT_CHARS`] 个字符。

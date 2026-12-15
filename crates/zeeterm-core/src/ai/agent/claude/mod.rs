@@ -30,6 +30,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
+use crate::error::{reason_keys, Reason};
+
 use super::config::McpServerSpec;
 use super::discovery;
 use super::lifecycle::{self, random_hex};
@@ -288,16 +290,32 @@ impl ClaudeConversation {
         options: StartOptions,
         idle_timeout: Duration,
     ) -> Result<Arc<Self>, AgentError> {
-        std::fs::create_dir_all(&options.workspace)
-            .map_err(|e| AgentError::StartFailed(format!("创建工作目录失败：{e}")))?;
+        std::fs::create_dir_all(&options.workspace).map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_WORKSPACE_CREATE,
+                    format!("创建工作目录失败：{e}"),
+                )
+                .with("agent", "Claude Code")
+                .with("err", e),
+            )
+        })?;
         // MCP 配置临时文件：放数据目录下的工作目录里（里面有工具桥令牌），用完删掉，
         // 不能留在系统临时目录。文件名带上本进程 PID：崩溃留下的残留由下次启动按
         // "主人进程已经不在"清掉（见 remove_stale_mcp_configs）。
         let mcp_config_path = options
             .workspace
             .join(mcp_config_file_name(std::process::id(), &random_hex(8)));
-        std::fs::write(&mcp_config_path, config::mcp_config_json(&options.mcp))
-            .map_err(|e| AgentError::StartFailed(format!("写 MCP 配置失败：{e}")))?;
+        std::fs::write(&mcp_config_path, config::mcp_config_json(&options.mcp)).map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_MCP_CONFIG_WRITE,
+                    format!("写 MCP 配置失败：{e}"),
+                )
+                .with("agent", "Claude Code")
+                .with("err", e),
+            )
+        })?;
 
         // 探测可选参数（`--effort` / `--permission-prompts`）：老版本没有这两个，
         // 传了会直接报错退出（2.0.41 实测）；探测失败按"都不支持"处理
@@ -460,9 +478,16 @@ impl ClaudeConversation {
             cmd.env(key, value);
         }
         discovery::hide_console(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AgentError::StartFailed(format!("启动 claude 失败：{e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_SPAWN_FAILED,
+                    format!("启动 claude 失败：{e}"),
+                )
+                .with("agent", "Claude Code")
+                .with("err", e),
+            )
+        })?;
         // 崩溃时也要带走整棵子进程树（K06）
         super::process::bind_to_app_lifetime(&child);
         let stdin = child.stdin.take();
@@ -723,7 +748,10 @@ impl ClaudeConversation {
     /// 发一条消息：需要的话先拉进程（有会话 id 就 `--resume`）。
     async fn send_inner(&self, text: &str, model: Option<&str>) -> Result<(), AgentError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AgentError::Transport("这个对话已经结束".to_string()));
+            return Err(AgentError::Transport(Reason::new(
+                reason_keys::AGENT_CONVERSATION_ENDED,
+                "这个对话已经结束",
+            )));
         }
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(AgentError::Busy);
@@ -789,14 +817,22 @@ impl ClaudeConversation {
                 let mut line = message.to_string();
                 line.push('\n');
                 match handle.write_all(line.as_bytes()).await {
-                    Ok(()) => handle
-                        .flush()
-                        .await
-                        .map_err(|e| AgentError::Transport(format!("写入失败：{e}"))),
-                    Err(e) => Err(AgentError::Transport(format!("写入失败：{e}"))),
+                    Ok(()) => handle.flush().await.map_err(|e| {
+                        AgentError::Transport(
+                            Reason::new(reason_keys::AGENT_WRITE_FAILED, format!("写入失败：{e}"))
+                                .with("err", e),
+                        )
+                    }),
+                    Err(e) => Err(AgentError::Transport(
+                        Reason::new(reason_keys::AGENT_WRITE_FAILED, format!("写入失败：{e}"))
+                            .with("err", e),
+                    )),
                 }
             }
-            None => Err(AgentError::Transport("claude 的输入管道不可用".to_string())),
+            None => Err(AgentError::Transport(
+                Reason::new(reason_keys::AGENT_STDIN_CLOSED, "claude 的输入管道不可用")
+                    .with("agent", "Claude Code"),
+            )),
         };
         self.lock().stdin = stdin;
         write
@@ -848,7 +884,10 @@ impl ClaudeConversation {
     async fn retry_fresh(&self, text: &str, choice: ModelChoice) {
         let _sending = self.send_lock.lock().await;
         let result = if self.closed.load(Ordering::SeqCst) {
-            Err(AgentError::Transport("这个对话已经结束".to_string()))
+            Err(AgentError::Transport(Reason::new(
+                reason_keys::AGENT_CONVERSATION_ENDED,
+                "这个对话已经结束",
+            )))
         } else {
             match self.spawn_process(None, choice).await {
                 Ok(()) => self.write_user_message(text).await,
@@ -881,11 +920,22 @@ impl ClaudeConversation {
                 let mut line = interrupt_message().to_string();
                 line.push('\n');
                 match handle.write_all(line.as_bytes()).await {
-                    Ok(()) => handle
-                        .flush()
-                        .await
-                        .map_err(|e| AgentError::Transport(format!("写入中断失败：{e}"))),
-                    Err(e) => Err(AgentError::Transport(format!("写入中断失败：{e}"))),
+                    Ok(()) => handle.flush().await.map_err(|e| {
+                        AgentError::Transport(
+                            Reason::new(
+                                reason_keys::AGENT_INTERRUPT_WRITE_FAILED,
+                                format!("写入中断失败：{e}"),
+                            )
+                            .with("err", e),
+                        )
+                    }),
+                    Err(e) => Err(AgentError::Transport(
+                        Reason::new(
+                            reason_keys::AGENT_INTERRUPT_WRITE_FAILED,
+                            format!("写入中断失败：{e}"),
+                        )
+                        .with("err", e),
+                    )),
                 }
             }
             None => Ok(()),

@@ -16,6 +16,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::error::{reason_keys, Reason};
+
 use super::super::config::McpServerSpec;
 use super::{policy, StartOptions, StartupProbes};
 
@@ -48,6 +50,16 @@ pub fn startup_refusal(reason: &str) -> String {
     format!("无法确认 codex 的本机工具已关闭，已停止启动：{reason}")
 }
 
+/// 同 [`startup_refusal`]，但保留结构化原因，供 `AgentError` 按当前界面语言生成整句。
+pub fn startup_refusal_reason(cause: Reason) -> Reason {
+    Reason::new(
+        reason_keys::AGENT_CODEX_LOCAL_TOOLS_REFUSAL,
+        startup_refusal(cause.zh()),
+    )
+    .with("agent", "Codex")
+    .caused_by(&cause)
+}
+
 /// 过滤禁用清单 + 失败关闭检查（纯函数，单测覆盖）。
 ///
 /// - 可用清单为空（`features list` 探测失败 / 超时 / 输出为空）：`Err`——
@@ -56,18 +68,25 @@ pub fn startup_refusal(reason: &str) -> String {
 ///   特性体系像是不一样了，清单不再可信；
 /// - 正常：返回要传的 `--disable` 清单（只含这个版本真的有的名字；未知名字会让
 ///   codex 直接报错退出，0.144.3 实测）。
-pub fn plan_disabled_features(available: &[String]) -> Result<Vec<String>, String> {
+pub fn plan_disabled_features(available: &[String]) -> Result<Vec<String>, Reason> {
     if available.is_empty() {
-        return Err("`codex features list` 探测失败或输出为空".to_string());
+        return Err(Reason::new(
+            reason_keys::AGENT_CODEX_FEATURES_PROBE_EMPTY,
+            "`codex features list` 探测失败或输出为空",
+        ));
     }
     if !policy::core_features()
         .iter()
         .any(|core| available.iter().any(|have| have == core))
     {
-        return Err(format!(
-            "特性清单里一个核心项都对不上（应该是 {} 之一，实际没有）——codex 的特性可能改名了",
-            policy::core_features().join(" / ")
-        ));
+        let expected = policy::core_features().join(" / ");
+        return Err(Reason::new(
+            reason_keys::AGENT_CODEX_FEATURES_MISMATCH,
+            format!(
+                "特性清单里一个核心项都对不上（应该是 {expected} 之一，实际没有）——codex 的特性可能改名了"
+            ),
+        )
+        .with("expected", expected));
     }
     Ok(denied_feature_names(available))
 }
@@ -459,7 +478,7 @@ impl StartupProbes for CommandProbes {
         })
     }
 
-    fn configured_mcp_servers(&self) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, String>> {
+    fn configured_mcp_servers(&self) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, Reason>> {
         // 只读扫用户的 `config.toml`（`[mcp_servers.*]` 段）。
         //
         // 不用 `codex mcp list --json`：那份列表**混着插件提供的服务**，JSON 里
@@ -530,13 +549,43 @@ pub fn read_config_toml(home: Option<&Path>) -> ConfigRead {
 }
 
 /// 扫用户配置里的 MCP 服务名；**读不出来报 `Err`**（调用方据此拒绝启动 codex）。
-pub fn read_config_toml_mcp_names(home: Option<&Path>) -> Result<Vec<String>, String> {
-    match read_config_toml(home) {
-        ConfigRead::Missing => Ok(Vec::new()),
-        ConfigRead::Read(text) => Ok(parse_config_toml_mcp_names(&text)),
-        ConfigRead::Unreadable(reason) => Err(format!(
-            "{reason}：没法确认用户配了哪些 MCP 服务，所以不启动 codex（R-2 第 3 节）"
-        )),
+pub fn read_config_toml_mcp_names(home: Option<&Path>) -> Result<Vec<String>, Reason> {
+    let Some(path) = config_toml_path_in(home) else {
+        return Ok(Vec::new());
+    };
+    let shown = path.display().to_string();
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(Reason::new(
+                reason_keys::AGENT_CODEX_CONFIG_NOT_FILE,
+                format!(
+                    "{shown} 不是普通文件：没法确认用户配了哪些 MCP 服务，所以不启动 codex（R-2 第 3 节）"
+                ),
+            )
+            .with("path", shown));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(Reason::new(
+                reason_keys::AGENT_CODEX_CONFIG_STAT_FAILED,
+                format!(
+                    "{shown}：{err}：没法确认用户配了哪些 MCP 服务，所以不启动 codex（R-2 第 3 节）"
+                ),
+            )
+            .with("path", shown)
+            .with("err", err));
+        }
+    }
+    match crate::ai::agent::text::read_text_lossy(&path) {
+        Some(text) => Ok(parse_config_toml_mcp_names(&text)),
+        None => Err(Reason::new(
+            reason_keys::AGENT_CODEX_CONFIG_UNREADABLE,
+            format!(
+                "读不了 {shown}：没法确认用户配了哪些 MCP 服务，所以不启动 codex（R-2 第 3 节）"
+            ),
+        )
+        .with("path", shown)),
     }
 }
 
@@ -738,16 +787,16 @@ pub struct StartupPlan {
 }
 
 /// 从 `StartOptions` 里跑探测并组参数（`CodexRuntime::start` 用的入口，测试可注入）。
-pub async fn startup_plan(options: &StartOptions) -> Result<StartupPlan, String> {
+pub async fn startup_plan(options: &StartOptions) -> Result<StartupPlan, Reason> {
     let available = options.probes.available_features().await;
-    let features = plan_disabled_features(&available).map_err(|reason| startup_refusal(&reason))?;
+    let features = plan_disabled_features(&available).map_err(startup_refusal_reason)?;
     let configured = options
         .probes
         .configured_mcp_servers()
         .await
-        .map_err(|reason| startup_refusal(&reason))?;
+        .map_err(startup_refusal_reason)?;
     let servers = servers_to_disable(&configured, &options.mcp.name);
-    let args = build_args(&features, &servers, &options.mcp)?;
+    let args = build_args(&features, &servers, &options.mcp).map_err(Reason::text)?;
     Ok(StartupPlan {
         args,
         disabled_servers: servers,
@@ -763,7 +812,7 @@ pub async fn guard_check(exe: &Path) -> Result<(), String> {
     };
     plan_disabled_features(&available)
         .map(|_| ())
-        .map_err(|reason| startup_refusal(&reason))
+        .map_err(|reason| startup_refusal(reason.zh()))
 }
 
 #[cfg(test)]
@@ -1052,7 +1101,7 @@ x = 1\n";
             }
             fn configured_mcp_servers(
                 &self,
-            ) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, String>> {
+            ) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, Reason>> {
                 Box::pin(async move { Ok(self.servers.clone()) })
             }
         }

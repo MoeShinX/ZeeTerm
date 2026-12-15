@@ -21,6 +21,7 @@ pub mod usage;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{reason_params, ErrorWithCode, Reason};
 use crate::ssh::BoxFuture;
 
 /// 驱动的统一流式事件。
@@ -107,18 +108,51 @@ pub struct AgentModelCatalog {
 pub enum AgentError {
     /// 没找到可用的智能体。
     #[error("没有找到智能体：{0}")]
-    NotFound(String),
+    NotFound(Reason),
     /// 进程没起来 / 没在超时内就绪。
     #[error("智能体启动失败：{0}")]
-    StartFailed(String),
+    StartFailed(Reason),
     /// HTTP / SSE / JSON-RPC 通信出错。
     #[error("智能体通信出错：{0}")]
-    Transport(String),
+    Transport(Reason),
     /// 上一个回合还没结束。
     #[error("上一轮回复还没结束")]
     Busy,
     #[error("{0}")]
-    Other(String),
+    Other(Reason),
+}
+
+/// 错误码与结构化参数：界面按它们出当前语言的整句（`Display` 的中文只留给日志和兜底）。
+impl ErrorWithCode for AgentError {
+    fn code(&self) -> &'static str {
+        match self {
+            AgentError::NotFound(_) => "agent.not_found",
+            AgentError::StartFailed(_) => "agent.start_failed",
+            AgentError::Transport(_) => "agent.transport",
+            AgentError::Busy => "agent.busy",
+            AgentError::Other(_) => "agent.other",
+        }
+    }
+
+    fn params(&self) -> Vec<(&'static str, String)> {
+        match self {
+            AgentError::NotFound(reason)
+            | AgentError::StartFailed(reason)
+            | AgentError::Transport(reason)
+            | AgentError::Other(reason) => reason_params(reason),
+            AgentError::Busy => Vec::new(),
+        }
+    }
+
+    fn causes(&self) -> Vec<(&'static str, &dyn ErrorWithCode)> {
+        match self {
+            AgentError::NotFound(reason)
+            | AgentError::StartFailed(reason)
+            | AgentError::Transport(reason)
+            | AgentError::Other(reason) => reason.causes(),
+            AgentError::Busy => Vec::new(),
+        }
+    }
 }
 
 /// 一个对话的驱动句柄。opencode 实现它；AI-3/AI-4 的驱动也实现它。

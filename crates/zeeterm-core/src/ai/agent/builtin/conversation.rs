@@ -550,13 +550,13 @@ impl AgentConversation for BuiltinConversation {
     ) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
             if text.trim().is_empty() {
-                return Err(AgentError::Other("消息是空的".to_owned()));
+                return Err(AgentError::Other("消息是空的".into()));
             }
             let cancel = Arc::new(Cancel::new());
             {
                 let mut state = self.inner.lock();
                 if state.closed {
-                    return Err(AgentError::Other("这个对话已经关闭".to_owned()));
+                    return Err(AgentError::Other("这个对话已经关闭".into()));
                 }
                 if state.running.is_some() {
                     return Err(AgentError::Busy);
