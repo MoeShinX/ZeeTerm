@@ -34,6 +34,7 @@ use super::retry::{retry_limit_message, retry_limit_reached};
 use super::translate::{translate_event, TranslateState};
 use super::{AgentConversation, AgentError, AgentEvent, AgentModel, AgentModelCatalog};
 use crate::ai::bridge::{ScopeCapability, ScopeHandle};
+use crate::error::{reason_keys, Reason};
 
 /// 默认启动超时：Windows 上冷启动要几十秒（实测 3~8 秒，留足余量）。
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -203,10 +204,26 @@ impl AgentRuntime {
         options: StartOptions,
         idle_timeout: Duration,
     ) -> Result<Arc<AgentRuntime>, AgentError> {
-        std::fs::create_dir_all(&options.workspace)
-            .map_err(|e| AgentError::StartFailed(format!("创建工作目录失败：{e}")))?;
-        std::fs::create_dir_all(&options.config_home)
-            .map_err(|e| AgentError::StartFailed(format!("创建配置目录失败：{e}")))?;
+        std::fs::create_dir_all(&options.workspace).map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_WORKSPACE_CREATE,
+                    format!("创建工作目录失败：{e}"),
+                )
+                .with("agent", "opencode")
+                .with("err", e),
+            )
+        })?;
+        std::fs::create_dir_all(&options.config_home).map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_CONFIG_DIR_CREATE,
+                    format!("创建配置目录失败：{e}"),
+                )
+                .with("agent", "opencode")
+                .with("err", e),
+            )
+        })?;
 
         let port = free_port().map_err(AgentError::StartFailed)?;
         let password = random_hex(16);
@@ -222,19 +239,20 @@ impl AgentRuntime {
 
         // 只连本机回环上的 opencode 进程：不走系统 / 环境变量里的代理（`HTTP_PROXY` 等），
         // 否则请求（含基本认证头里的随机密码）会被发给代理，回环地址在代理那头也不是本机。
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| AgentError::Transport(e.to_string()))?;
+        let client = reqwest::Client::builder().no_proxy().build().map_err(|e| {
+            AgentError::Transport(
+                Reason::new(reason_keys::AGENT_HTTP_REQUEST_FAILED, e.to_string()).with("err", e),
+            )
+        })?;
         let auth_header = basic_auth_header("opencode", &password);
 
         // 等就绪行；就绪之前进程挂了就把刚抓的输出带出去。
         let base_url = match wait_ready(&mut stdout_lines, &options.startup_timeout).await {
             Ok(url) => url,
-            Err(err) => {
+            Err(reason) => {
                 let _ = kill_process_tree(&mut child).await;
-                let tail = tail_text(&stdout_tail, &stderr_tail);
-                return Err(AgentError::StartFailed(format!("{err}{tail}")));
+                let tails = tail_parts(&stdout_tail, &stderr_tail);
+                return Err(AgentError::StartFailed(attach_tails(reason, &tails)));
             }
         };
         tracing::debug!(url = %base_url, "opencode 就绪");
@@ -256,7 +274,13 @@ impl AgentRuntime {
             Some(gate) => gate,
             None => {
                 let _ = kill_process_tree(&mut child).await;
-                return Err(AgentError::StartFailed(TOOL_GATE_UNAVAILABLE.to_owned()));
+                return Err(AgentError::StartFailed(
+                    Reason::new(
+                        reason_keys::AGENT_OPENCODE_TOOL_GATE_UNAVAILABLE,
+                        TOOL_GATE_UNAVAILABLE,
+                    )
+                    .with("agent", "opencode"),
+                ));
             }
         };
 
@@ -341,7 +365,10 @@ impl AgentRuntime {
         resume: Option<&str>,
     ) -> Result<(Arc<OpenCodeConversation>, bool), AgentError> {
         if self.is_closed() {
-            return Err(AgentError::Transport("opencode 进程已关闭".into()));
+            return Err(AgentError::Transport(
+                Reason::new(reason_keys::AGENT_PROCESS_CLOSED, "opencode 进程已关闭")
+                    .with("agent", "opencode"),
+            ));
         }
         let resumed = match resume.filter(|id| !id.trim().is_empty()) {
             Some(id) if session_exists(&self.shared.http, id).await => Some(id.to_string()),
@@ -430,7 +457,10 @@ impl OpenCodeConversation {
     pub fn bind_tool_scope(&self, scope: ScopeHandle) -> Result<(), AgentError> {
         let mut inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.turn_seq != 0 || inner.detached || self.entry.busy.load(Ordering::SeqCst) {
-            return Err(AgentError::Other("工具授权必须在对话开始前绑定".into()));
+            return Err(AgentError::Other(Reason::new(
+                reason_keys::AGENT_SCOPE_BIND_AFTER_START,
+                "工具授权必须在对话开始前绑定",
+            )));
         }
         let capability = scope.agent_capability();
         inner.history_secrets.push(capability.value().to_owned());
@@ -473,13 +503,20 @@ impl OpenCodeConversation {
         let shared = &self.runtime.shared;
         if shared.closed.load(Ordering::SeqCst) {
             return Err(AgentError::Transport(
-                "opencode 事件流已断开，请新开一个对话".to_string(),
+                Reason::new(
+                    reason_keys::AGENT_EVENT_STREAM_DISCONNECTED,
+                    "opencode 事件流已断开，请新开一个对话",
+                )
+                .with("agent", "opencode"),
             ));
         }
         let (seq, retired) = {
             let mut inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.detached {
-                return Err(AgentError::Transport("这个对话已经结束".to_string()));
+                return Err(AgentError::Transport(Reason::new(
+                    reason_keys::AGENT_CONVERSATION_ENDED,
+                    "这个对话已经结束",
+                )));
             }
             if self.entry.busy.swap(true, Ordering::SeqCst) {
                 return Err(AgentError::Busy);
@@ -528,9 +565,13 @@ impl OpenCodeConversation {
                 split_model_ref(model_ref, &variants)
             };
             let (provider, model_id, variant) = parsed.ok_or_else(|| {
-                AgentError::Other(format!(
-                    "模型 id 格式不对：{model_ref}（要 provider/model）"
-                ))
+                AgentError::Other(
+                    Reason::new(
+                        reason_keys::AGENT_INVALID_MODEL_ID,
+                        format!("模型 id 格式不对：{model_ref}（要 provider/model）"),
+                    )
+                    .with("model", model_ref),
+                )
             })?;
             body["model"] = json!({ "providerID": provider, "modelID": model_id });
             if let Some(variant) = variant {
@@ -549,10 +590,16 @@ impl OpenCodeConversation {
             let session_id = create_session(&shared.http).await?;
             let mut inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.detached || shared.closed.load(Ordering::SeqCst) {
-                return Err(AgentError::Transport("这个对话已经结束".to_string()));
+                return Err(AgentError::Transport(Reason::new(
+                    reason_keys::AGENT_CONVERSATION_ENDED,
+                    "这个对话已经结束",
+                )));
             }
             if inner.turn.aborted {
-                return Err(AgentError::Transport("已停止".to_string()));
+                return Err(AgentError::Transport(Reason::new(
+                    reason_keys::AGENT_STOPPED,
+                    "已停止",
+                )));
             }
             let mut map = shared
                 .conversations
@@ -584,9 +631,10 @@ impl OpenCodeConversation {
                 (_, Some(capability)) => capability.value(),
                 (None, None) => &self.capability,
                 (Some(_), None) => {
-                    return Err(AgentError::Other(
-                        "旧会话的工具授权已撤销，请重新发送".into(),
-                    ))
+                    return Err(AgentError::Other(Reason::new(
+                        reason_keys::AGENT_SCOPE_REVOKED,
+                        "旧会话的工具授权已撤销，请重新发送",
+                    )))
                 }
             };
             body["system"] = json!(system_prompt(capability));
@@ -609,11 +657,20 @@ impl OpenCodeConversation {
 
         match result {
             Ok(resp) if resp.status().is_success() => Ok(()),
-            Ok(resp) => Err(AgentError::Transport(format!(
-                "发送失败：HTTP {}",
-                resp.status()
-            ))),
-            Err(err) => Err(AgentError::Transport(err.to_string())),
+            Ok(resp) => {
+                let status = resp.status();
+                Err(AgentError::Transport(
+                    Reason::new(
+                        reason_keys::AGENT_SEND_HTTP,
+                        format!("发送失败：HTTP {status}"),
+                    )
+                    .with("status", status),
+                ))
+            }
+            Err(err) => Err(AgentError::Transport(
+                Reason::new(reason_keys::AGENT_HTTP_REQUEST_FAILED, err.to_string())
+                    .with("err", err),
+            )),
         }
     }
 }
@@ -684,12 +741,20 @@ async fn post_abort(http: &Http, session_id: &str) -> Result<(), AgentError> {
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+        .map_err(|e| {
+            AgentError::Transport(
+                Reason::new(reason_keys::AGENT_HTTP_REQUEST_FAILED, e.to_string()).with("err", e),
+            )
+        })?;
     if !resp.status().is_success() {
-        return Err(AgentError::Transport(format!(
-            "停止回合失败：HTTP {}",
-            resp.status()
-        )));
+        let status = resp.status();
+        return Err(AgentError::Transport(
+            Reason::new(
+                reason_keys::AGENT_ABORT_HTTP,
+                format!("停止回合失败：HTTP {status}"),
+            )
+            .with("status", status),
+        ));
     }
     Ok(())
 }
@@ -719,7 +784,7 @@ struct Spawned {
 }
 
 /// 最近若干行输出（出错时一起报出去）；实现移到 [`super::process`]（AI-3 起共用）。
-use super::process::{kill_process_tree, push_tail, tail_buf, tail_text, TailBuf};
+use super::process::{attach_tails, kill_process_tree, push_tail, tail_buf, tail_parts, TailBuf};
 
 /// 起 `opencode serve`。
 async fn spawn_serve(
@@ -748,16 +813,27 @@ async fn spawn_serve(
         .env("OPENCODE_SERVER_PASSWORD", password);
     discovery::hide_console(&mut cmd);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AgentError::StartFailed(format!("启动进程失败：{e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        AgentError::StartFailed(
+            Reason::new(
+                reason_keys::AGENT_SPAWN_FAILED,
+                format!("启动进程失败：{e}"),
+            )
+            .with("agent", "opencode")
+            .with("err", e),
+        )
+    })?;
     // 崩溃时也要带走整棵子进程树（K06）
     super::process::bind_to_app_lifetime(&child);
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         // 上面明明设了 piped，走到这里说明平台没给管道；别留一个拿不到输出的孤儿进程。
         let _ = child.start_kill();
         return Err(AgentError::StartFailed(
-            "子进程的输出管道没建起来".to_owned(),
+            Reason::new(
+                reason_keys::AGENT_NO_STDOUT_PIPE,
+                "子进程的输出管道没建起来",
+            )
+            .with("agent", "opencode"),
         ));
     };
 
@@ -853,18 +929,26 @@ impl<R: tokio::io::AsyncRead + Unpin> Lines<R> {
 async fn wait_ready<R: tokio::io::AsyncRead + Unpin>(
     stdout: &mut Lines<R>,
     timeout: &Duration,
-) -> Result<String, String> {
+) -> Result<String, Reason> {
     let deadline = tokio::time::Instant::now() + *timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(format!("等待就绪超时（{} 秒）", timeout.as_secs()));
+            return Err(ready_timeout_reason(timeout));
         }
         match tokio::time::timeout(remaining, stdout.next_line()).await {
-            Err(_) => return Err(format!("等待就绪超时（{} 秒）", timeout.as_secs())),
-            Ok(Err(err)) => return Err(format!("读 stdout 失败：{err}")),
+            Err(_) => return Err(ready_timeout_reason(timeout)),
+            Ok(Err(err)) => {
+                return Err(Reason::new(
+                    reason_keys::AGENT_READ_STDOUT_FAILED,
+                    format!("读 stdout 失败：{err}"),
+                )
+                .with("agent", "opencode")
+                .with("err", err));
+            }
             Ok(Ok(None)) => {
-                return Err("进程提前退出".to_string());
+                return Err(Reason::new(reason_keys::AGENT_EXITED_EARLY, "进程提前退出")
+                    .with("agent", "opencode"));
             }
             Ok(Ok(Some(line))) => {
                 if let Some(url) = parse_ready_line(&line) {
@@ -873,6 +957,16 @@ async fn wait_ready<R: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
+}
+
+fn ready_timeout_reason(timeout: &Duration) -> Reason {
+    let secs = timeout.as_secs();
+    Reason::new(
+        reason_keys::AGENT_READY_TIMEOUT,
+        format!("等待就绪超时（{secs} 秒）"),
+    )
+    .with("agent", "opencode")
+    .with("secs", secs)
 }
 
 /// 从一行 stdout 里认出就绪地址。
@@ -905,12 +999,25 @@ where
 }
 
 /// 让系统分配一个空闲端口。
-fn free_port() -> Result<u16, String> {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("分配端口失败：{e}"))?;
+fn free_port() -> Result<u16, Reason> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        Reason::new(
+            reason_keys::AGENT_ALLOCATE_PORT,
+            format!("分配端口失败：{e}"),
+        )
+        .with("agent", "opencode")
+        .with("err", e)
+    })?;
     let port = listener
         .local_addr()
-        .map_err(|e| format!("读本地地址失败：{e}"))?
+        .map_err(|e| {
+            Reason::new(
+                reason_keys::AGENT_LOCAL_ADDR_FAILED,
+                format!("读本地地址失败：{e}"),
+            )
+            .with("agent", "opencode")
+            .with("err", e)
+        })?
         .port();
     drop(listener);
     Ok(port)
@@ -940,21 +1047,43 @@ async fn create_session(http: &Http) -> Result<String, AgentError> {
         .json(&json!({ "title": "ZeeTerm AI" }))
         .send()
         .await
-        .map_err(|e| AgentError::StartFailed(format!("建会话失败：{e}")))?;
+        .map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_SESSION_CREATE_FAILED,
+                    format!("建会话失败：{e}"),
+                )
+                .with("agent", "opencode")
+                .with("err", e),
+            )
+        })?;
     if !resp.status().is_success() {
-        return Err(AgentError::StartFailed(format!(
-            "建会话失败：HTTP {}",
-            resp.status()
-        )));
+        let status = resp.status();
+        return Err(AgentError::StartFailed(
+            Reason::new(
+                reason_keys::AGENT_SESSION_CREATE_HTTP,
+                format!("建会话失败：HTTP {status}"),
+            )
+            .with("agent", "opencode")
+            .with("status", status),
+        ));
     }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| AgentError::StartFailed(format!("解析会话失败：{e}")))?;
-    body["id"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| AgentError::StartFailed("会话响应里没有 id".to_string()))
+    let body: Value = resp.json().await.map_err(|e| {
+        AgentError::StartFailed(
+            Reason::new(
+                reason_keys::AGENT_SESSION_PARSE_FAILED,
+                format!("解析会话失败：{e}"),
+            )
+            .with("agent", "opencode")
+            .with("err", e),
+        )
+    })?;
+    body["id"].as_str().map(str::to_string).ok_or_else(|| {
+        AgentError::StartFailed(
+            Reason::new(reason_keys::AGENT_SESSION_MISSING_ID, "会话响应里没有 id")
+                .with("agent", "opencode"),
+        )
+    })
 }
 
 /// 会话还在不在（`GET /session/{id}`，返回的 id 要对得上）。查不了按"不在"。
@@ -996,17 +1125,26 @@ async fn fetch_models(shared: &Shared) -> Result<AgentModelCatalog, AgentError> 
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+        .map_err(|e| {
+            AgentError::Transport(
+                Reason::new(reason_keys::AGENT_HTTP_REQUEST_FAILED, e.to_string()).with("err", e),
+            )
+        })?;
     if !resp.status().is_success() {
-        return Err(AgentError::Transport(format!(
-            "取模型列表失败：HTTP {}",
-            resp.status()
-        )));
+        let status = resp.status();
+        return Err(AgentError::Transport(
+            Reason::new(
+                reason_keys::AGENT_MODELS_HTTP,
+                format!("取模型列表失败：HTTP {status}"),
+            )
+            .with("status", status),
+        ));
     }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+    let body: Value = resp.json().await.map_err(|e| {
+        AgentError::Transport(
+            Reason::new(reason_keys::AGENT_HTTP_REQUEST_FAILED, e.to_string()).with("err", e),
+        )
+    })?;
     let mut catalog = parse_providers(&body);
     if let Ok(mut map) = shared.variants.lock() {
         *map = variant_map(&body);

@@ -37,11 +37,14 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::error::{reason_keys, Reason};
+
 use super::config::McpServerSpec;
 use super::discovery::{self, AgentInstall};
 use super::lifecycle;
 use super::process::{
-    drain_tail_lines, idle_tick, kill_process_tree, tail_buf, tail_text, TailBuf, TAIL_LINES,
+    attach_tails, drain_tail_lines, idle_tick, kill_process_tree, tail_buf, tail_parts, TailBuf,
+    TAIL_LINES,
 };
 use super::retry::{retry_limit_message, retry_limit_reached};
 use super::{AgentConversation, AgentError, AgentEvent, AgentModel, AgentModelCatalog};
@@ -79,7 +82,7 @@ pub enum McpGate {
     /// `zeeterm` 起来了、没有别的服务：可以开始回合。
     Ready,
     /// 有 ZeeTerm 以外的服务：进程已被结束，之后所有回合一律拒绝（带原因）。
-    Violation(String),
+    Violation(Reason),
 }
 
 /// 收到一条 `mcpServer/startupStatus/updated` 后 gate 应该变成什么。
@@ -94,9 +97,13 @@ pub fn next_mcp_gate(current: &McpGate, ours: &str, name: &str, status: &str) ->
     }
     let active = matches!(status, "starting" | "ready");
     if name != ours && active {
-        return Some(McpGate::Violation(format!(
-            "codex 加载了 ZeeTerm 以外的 MCP 服务（{name}），已停止"
-        )));
+        return Some(McpGate::Violation(
+            Reason::new(
+                reason_keys::AGENT_CODEX_MCP_EXTRA_LOADED,
+                format!("codex 加载了 ZeeTerm 以外的 MCP 服务（{name}），已停止"),
+            )
+            .with("name", name),
+        ));
     }
     if name == ours && matches!(status, "ready" | "failed") {
         return Some(McpGate::Ready);
@@ -115,16 +122,20 @@ pub fn next_mcp_gate(current: &McpGate, ours: &str, name: &str, status: &str) ->
 /// 字段语义（0.162.1 实测）：已就绪 = `serverInfo` 非空且有 `tools`；启动失败 =
 /// `toolsError` 有文本；被禁用 = 全空（和"还在启动中"在列表里长得一样，
 /// 所以名单本身是第一道判据）。
-pub fn mcp_status_violation(entries: &[Value], ours: &str, disabled: &[String]) -> Option<String> {
+pub fn mcp_status_violation(entries: &[Value], ours: &str, disabled: &[String]) -> Option<Reason> {
     for entry in entries {
         let name = entry["name"].as_str().unwrap_or("");
         if name.is_empty() || name == ours {
             continue;
         }
         if !disabled.iter().any(|known| known == name) {
-            return Some(format!(
-                "codex 里出现了没有禁用的 MCP 服务（{name}），已停止"
-            ));
+            return Some(
+                Reason::new(
+                    reason_keys::AGENT_CODEX_MCP_UNEXPECTED,
+                    format!("codex 里出现了没有禁用的 MCP 服务（{name}），已停止"),
+                )
+                .with("name", name),
+            );
         }
         let ready = !entry["serverInfo"].is_null();
         let has_tools = entry["tools"]
@@ -134,9 +145,13 @@ pub fn mcp_status_violation(entries: &[Value], ours: &str, disabled: &[String]) 
             .as_str()
             .is_some_and(|error| !error.is_empty());
         if ready || has_tools || failed {
-            return Some(format!(
-                "codex 里被禁用的 MCP 服务（{name}）仍然启动了，已停止"
-            ));
+            return Some(
+                Reason::new(
+                    reason_keys::AGENT_CODEX_MCP_DISABLED_STARTED,
+                    format!("codex 里被禁用的 MCP 服务（{name}）仍然启动了，已停止"),
+                )
+                .with("name", name),
+            );
         }
     }
     None
@@ -172,7 +187,7 @@ pub trait StartupProbes: Send + Sync {
     ///
     /// **读不出来时返回 `Err`**：返回空表等于"用户没配 MCP"，本该禁用的服务就会
     /// 照常加载；读不出来就拒绝启动（R-2 第 3 节）。
-    fn configured_mcp_servers(&self) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, String>>;
+    fn configured_mcp_servers(&self) -> crate::ssh::BoxFuture<'_, Result<Vec<String>, Reason>>;
 }
 
 /// 一个 thread（= 一个对话）的内部状态。
@@ -216,9 +231,10 @@ impl ThreadEntry {
     fn begin_turn(&self) -> Result<u64, AgentError> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.start_uncertain {
-            return Err(AgentError::Transport(
-                "无法确认上一轮是否已启动，请新开一个对话".into(),
-            ));
+            return Err(AgentError::Transport(Reason::new(
+                reason_keys::AGENT_START_UNCERTAIN,
+                "无法确认上一轮是否已启动，请新开一个对话",
+            )));
         }
         // 旧 turn/start 还没应答时不知道它的 id，不能让新一轮与它重叠。
         if inner.awaiting_start || self.busy.swap(true, Ordering::SeqCst) {
@@ -324,20 +340,35 @@ impl Shared {
         let mut guard = self.stdin.lock().await;
         let Some(stdin) = guard.as_mut() else {
             return Err(AgentError::Transport(
-                "codex app-server 的输入已关闭".into(),
+                Reason::new(
+                    reason_keys::AGENT_STDIN_CLOSED,
+                    "codex app-server 的输入已关闭",
+                )
+                .with("agent", "codex app-server"),
             ));
         };
-        let mut line = serde_json::to_string(value)
-            .map_err(|e| AgentError::Transport(format!("消息序列化失败：{e}")))?;
+        let mut line = serde_json::to_string(value).map_err(|e| {
+            AgentError::Transport(
+                Reason::new(
+                    reason_keys::AGENT_SERIALIZE_FAILED,
+                    format!("消息序列化失败：{e}"),
+                )
+                .with("err", e),
+            )
+        })?;
         line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| AgentError::Transport(format!("写入失败：{e}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| AgentError::Transport(format!("写入失败：{e}")))
+        stdin.write_all(line.as_bytes()).await.map_err(|e| {
+            AgentError::Transport(
+                Reason::new(reason_keys::AGENT_WRITE_FAILED, format!("写入失败：{e}"))
+                    .with("err", e),
+            )
+        })?;
+        stdin.flush().await.map_err(|e| {
+            AgentError::Transport(
+                Reason::new(reason_keys::AGENT_WRITE_FAILED, format!("写入失败：{e}"))
+                    .with("err", e),
+            )
+        })
     }
 
     /// 发一个请求、等应答。
@@ -349,7 +380,11 @@ impl Shared {
     ) -> Result<Value, AgentError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentError::Transport(
-                "codex 事件流已断开，请新开一个对话".to_string(),
+                Reason::new(
+                    reason_keys::AGENT_EVENT_STREAM_DISCONNECTED,
+                    "codex 事件流已断开，请新开一个对话",
+                )
+                .with("agent", "Codex"),
             ));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
@@ -362,7 +397,15 @@ impl Shared {
             method: method_name,
             params,
         })
-        .map_err(|e| AgentError::Transport(format!("消息序列化失败：{e}")))?;
+        .map_err(|e| {
+            AgentError::Transport(
+                Reason::new(
+                    reason_keys::AGENT_SERIALIZE_FAILED,
+                    format!("消息序列化失败：{e}"),
+                )
+                .with("err", e),
+            )
+        })?;
         if let Err(err) = self.write_line(&message).await {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
@@ -371,17 +414,36 @@ impl Shared {
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => Err(AgentError::Transport(format!(
-                "{method_name} 失败：{}",
-                super::scrub::scrub_and_clip(&error.message)
-            ))),
+            Ok(Ok(Err(error))) => {
+                let detail = super::scrub::scrub_and_clip(&error.message);
+                Err(AgentError::Transport(
+                    Reason::new(
+                        reason_keys::AGENT_RPC_FAILED,
+                        format!("{method_name} 失败：{detail}"),
+                    )
+                    .with("method", method_name)
+                    .with("err", detail),
+                ))
+            }
             // 发送端没了（进程退出）。
-            Ok(Err(_)) => Err(AgentError::Transport("codex app-server 连接断开".into())),
+            Ok(Err(_)) => Err(AgentError::Transport(
+                Reason::new(
+                    reason_keys::AGENT_RPC_DISCONNECTED,
+                    "codex app-server 连接断开",
+                )
+                .with("agent", "codex app-server"),
+            )),
             Err(_) => {
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&id);
                 }
-                Err(AgentError::Transport(format!("{method_name} 超时")))
+                Err(AgentError::Transport(
+                    Reason::new(
+                        reason_keys::AGENT_RPC_TIMEOUT,
+                        format!("{method_name} 超时"),
+                    )
+                    .with("method", method_name),
+                ))
             }
         }
     }
@@ -392,7 +454,15 @@ impl Shared {
             method: method_name,
             params,
         })
-        .map_err(|e| AgentError::Transport(format!("消息序列化失败：{e}")))?;
+        .map_err(|e| {
+            AgentError::Transport(
+                Reason::new(
+                    reason_keys::AGENT_SERIALIZE_FAILED,
+                    format!("消息序列化失败：{e}"),
+                )
+                .with("err", e),
+            )
+        })?;
         self.write_line(&message).await
     }
 
@@ -449,8 +519,16 @@ impl CodexRuntime {
         options: StartOptions,
         idle_timeout: Duration,
     ) -> Result<Arc<CodexRuntime>, AgentError> {
-        std::fs::create_dir_all(&options.workspace)
-            .map_err(|e| AgentError::StartFailed(format!("创建工作目录失败：{e}")))?;
+        std::fs::create_dir_all(&options.workspace).map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_WORKSPACE_CREATE,
+                    format!("创建工作目录失败：{e}"),
+                )
+                .with("agent", "Codex")
+                .with("err", e),
+            )
+        })?;
 
         // 启动参数：禁用清单（按可用特性过滤）+ 只挂 zeeterm 的 MCP 覆盖（见 startup 模块）。
         let plan = startup::startup_plan(&options)
@@ -476,9 +554,16 @@ impl CodexRuntime {
         }
         discovery::hide_console(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AgentError::StartFailed(format!("启动进程失败：{e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            AgentError::StartFailed(
+                Reason::new(
+                    reason_keys::AGENT_SPAWN_FAILED,
+                    format!("启动进程失败：{e}"),
+                )
+                .with("agent", "Codex")
+                .with("err", e),
+            )
+        })?;
         // 崩溃时也要带走整棵子进程树（K06）
         super::process::bind_to_app_lifetime(&child);
         let stdin = child.stdin.take();
@@ -515,7 +600,11 @@ impl CodexRuntime {
             None => {
                 shared.closed.store(true, Ordering::SeqCst);
                 return Err(AgentError::StartFailed(
-                    "拿不到 app-server 的输出管道".into(),
+                    Reason::new(
+                        reason_keys::AGENT_NO_STDOUT_PIPE,
+                        "拿不到 app-server 的输出管道",
+                    )
+                    .with("agent", "Codex"),
                 ));
             }
         };
@@ -537,18 +626,32 @@ impl CodexRuntime {
                     shared.kill_process().await;
                     reader_task.abort();
                     let shown = value["userAgent"].as_str().unwrap_or("未知版本");
-                    return Err(AgentError::StartFailed(format!(
-                        "codex 版本过低（{shown}）：需要 {} 及以上，请先 `codex update`。",
-                        startup::format_version(startup::MIN_VERSION)
-                    )));
+                    let min = startup::format_version(startup::MIN_VERSION);
+                    return Err(AgentError::StartFailed(
+                        Reason::new(
+                            reason_keys::AGENT_CODEX_VERSION_TOO_OLD,
+                            format!(
+                                "codex 版本过低（{shown}）：需要 {min} 及以上，请先 `codex update`。"
+                            ),
+                        )
+                        .with("agent", "Codex")
+                        .with("found", shown)
+                        .with("min", min),
+                    ));
                 }
             }
             Err(err) => {
-                let detail = tail_text(&tail_buf(), &shared.stderr_tail);
+                let tails = tail_parts(&tail_buf(), &shared.stderr_tail);
                 shared.closed.store(true, Ordering::SeqCst);
                 shared.kill_process().await;
                 reader_task.abort();
-                return Err(AgentError::StartFailed(format!("{err}{detail}")));
+                let reason = Reason::new(reason_keys::AGENT_CODEX_INIT_FAILED, err.to_string())
+                    .with("agent", "Codex");
+                let reason = match &err {
+                    AgentError::Transport(inner) => reason.caused_by(inner),
+                    _ => reason.caused_by(&err),
+                };
+                return Err(AgentError::StartFailed(attach_tails(reason, &tails)));
             }
         }
         if let Err(err) = shared.notify(method::INITIALIZED, json!({})).await {
@@ -609,7 +712,8 @@ impl CodexRuntime {
             .collect();
         Ok((
             names,
-            mcp_status_violation(&entries, &shared.mcp_name, &shared.mcp_disabled),
+            mcp_status_violation(&entries, &shared.mcp_name, &shared.mcp_disabled)
+                .map(Reason::into_zh),
         ))
     }
 
@@ -662,7 +766,10 @@ impl CodexRuntime {
         resume: Option<&str>,
     ) -> Result<(Arc<CodexConversation>, bool), AgentError> {
         if self.is_closed() {
-            return Err(AgentError::Transport("codex 进程已关闭".into()));
+            return Err(AgentError::Transport(
+                Reason::new(reason_keys::AGENT_PROCESS_CLOSED, "codex 进程已关闭")
+                    .with("agent", "Codex"),
+            ));
         }
         let cwd = self.shared.workspace.to_string_lossy().into_owned();
         let instructions = system_prompt(&capability);
@@ -697,7 +804,16 @@ impl CodexRuntime {
                     .await?;
                 value["thread"]["id"]
                     .as_str()
-                    .ok_or_else(|| AgentError::Transport("thread/start 没有返回 thread id".into()))?
+                    .ok_or_else(|| {
+                        AgentError::Transport(
+                            Reason::new(
+                                reason_keys::AGENT_RPC_MISSING_ID,
+                                "thread/start 没有返回 thread id",
+                            )
+                            .with("method", "thread/start")
+                            .with("field", "thread id"),
+                        )
+                    })?
                     .to_string()
             }
         };
@@ -813,20 +929,30 @@ impl CodexConversation {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(AgentError::Transport(startup::startup_refusal(
-                    "等待 MCP 启动状态超时",
+                return Err(AgentError::Transport(startup::startup_refusal_reason(
+                    Reason::new(
+                        reason_keys::AGENT_CODEX_MCP_STATUS_TIMEOUT,
+                        "等待 MCP 启动状态超时",
+                    ),
                 )));
             }
             match tokio::time::timeout(remaining, rx.changed()).await {
                 Ok(Ok(())) => continue,
                 Ok(Err(_)) => {
                     return Err(AgentError::Transport(
-                        "codex 事件流已断开，请新开一个对话".to_string(),
+                        Reason::new(
+                            reason_keys::AGENT_EVENT_STREAM_DISCONNECTED,
+                            "codex 事件流已断开，请新开一个对话",
+                        )
+                        .with("agent", "Codex"),
                     ))
                 }
                 Err(_) => {
-                    return Err(AgentError::Transport(startup::startup_refusal(
-                        "等待 MCP 启动状态超时",
+                    return Err(AgentError::Transport(startup::startup_refusal_reason(
+                        Reason::new(
+                            reason_keys::AGENT_CODEX_MCP_STATUS_TIMEOUT,
+                            "等待 MCP 启动状态超时",
+                        ),
                     )))
                 }
             }
@@ -849,9 +975,17 @@ impl CodexConversation {
                 mcp_status_violation(&entries, &shared.mcp_name, &shared.mcp_disabled)
             }
             // 查不到列表：按失败关闭（宁可不让回合开始）。
-            Err(err) => Some(startup::startup_refusal(&format!(
-                "查 MCP 服务列表失败：{err}"
-            ))),
+            Err(err) => {
+                let cause = Reason::new(
+                    reason_keys::AGENT_CODEX_MCP_LIST_FAILED,
+                    format!("查 MCP 服务列表失败：{err}"),
+                );
+                let cause = match &err {
+                    AgentError::Transport(inner) => cause.caused_by(inner),
+                    _ => cause.caused_by(&err),
+                };
+                Some(startup::startup_refusal_reason(cause))
+            }
         };
         let Some(message) = violation else {
             return Ok(());
@@ -859,7 +993,7 @@ impl CodexConversation {
         shared
             .mcp_gate
             .send_replace(McpGate::Violation(message.clone()));
-        shared.raise_violation(&message).await;
+        shared.raise_violation(message.zh()).await;
         Err(AgentError::Transport(message))
     }
 
@@ -870,7 +1004,11 @@ impl CodexConversation {
                 return Err(AgentError::Transport(message));
             }
             return Err(AgentError::Transport(
-                "codex 事件流已断开，请新开一个对话".to_string(),
+                Reason::new(
+                    reason_keys::AGENT_EVENT_STREAM_DISCONNECTED,
+                    "codex 事件流已断开，请新开一个对话",
+                )
+                .with("agent", "Codex"),
             ));
         }
         // 确认 MCP 里只有 zeeterm 之后才放行回合（AI-3 验收 0.2）。
@@ -901,7 +1039,14 @@ impl CodexConversation {
                 } else {
                     return self.start_failed(
                         seq,
-                        AgentError::Transport("turn/start 没有返回回合 id".into()),
+                        AgentError::Transport(
+                            Reason::new(
+                                reason_keys::AGENT_RPC_MISSING_ID,
+                                "turn/start 没有返回回合 id",
+                            )
+                            .with("method", "turn/start")
+                            .with("field", "turn id"),
+                        ),
                     );
                 }
                 Ok(())
@@ -1324,7 +1469,7 @@ async fn handle_notification(shared: &Arc<Shared>, method_name: &str, params: &V
                 shared.mcp_gate.send_replace(next);
                 if let Some(message) = violation {
                     // 先关门再杀：并发的 send 会立刻拿到拒绝，不会走到 turn/start。
-                    shared.raise_violation(&message).await;
+                    shared.raise_violation(message.zh()).await;
                 }
             }
         }
@@ -2171,7 +2316,7 @@ mod tests {
             entry: Arc::clone(&thread),
         };
         let error = conversation
-            .start_failed(1, AgentError::Transport("请求超时".to_owned()))
+            .start_failed(1, AgentError::Transport("请求超时".into()))
             .unwrap_err();
         assert!(error.to_string().contains("请求超时"));
         assert!(!conversation.is_busy());
