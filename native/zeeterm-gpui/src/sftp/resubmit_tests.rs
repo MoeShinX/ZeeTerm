@@ -14,9 +14,10 @@ use zeeterm_core::sftp::transfer::{
 use zeeterm_core::sftp::{SftpChannel, SftpError};
 use zeeterm_core::ssh::BoxFuture;
 
+use super::SftpMsg;
 use super::TransferRow;
 use super::paste::PeerRef;
-use super::transfer::{find_row, plan_resubmit};
+use super::transfer::{find_row, plan_resubmit, submit_local_uploads};
 
 /// 开通道一律失败，错误文字带着自己的标签：看错误就知道请求落在了哪台主机的数据面上。
 struct Labelled(&'static str);
@@ -205,4 +206,74 @@ async fn reports_of_a_rebuilt_engine_never_land_on_rows_of_the_old_one() {
     assert!(!new_engine.cancel(old_id));
     assert!(!new_engine.retry(old_id));
     assert!(!old_engine.cancel(new_id));
+}
+
+/// 拖放和远端右键「上传」共用的批量上传入口：一个文件 + 一个目录 + 一个不存在的路径，
+/// 前两个排进同一个批次并能传完，第三个报「找不到」且不占任务行。
+#[tokio::test(flavor = "multi_thread")]
+async fn submit_local_uploads_queues_file_and_dir_in_one_batch_and_reports_missing() {
+    let dir_guard = tempfile::Builder::new()
+        .prefix("zeeterm-u71-upload-")
+        .tempdir()
+        .expect("建临时目录");
+    let root = dir_guard.path();
+    let file = root.join("hello.txt");
+    std::fs::write(&file, b"hello").expect("写临时文件");
+    let sub = root.join("folder");
+    std::fs::create_dir(&sub).expect("建临时目录");
+    std::fs::write(sub.join("nested.txt"), b"nested").expect("写目录内文件");
+    let missing = root.join("missing.txt");
+
+    let resolver: Arc<dyn ConflictResolver> = Arc::new(OverwriteAll);
+    let (engine, mut events) = TransferEngine::new(
+        Arc::new(MemoryEndpoints::new("/remote")),
+        resolver,
+        TransferOptions::default(),
+    );
+    let rt = crate::ssh_backend::runtime().expect("runtime");
+    let paths = vec![file.clone(), sub.clone(), missing.clone()];
+    let mut outcome = submit_local_uploads(
+        &engine,
+        rt,
+        &paths,
+        "/remote",
+        SftpMsg::TransferUploadMissingPrefix,
+    );
+
+    assert_eq!(outcome.started.len(), 2, "文件和目录应各排一条任务");
+    assert_eq!(outcome.started[0].name, "hello.txt");
+    assert_eq!(outcome.started[0].direction, Direction::Upload);
+    assert_eq!(outcome.started[0].target, "/remote/hello.txt");
+    assert_eq!(outcome.started[0].batch, Some(outcome.batch_id));
+    assert_eq!(outcome.started[1].name, "folder");
+    assert_eq!(outcome.started[1].direction, Direction::Upload);
+    assert_eq!(outcome.started[1].target, "/remote/folder");
+    assert_eq!(
+        outcome.started[1].batch,
+        Some(outcome.batch_id),
+        "两次提交必须落在同一个批次里"
+    );
+    let err = outcome.first_error.expect("不存在的路径应报第一条错误");
+    assert!(err.contains("找不到"), "报错应写明找不到：{err}");
+    assert!(err.contains("missing.txt"), "报错应带上路径：{err}");
+
+    let mut pending: std::collections::HashSet<u64> =
+        outcome.started.iter().map(|row| row.id).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !pending.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "上传任务超时未结束");
+        if let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+        {
+            let (TransferEvent::Progress(report) | TransferEvent::Finished(report)) = event;
+            if let Some(row) = find_row(&mut outcome.started, report.id) {
+                row.apply(&report);
+            }
+            if report.state.is_terminal() {
+                pending.remove(&report.id);
+            }
+        }
+    }
+    assert_eq!(outcome.started[0].state, TransferState::Done);
+    assert_eq!(outcome.started[1].state, TransferState::Done);
 }

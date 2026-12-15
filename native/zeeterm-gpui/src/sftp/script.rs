@@ -51,6 +51,8 @@ fn action_of(raw: &str) -> Result<MenuAction, String> {
         "delete" => MenuAction::Delete,
         "mkdir" => MenuAction::Mkdir,
         "create" => MenuAction::Create,
+        "upload_files" => MenuAction::UploadFiles,
+        "upload_folders" => MenuAction::UploadFolders,
         "perms" => MenuAction::Permissions,
         "refresh" => MenuAction::Refresh,
         "reconnect" => MenuAction::Reconnect,

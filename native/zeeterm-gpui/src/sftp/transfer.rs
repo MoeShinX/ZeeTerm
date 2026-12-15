@@ -1,7 +1,7 @@
 //! 传输：引擎的建立、上传 / 下载任务的提交（一次用户动作一个批次）、进度行、同名文件提问的回答、
 //! 暂停 / 继续 / 取消 / 重试、拖放上传、环境变量给的自动化钩子。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -68,6 +68,94 @@ pub(super) fn plan_resubmit(row: &TransferRow) -> Result<ResubmitPlan, String> {
         },
         peer_provider,
     })
+}
+
+/// 一次本地路径批量上传的来源：拖放与右键菜单共用同一套提交，仅状态栏与缺路径文案不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadSource {
+    Drop,
+    Menu,
+}
+
+/// 一次本地路径批量上传（拖放或右键「上传」菜单）的提交结果。
+pub(super) struct BatchUploadOutcome {
+    pub(super) started: Vec<TransferRow>,
+    pub(super) first_error: Option<String>,
+    #[cfg(test)]
+    pub(super) batch_id: u64,
+}
+
+/// 遍历一组本地路径 → 按文件 / 目录分类 → 排进同一个批次 → 汇总已排任务与第一条错误。
+/// 拖放和远端右键「上传」菜单共用这一份逻辑。
+pub(super) fn submit_local_uploads(
+    engine: &TransferEngine,
+    runtime: &tokio::runtime::Runtime,
+    paths: &[PathBuf],
+    remote_dir: &str,
+    missing_prefix: SftpMsg,
+) -> BatchUploadOutcome {
+    let batch = engine.new_batch();
+    let batch_id = batch.id();
+    let mut started = Vec::new();
+    let mut first_error = None;
+    for path in paths {
+        let local = path.display().to_string();
+        let job = match classify_dropped_path(path) {
+            DropKind::File => {
+                if remote_dir.is_empty() {
+                    Err(t(SftpMsg::RemoteDirNotReady).to_owned())
+                } else {
+                    upload_target(remote_dir, &local).map(|target| TransferJob {
+                        direction: Direction::Upload,
+                        source: local.clone(),
+                        target,
+                        recursive: false,
+                        peer: None,
+                    })
+                }
+            }
+            DropKind::Dir => {
+                if remote_dir.is_empty() {
+                    Err(t(SftpMsg::RemoteDirNotReady).to_owned())
+                } else {
+                    upload_dir_target(remote_dir, &local).map(|target| TransferJob {
+                        direction: Direction::Upload,
+                        source: local.clone(),
+                        target,
+                        recursive: true,
+                        peer: None,
+                    })
+                }
+            }
+            DropKind::Missing => Err(format!("{}{local}", t(missing_prefix))),
+        };
+        match job {
+            Ok(job) => {
+                let (source, target) = (job.source.clone(), job.target.clone());
+                let id = {
+                    let _guard = runtime.enter();
+                    engine.submit_in_batch(job, &batch)
+                };
+                started.push(TransferRow::new(
+                    id,
+                    local_file_name(&local),
+                    Direction::Upload,
+                    Some(batch_id),
+                    source,
+                    target,
+                ));
+            }
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    BatchUploadOutcome {
+        started,
+        first_error,
+        #[cfg(test)]
+        batch_id,
+    }
 }
 
 impl SftpDemo {
@@ -344,6 +432,71 @@ impl SftpDemo {
 
     // ---- 提交 ----
 
+    /// 把一组本地路径（文件或目录）排进同一个批次，传到指定的远端目录 `remote_dir`。
+    /// 拖放和远端栏右键「上传」菜单共用这一份逻辑；状态栏文案按来源区分。
+    pub(super) fn upload_local_paths(
+        &mut self,
+        paths: &[PathBuf],
+        remote_dir: &str,
+        source: UploadSource,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            if source == UploadSource::Drop {
+                self.warn(t(SftpMsg::TransferDropNone));
+                self.queue_open = true;
+                cx.notify();
+            }
+            return;
+        }
+        let missing_prefix = match source {
+            UploadSource::Drop => SftpMsg::TransferDropMissingPrefix,
+            UploadSource::Menu => SftpMsg::TransferUploadMissingPrefix,
+        };
+        let (started, first_error) = match (self.engine.as_ref().map(Arc::clone), runtime()) {
+            (Some(engine), Ok(rt)) => {
+                let outcome = submit_local_uploads(&engine, rt, paths, remote_dir, missing_prefix);
+                let count = outcome.started.len();
+                self.transfers.extend(outcome.started);
+                self.sync_install_state();
+                (count, outcome.first_error)
+            }
+            (None, _) => (0, Some(t(SftpMsg::TransferEngineNotReady).to_owned())),
+            (_, Err(err)) => (0, Some(err)),
+        };
+        match source {
+            UploadSource::Menu => self.report_started(started, first_error, Direction::Upload),
+            UploadSource::Drop => match (started, first_error) {
+                (0, Some(err)) => self.warn(err),
+                (0, None) => self.warn(t(SftpMsg::TransferDropNone)),
+                (count, None) => {
+                    let items = crate::i18n::count(
+                        count as u64,
+                        t(SftpMsg::ItemCountSuffix),
+                        "item",
+                        "items",
+                    );
+                    self.say(format!("{}{items}", t(SftpMsg::TransferDropCountPrefix)))
+                }
+                (count, Some(err)) => {
+                    let items = crate::i18n::count(
+                        count as u64,
+                        t(SftpMsg::ItemCountSuffix),
+                        "item",
+                        "items",
+                    );
+                    self.warn(format!(
+                        "{}{items}{}{err}",
+                        t(SftpMsg::TransferDropCountPrefix),
+                        t(SftpMsg::OpsQueuedSomeSuffix)
+                    ))
+                }
+            },
+        }
+        self.queue_open = true;
+        cx.notify();
+    }
+
     /// 系统文件拖放：拖进来的文件 / 目录都落到远端当前目录。
     ///
     /// 拖动是显式动作；同名文件由引擎逐个提问。一项失败不影响其他项，
@@ -356,49 +509,7 @@ impl SftpDemo {
     ) {
         // 落在目录行上就传进那个目录，否则是远端栏的当前目录。
         let remote_dir = onto_dir.unwrap_or_else(|| self.remote.path.clone());
-        let mut started = 0usize;
-        let mut first_error: Option<String> = None;
-        // 一次拖放 = 一次提交 = 一个批次：这次点的「全部覆盖」不会影响下一次拖放。
-        self.batch_scope = self.engine.as_ref().map(|engine| engine.new_batch());
-        for path in paths.paths() {
-            let local = path.display().to_string();
-            let result = match classify_dropped_path(path) {
-                DropKind::File => self.start_upload_to(&local, &remote_dir),
-                DropKind::Dir => self.start_dir_upload_to(&local, &remote_dir),
-                DropKind::Missing => {
-                    Err(format!("{}{local}", t(SftpMsg::TransferDropMissingPrefix)))
-                }
-            };
-            match result {
-                Ok(()) => started += 1,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-        self.batch_scope = None;
-        match (started, first_error) {
-            (0, Some(err)) => self.warn(err),
-            (0, None) => self.warn(t(SftpMsg::TransferDropNone)),
-            (count, None) => {
-                let items =
-                    crate::i18n::count(count as u64, t(SftpMsg::ItemCountSuffix), "item", "items");
-                self.say(format!("{}{items}", t(SftpMsg::TransferDropCountPrefix)))
-            }
-            (count, Some(err)) => {
-                let items =
-                    crate::i18n::count(count as u64, t(SftpMsg::ItemCountSuffix), "item", "items");
-                self.warn(format!(
-                    "{}{items}{}{err}",
-                    t(SftpMsg::TransferDropCountPrefix),
-                    t(SftpMsg::OpsQueuedSomeSuffix)
-                ))
-            }
-        }
-        self.queue_open = true;
-        cx.notify();
+        self.upload_local_paths(paths.paths(), &remote_dir, UploadSource::Drop, cx);
     }
 
     /// 排一个下载任务；本地落点的名字交给 `download_target`（非法字符、越界都挡在那一层）。
