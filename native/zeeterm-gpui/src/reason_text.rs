@@ -939,6 +939,85 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "sync.endpoint_invalid" => {
             "The name or address of ZeePilot endpoint \"{name}\" is not valid"
         }
+        "agent.workspace_create" => "failed to create workspace directory for {agent}: {err}",
+        "agent.config_dir_create" => "failed to create config directory for {agent}: {err}",
+        "agent.mcp_config_write" => "failed to write MCP configuration for {agent}: {err}",
+        "agent.allocate_port" => "failed to allocate a local port for {agent}: {err}",
+        "agent.local_addr_failed" => "failed to read the local listen address for {agent}: {err}",
+        "agent.spawn_failed" => "failed to launch {agent}: {err}",
+        "agent.no_stdout_pipe" => "could not open stdout pipe for {agent}",
+        "agent.ready_timeout" => "{agent} did not report ready within {seconds} seconds",
+        "agent.exited_early" => "{agent} exited before reporting ready",
+        "agent.read_stdout_failed" => "failed to read stdout from {agent}: {err}",
+        "agent.opencode_tool_gate_unavailable" => {
+            "could not fetch the tool list from opencode (/experimental/tool/ids), so local tool restrictions cannot be confirmed and startup was stopped. This usually means the opencode version changed its API; try a verified version (1.19.x) or report this issue"
+        }
+        "agent.session_create_failed" => "failed to create {agent} session: {err}",
+        "agent.session_create_http" => "failed to create {agent} session: HTTP {status}",
+        "agent.session_parse_failed" => "failed to parse {agent} session response: {err}",
+        "agent.session_missing_id" => "{agent} session response is missing an id",
+        "agent.codex_version_too_old" => {
+            "Codex version is too old ({found}): version {min} or newer is required; please run `codex update` first"
+        }
+        "agent.codex_init_failed" => "{cause}",
+        "agent.codex_local_tools_refusal" => {
+            "could not confirm that Codex's local tools are disabled, so startup was stopped: {cause}"
+        }
+        "agent.codex_features_probe_empty" => {
+            "`codex features list` failed or returned empty output"
+        }
+        "agent.codex_features_mismatch" => {
+            "none of the expected core features matched ({expected}) - Codex may have renamed its features"
+        }
+        "agent.codex_config_not_file" => {
+            "{path} is not a regular file, so user-configured MCP servers cannot be verified and Codex will not be started"
+        }
+        "agent.codex_config_stat_failed" => {
+            "{path}: {err} - user-configured MCP servers cannot be verified, so Codex will not be started"
+        }
+        "agent.codex_config_unreadable" => {
+            "cannot read {path}, so user-configured MCP servers cannot be verified and Codex will not be started"
+        }
+        "agent.codex_mcp_status_timeout" => "timed out waiting for MCP startup status",
+        "agent.codex_mcp_list_failed" => "failed to list MCP servers: {cause}",
+        "agent.codex_mcp_extra_loaded" => {
+            "Codex loaded an MCP server other than ZeeTerm ({name}) and was stopped"
+        }
+        "agent.codex_mcp_unexpected" => {
+            "Codex contains an MCP server that was not disabled ({name}) and was stopped"
+        }
+        "agent.codex_mcp_disabled_started" => {
+            "a disabled MCP server in Codex ({name}) still started, so Codex was stopped"
+        }
+        "agent.http_request_failed" => "HTTP request failed: {err}",
+        "agent.send_http" => "failed to send message: HTTP {status}",
+        "agent.abort_http" => "failed to stop turn: HTTP {status}",
+        "agent.models_http" => "failed to load model list: HTTP {status}",
+        "agent.process_closed" => "{agent} process is closed",
+        "agent.event_stream_disconnected" => {
+            "{agent} event stream disconnected; start a new conversation"
+        }
+        "agent.conversation_ended" => "this conversation has already ended",
+        "agent.stopped" => "stopped",
+        "agent.start_uncertain" => {
+            "cannot confirm whether the previous turn started; start a new conversation"
+        }
+        "agent.stdin_closed" => "{agent} input stream is closed",
+        "agent.serialize_failed" => "failed to serialize message: {err}",
+        "agent.write_failed" => "write failed: {err}",
+        "agent.interrupt_write_failed" => "failed to send interrupt: {err}",
+        "agent.rpc_failed" => "{method} failed: {err}",
+        "agent.rpc_disconnected" => "{agent} connection closed",
+        "agent.rpc_timeout" => "{method} timed out",
+        "agent.rpc_missing_id" => "{method} did not return a {field}",
+        "agent.scope_bind_after_start" => {
+            "tool authorization must be bound before the conversation starts"
+        }
+        "agent.invalid_model_id" => "invalid model id format: {model} (expected provider/model)",
+        "agent.scope_revoked" => {
+            "tool authorization for the previous session was revoked; please send again"
+        }
+        "agent.binary_not_found" => "could not find {agent}",
         _ => return None,
     })
 }
@@ -1018,6 +1097,35 @@ pub(crate) fn sentence(key: &str, params: &[(&'static str, String)]) -> Option<S
         params
     };
     let mut text = crate::error_text::fill(english(key)?, params)?;
+    let stdout_tail = params
+        .iter()
+        .find(|(name, _)| *name == "stdout_tail")
+        .map(|(_, value)| value.as_str());
+    let stderr_tail = params
+        .iter()
+        .find(|(name, _)| *name == "stderr_tail")
+        .map(|(_, value)| value.as_str());
+    match (stdout_tail, stderr_tail) {
+        (Some(stdout), Some(stderr)) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(" Last stdout: {stdout}. Last stderr: {stderr}"));
+        }
+        (Some(stdout), None) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(" Last output: {stdout}"));
+        }
+        (None, Some(stderr)) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(" Last stderr: {stderr}"));
+        }
+        (None, None) => {}
+    }
     if params
         .iter()
         .any(|(name, value)| *name == "ipv6_hint" && value == "1")

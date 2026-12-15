@@ -82,7 +82,7 @@ impl ReopeningConversation {
     }
 
     fn ended_error() -> AgentError {
-        AgentError::Other(t(AgentHostMsg::ConversationEnded).to_owned())
+        AgentError::Other(t(AgentHostMsg::ConversationEnded).into())
     }
 
     /// 发送之前：进程还活着什么也不做；没了就重开。重开失败时旧句柄原样留着，下一次发送再试。
@@ -107,7 +107,7 @@ impl ReopeningConversation {
             resume: old.resume_id(),
         };
         let (fresh, resumed) = (self.reopen)(request).await.map_err(|err| {
-            AgentError::Other(format!("{}{err}", t(AgentHostMsg::ReopenFailedPrefix)))
+            AgentError::Other(format!("{}{err}", t(AgentHostMsg::ReopenFailedPrefix)).into())
         })?;
         if self.ended.load(Ordering::SeqCst) {
             // 重开期间对话被结束了：新开的句柄没人要，正经关掉。
@@ -260,9 +260,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentError>> {
             Box::pin(async move {
                 if self.closed.load(Ordering::SeqCst) {
-                    return Err(AgentError::Transport(
-                        "事件流已断开，请新开一个对话".to_owned(),
-                    ));
+                    return Err(AgentError::Transport("事件流已断开，请新开一个对话".into()));
                 }
                 self.sent.lock().unwrap().push(text.to_owned());
                 Ok(())

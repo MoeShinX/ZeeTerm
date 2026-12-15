@@ -118,6 +118,10 @@ enum CoreErrorMsg {
     X11BadSetup,
     X11TooMany,
     X11NotRegistered,
+    AgentNotFound,
+    AgentStartFailed,
+    AgentTransport,
+    AgentBusy,
 }
 
 impl Msg for CoreErrorMsg {
@@ -244,6 +248,10 @@ impl Msg for CoreErrorMsg {
             Self::X11BadSetup => "X11 连接的握手包不合法、太大或超时，已关闭",
             Self::X11TooMany => "同时打开的 X11 连接太多，已拒绝新的连接",
             Self::X11NotRegistered => "没能登记这个终端的 X11 转发：{detail}",
+            Self::AgentNotFound => "没有找到智能体：{detail}",
+            Self::AgentStartFailed => "智能体启动失败：{detail}",
+            Self::AgentTransport => "智能体通信出错：{detail}",
+            Self::AgentBusy => "上一轮回复还没结束",
         }
     }
 
@@ -418,6 +426,10 @@ impl Msg for CoreErrorMsg {
             Self::X11NotRegistered => {
                 "Could not register X11 forwarding for this terminal: {detail}"
             }
+            Self::AgentNotFound => "Agent not found: {detail}",
+            Self::AgentStartFailed => "Failed to start the agent: {detail}",
+            Self::AgentTransport => "Agent communication error: {detail}",
+            Self::AgentBusy => "The previous turn has not finished yet",
         }
     }
 }
@@ -479,7 +491,9 @@ fn message_for(code: &str) -> Option<CoreErrorMsg> {
         "sftp.cancelled" | "archive.cancelled" => CoreErrorMsg::SftpCancelled,
         "archive.unsafe_entries" => CoreErrorMsg::ArchiveUnsafeEntries,
         "archive.dest_symlink" => CoreErrorMsg::ArchiveDestSymlink,
-        "archive.reason" | "sftp.cp_reason" | "core.reason" => CoreErrorMsg::ReasonOnly,
+        "archive.reason" | "sftp.cp_reason" | "core.reason" | "agent.other" => {
+            CoreErrorMsg::ReasonOnly
+        }
         "sync.format" => CoreErrorMsg::SyncFormat,
         "sync.format_too_new" => CoreErrorMsg::SyncTooNew,
         "sync.format_too_old" => CoreErrorMsg::SyncTooOld,
@@ -528,6 +542,10 @@ fn message_for(code: &str) -> Option<CoreErrorMsg> {
         "x11f.not_registered" => CoreErrorMsg::X11NotRegistered,
 
         "storage.rate_limited" => CoreErrorMsg::SyncRateLimited,
+        "agent.not_found" => CoreErrorMsg::AgentNotFound,
+        "agent.start_failed" => CoreErrorMsg::AgentStartFailed,
+        "agent.transport" => CoreErrorMsg::AgentTransport,
+        "agent.busy" => CoreErrorMsg::AgentBusy,
         _ => return None,
     })
 }
@@ -1059,6 +1077,10 @@ mod tests {
             CoreErrorMsg::X11BadSetup,
             CoreErrorMsg::X11TooMany,
             CoreErrorMsg::X11NotRegistered,
+            CoreErrorMsg::AgentNotFound,
+            CoreErrorMsg::AgentStartFailed,
+            CoreErrorMsg::AgentTransport,
+            CoreErrorMsg::AgentBusy,
         ];
         for msg in all {
             assert!(!msg.zh().is_empty(), "{msg:?} 缺中文");
@@ -1313,8 +1335,13 @@ mod tests {
             "sftp.cancelled",
             "sftp.invalid_input",
             "sftp.internal",
+            "agent.not_found",
+            "agent.start_failed",
+            "agent.transport",
+            "agent.busy",
+            "agent.other",
         ];
-        assert_eq!(codes.len(), 55, "码清单要跟着契约更新");
+        assert_eq!(codes.len(), 60, "码清单要跟着契约更新");
         for code in codes {
             assert!(message_for(code).is_some(), "{code} 缺模板");
         }

@@ -428,7 +428,7 @@ impl AgentChatDemo {
                         let result = conversation
                             .send(&wire_text, model.as_deref())
                             .await
-                            .map_err(|err| err.to_string());
+                            .map_err(|err| crate::error_text::error_text(&err));
                         let _ = sender.send(HostEvent::Sent { turn, result });
                     });
                 }
@@ -527,7 +527,10 @@ impl AgentChatDemo {
             let conversation = Arc::clone(&session.conversation);
             let models_sender = sender.clone();
             models_handle.spawn(async move {
-                let result = conversation.models().await.map_err(|err| err.to_string());
+                let result = conversation
+                    .models()
+                    .await
+                    .map_err(|err| crate::error_text::error_text(&err));
                 let _ = models_sender.send(HostEvent::Models {
                     agent: kind,
                     key: Some(catalog_key),
