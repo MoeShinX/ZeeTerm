@@ -35,6 +35,8 @@ pub(super) enum MenuAction {
     Delete,
     Mkdir,
     Create,
+    UploadFiles,
+    UploadFolders,
     Permissions,
     Refresh,
     Reconnect,
@@ -69,6 +71,8 @@ impl MenuAction {
             Self::Delete => Ico::Trash.into(),
             Self::Mkdir => Ico::FolderPlus.into(),
             Self::Create => Ico::FilePlus.into(),
+            Self::UploadFiles => Ico::FileText.into(),
+            Self::UploadFolders => Ico::FolderOpen.into(),
             Self::Permissions => Ico::ShieldCheck.into(),
             Self::Refresh => IconName::RefreshCw.into(),
             Self::Reconnect => Ico::RotateCcw.into(),
@@ -83,11 +87,13 @@ impl MenuAction {
     }
 }
 
-/// 子菜单行的图标（按名字，子菜单只有「新建」和「压缩为」两个）。
+/// 子菜单行的图标（按名字区分「新建」「上传」「压缩为」）。
 pub(super) fn submenu_icon(label: &str) -> gpui_kit::component::Icon {
     use crate::icons::Ico;
     if label == t(super::SftpMsg::MenuCompressAs) {
         Ico::FileArchive.into()
+    } else if label == t(super::SftpMsg::MenuUpload) {
+        Ico::Upload.into()
     } else {
         gpui_kit::component::IconName::Plus.into()
     }
@@ -432,13 +438,34 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
     );
 
     if context.blank {
-        let mut nodes = vec![
-            paste,
-            MenuNode::Separator,
-            new_menu,
-            MenuNode::Separator,
-            refresh,
-        ];
+        let mut nodes = vec![paste, MenuNode::Separator, new_menu];
+        if is_remote {
+            let upload_reason = match context.connection {
+                ConnectionState::Connecting => Some(t(super::SftpMsg::MenuConnecting).to_owned()),
+                ConnectionState::Down => Some(t(super::SftpMsg::MenuNotConnected).to_owned()),
+                ConnectionState::Connected => new_dir_reason.clone(),
+            };
+            nodes.push(MenuNode::Submenu {
+                label: t(super::SftpMsg::MenuUpload),
+                reason: upload_reason.clone(),
+                children: vec![
+                    item(
+                        MenuAction::UploadFiles,
+                        t(super::SftpMsg::MenuUploadFiles),
+                        upload_reason.clone(),
+                        None,
+                    ),
+                    item(
+                        MenuAction::UploadFolders,
+                        t(super::SftpMsg::MenuUploadFolders),
+                        upload_reason,
+                        None,
+                    ),
+                ],
+            });
+        }
+        nodes.push(MenuNode::Separator);
+        nodes.push(refresh);
         if is_remote {
             let reason = match context.connection {
                 ConnectionState::Down => None,
@@ -701,7 +728,7 @@ mod tests {
         let remote = build_menu(&context(Side::Remote, true, vec![]));
         assert_eq!(
             labels(&remote),
-            ["粘贴", "新建", "刷新", "重新连接", "属性"]
+            ["粘贴", "新建", "上传", "刷新", "重新连接", "属性"]
         );
         // 粘贴这一步还没接上：置灰并写明；属性可用（当前目录自己）；已连接时「重新连接」置灰。
         assert_eq!(
@@ -712,12 +739,106 @@ mod tests {
             reason(&remote, MenuAction::Reconnect).as_deref(),
             Some("已连接")
         );
+        assert_eq!(reason(&remote, MenuAction::UploadFiles), None);
+        assert_eq!(reason(&remote, MenuAction::UploadFolders), None);
         assert_eq!(reason(&remote, MenuAction::Properties), None);
         assert_eq!(reason(&remote, MenuAction::Mkdir), None);
 
         let local = build_menu(&context(Side::Local, true, vec![]));
         assert_eq!(labels(&local), ["粘贴", "新建", "刷新", "属性"]);
         assert!(find(&local, MenuAction::Reconnect).is_none());
+        assert!(find(&local, MenuAction::UploadFiles).is_none());
+        assert!(find(&local, MenuAction::UploadFolders).is_none());
+    }
+
+    #[test]
+    fn upload_submenu_is_only_on_remote_blank_and_disabled_when_unready() {
+        fn upload_submenu(nodes: &[MenuNode]) -> Option<(&Option<String>, &[MenuNode])> {
+            nodes.iter().find_map(|node| match node {
+                MenuNode::Submenu {
+                    label,
+                    reason,
+                    children,
+                } if *label == "上传" => Some((reason, children.as_slice())),
+                _ => None,
+            })
+        }
+
+        // 远端空白处、已连接且有当前目录：在「新建」和「刷新」之间，两项均可用。
+        let connected = build_menu(&context(Side::Remote, true, vec![]));
+        let names = labels(&connected);
+        let new_pos = names.iter().position(|n| n == "新建").expect("有新建");
+        let upload_pos = names.iter().position(|n| n == "上传").expect("有上传");
+        let refresh_pos = names.iter().position(|n| n == "刷新").expect("有刷新");
+        assert!(new_pos < upload_pos && upload_pos < refresh_pos);
+        let (sub_reason, children) = upload_submenu(&connected).expect("有上传子菜单");
+        assert_eq!(*sub_reason, None);
+        assert_eq!(labels(children), ["文件…", "文件夹…"]);
+        assert_eq!(reason(&connected, MenuAction::UploadFiles), None);
+        assert_eq!(reason(&connected, MenuAction::UploadFolders), None);
+
+        // 连接断开：子菜单与两项一起置灰并说明原因。
+        let mut down_ctx = context(Side::Remote, true, vec![]);
+        down_ctx.connection = ConnectionState::Down;
+        let down = build_menu(&down_ctx);
+        let (sub_reason, _) = upload_submenu(&down).expect("断开时保留上传子菜单");
+        assert_eq!(sub_reason.as_deref(), Some("未连接，先重新连接"));
+        assert_eq!(
+            reason(&down, MenuAction::UploadFiles).as_deref(),
+            Some("未连接，先重新连接")
+        );
+        assert_eq!(
+            reason(&down, MenuAction::UploadFolders).as_deref(),
+            Some("未连接，先重新连接")
+        );
+
+        // 正在连接：用现成的 MenuConnecting。
+        let mut connecting_ctx = context(Side::Remote, true, vec![]);
+        connecting_ctx.connection = ConnectionState::Connecting;
+        let connecting = build_menu(&connecting_ctx);
+        let (sub_reason, _) = upload_submenu(&connecting).expect("连接中保留上传子菜单");
+        assert_eq!(sub_reason.as_deref(), Some("正在连接…"));
+        assert_eq!(
+            reason(&connecting, MenuAction::UploadFiles).as_deref(),
+            Some("正在连接…")
+        );
+        assert_eq!(
+            reason(&connecting, MenuAction::UploadFolders).as_deref(),
+            Some("正在连接…")
+        );
+
+        // 远端没有当前目录：沿用 dir_reason。
+        let mut no_dir_ctx = context(Side::Remote, true, vec![]);
+        no_dir_ctx.current_dir = String::new();
+        let no_dir = build_menu(&no_dir_ctx);
+        let (sub_reason, _) = upload_submenu(&no_dir).expect("无目录时保留上传子菜单");
+        assert_eq!(sub_reason.as_deref(), Some("先进入一个目录"));
+        assert_eq!(
+            reason(&no_dir, MenuAction::UploadFiles).as_deref(),
+            Some("先进入一个目录")
+        );
+        assert_eq!(
+            reason(&no_dir, MenuAction::UploadFolders).as_deref(),
+            Some("先进入一个目录")
+        );
+
+        // 本地空白处、远端文件行、远端目录行都不加「上传」子菜单。
+        let local_blank = build_menu(&context(Side::Local, true, vec![]));
+        assert!(upload_submenu(&local_blank).is_none());
+        let remote_file = build_menu(&context(
+            Side::Remote,
+            false,
+            vec![entry("a.txt", EntryKind::File)],
+        ));
+        assert!(upload_submenu(&remote_file).is_none());
+        assert!(find(&remote_file, MenuAction::UploadFiles).is_none());
+        let remote_dir = build_menu(&context(
+            Side::Remote,
+            false,
+            vec![entry("sub", EntryKind::Dir)],
+        ));
+        assert!(upload_submenu(&remote_dir).is_none());
+        assert!(find(&remote_dir, MenuAction::UploadFolders).is_none());
     }
 
     #[test]

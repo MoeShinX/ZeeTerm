@@ -38,6 +38,7 @@ use super::props::{
     CalcPhase, CalcState, PermMatrix, can_calculate, explicit_special_after_edit,
     initial_permission_bits, initial_special_bits, octal_text_with_special, properties_targets,
 };
+use super::transfer::UploadSource;
 use super::{ArchiveCapsState, Busy, RemoteOp, SftpDemo, SftpEvent, SftpMsg, local_ops};
 use crate::error_text::error_text;
 use crate::i18n::t;
@@ -226,6 +227,12 @@ impl SftpDemo {
             MenuAction::Delete => self.ask_delete(side, entries, window, cx),
             MenuAction::Mkdir => self.open_name_dialog(NameKind::Mkdir, side, None, window, cx),
             MenuAction::Create => self.open_name_dialog(NameKind::Create, side, None, window, cx),
+            MenuAction::UploadFiles if side == Side::Remote => {
+                self.pick_upload_paths(false, window, cx);
+            }
+            MenuAction::UploadFolders if side == Side::Remote => {
+                self.pick_upload_paths(true, window, cx);
+            }
             MenuAction::Permissions => {
                 if let ([entry], Side::Remote) = (entries.as_slice(), side) {
                     self.open_permissions(entry.clone(), window, cx);
@@ -1325,6 +1332,44 @@ impl SftpDemo {
         cx.notify();
     }
 
+    /// 远端栏空白处右键「上传 → 文件… / 文件夹…」：弹系统选择框，传进点击那一刻的远端当前目录。
+    fn pick_upload_paths(
+        &mut self,
+        directories: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 先记下点菜单那一刻的远端目录，不随着对话框打开期间的目录变化漂移。
+        let remote_dir = self.remote.path.clone();
+        if remote_dir.is_empty() {
+            self.warn(t(SftpMsg::OpsRemoteDirHint));
+            return;
+        }
+        let prompt = if directories {
+            SftpMsg::OpsChooseUploadFolders
+        } else {
+            SftpMsg::OpsChooseUploadFiles
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(t(prompt).into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.upload_local_paths(&paths, &remote_dir, UploadSource::Menu, cx);
+            });
+        })
+        .detach();
+    }
+
     /// “选择文件夹…”：系统的选择文件夹对话框，选中的目录填进输入框。
     pub(super) fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -1840,7 +1885,7 @@ impl SftpDemo {
         self.queue_open = true;
     }
 
-    fn report_started(
+    pub(super) fn report_started(
         &mut self,
         started: usize,
         first_error: Option<String>,
