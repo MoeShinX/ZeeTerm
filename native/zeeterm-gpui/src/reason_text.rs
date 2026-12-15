@@ -946,7 +946,7 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "agent.local_addr_failed" => "failed to read the local listen address for {agent}: {err}",
         "agent.spawn_failed" => "failed to launch {agent}: {err}",
         "agent.no_stdout_pipe" => "could not open stdout pipe for {agent}",
-        "agent.ready_timeout" => "{agent} did not report ready within {seconds} seconds",
+        "agent.ready_timeout" => "{agent} did not report ready within {secs} seconds",
         "agent.exited_early" => "{agent} exited before reporting ready",
         "agent.read_stdout_failed" => "failed to read stdout from {agent}: {err}",
         "agent.opencode_tool_gate_unavailable" => {

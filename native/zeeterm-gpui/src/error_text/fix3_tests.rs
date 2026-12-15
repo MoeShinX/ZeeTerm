@@ -476,3 +476,144 @@ fn connection_test_results_are_english_sentences() {
         "{en}"
     );
 }
+
+#[test]
+fn agent_errors_read_as_full_sentences_in_chinese_and_english() {
+    use zeeterm_core::ai::agent::AgentError;
+    use zeeterm_core::ai::agent::codex::startup::{plan_disabled_features, startup_refusal_reason};
+    use zeeterm_core::ai::agent::process::{attach_tails, push_tail, tail_buf, tail_parts};
+    use zeeterm_core::error::{Reason, reason_keys};
+
+    // 1. 启动超时（带 stdout 尾部，对应 issue #37）
+    let stdout = tail_buf();
+    push_tail(&stdout, "server listening on http://127.0.0.1:36195", 20);
+    let tails = tail_parts(&stdout, &tail_buf());
+    let timeout = AgentError::StartFailed(attach_tails(
+        Reason::new(reason_keys::AGENT_READY_TIMEOUT, "等待就绪超时（60 秒）")
+            .with("agent", "opencode")
+            .with("secs", 60),
+        &tails,
+    ));
+    let timeout_en = error_text_in(Lang::En, &timeout);
+    assert_english(&timeout_en);
+    assert_eq!(
+        timeout_en,
+        "Failed to start the agent: opencode did not report ready within 60 seconds. Last output: server listening on http://127.0.0.1:36195"
+    );
+    assert_eq!(error_text_in(Lang::Zh, &timeout), timeout.to_string());
+    assert_eq!(
+        error_text_in(Lang::Zh, &timeout),
+        "智能体启动失败：等待就绪超时（60 秒），stdout 尾部：server listening on http://127.0.0.1:36195"
+    );
+
+    // 1b. 启动失败同时带 stdout 和 stderr 尾部
+    let stderr = tail_buf();
+    push_tail(&stderr, "EADDRINUSE", 20);
+    let both_tails = tail_parts(&stdout, &stderr);
+    let early = AgentError::StartFailed(attach_tails(
+        Reason::new(reason_keys::AGENT_EXITED_EARLY, "进程提前退出").with("agent", "opencode"),
+        &both_tails,
+    ));
+    let early_en = error_text_in(Lang::En, &early);
+    assert_english(&early_en);
+    assert!(
+        early_en.contains("opencode exited before reporting ready")
+            && early_en.contains("Last stdout: server listening on http://127.0.0.1:36195")
+            && early_en.contains("Last stderr: EADDRINUSE"),
+        "{early_en}"
+    );
+    assert_eq!(error_text_in(Lang::Zh, &early), early.to_string());
+
+    // 2. 找不到智能体
+    let missing = AgentError::NotFound(
+        Reason::new(reason_keys::AGENT_BINARY_NOT_FOUND, "未找到 opencode")
+            .with("agent", "opencode"),
+    );
+    let missing_en = error_text_in(Lang::En, &missing);
+    assert_english(&missing_en);
+    assert_eq!(missing_en, "Agent not found: could not find opencode");
+    assert_eq!(error_text_in(Lang::Zh, &missing), missing.to_string());
+
+    // 3. HTTP 错误
+    let http_send = AgentError::Transport(
+        Reason::new(
+            reason_keys::AGENT_SEND_HTTP,
+            "发送失败：HTTP 502 Bad Gateway",
+        )
+        .with("status", "502 Bad Gateway"),
+    );
+    let http_send_en = error_text_in(Lang::En, &http_send);
+    assert_english(&http_send_en);
+    assert_eq!(
+        http_send_en,
+        "Agent communication error: failed to send message: HTTP 502 Bad Gateway"
+    );
+    assert_eq!(error_text_in(Lang::Zh, &http_send), http_send.to_string());
+
+    let http_models = AgentError::Transport(
+        Reason::new(
+            reason_keys::AGENT_MODELS_HTTP,
+            "取模型列表失败：HTTP 500 Internal Server Error",
+        )
+        .with("status", "500 Internal Server Error"),
+    );
+    let http_models_en = error_text_in(Lang::En, &http_models);
+    assert_english(&http_models_en);
+    assert_eq!(
+        http_models_en,
+        "Agent communication error: failed to load model list: HTTP 500 Internal Server Error"
+    );
+    assert_eq!(
+        error_text_in(Lang::Zh, &http_models),
+        http_models.to_string()
+    );
+
+    // 4. Codex 嵌套启动拒绝（内层原因也生成英文）
+    let inner = plan_disabled_features(&[]).expect_err("empty feature list");
+    let refusal = AgentError::StartFailed(startup_refusal_reason(inner));
+    let refusal_en = error_text_in(Lang::En, &refusal);
+    assert_english(&refusal_en);
+    assert_eq!(
+        refusal_en,
+        "Failed to start the agent: could not confirm that Codex's local tools are disabled, so startup was stopped: `codex features list` failed or returned empty output"
+    );
+    assert_eq!(error_text_in(Lang::Zh, &refusal), refusal.to_string());
+
+    // 5. Busy 与 Other（含中文路径参数时仅保留数据原文，其余无中文）
+    assert_eq!(
+        error_text_in(Lang::En, &AgentError::Busy),
+        "The previous turn has not finished yet"
+    );
+    assert_eq!(
+        error_text_in(Lang::Zh, &AgentError::Busy),
+        AgentError::Busy.to_string()
+    );
+
+    let bad_model = AgentError::Other(
+        Reason::new(
+            reason_keys::AGENT_INVALID_MODEL_ID,
+            "模型 id 格式不对：bad-model（要 provider/model）",
+        )
+        .with("model", "bad-model"),
+    );
+    assert_eq!(
+        error_text_in(Lang::En, &bad_model),
+        "invalid model id format: bad-model (expected provider/model)"
+    );
+    assert_eq!(error_text_in(Lang::Zh, &bad_model), bad_model.to_string());
+
+    let cn_path = r"C:\zeeterm-dev-data\配置\config.toml";
+    let cfg_err = AgentError::StartFailed(startup_refusal_reason(
+        Reason::new(
+            reason_keys::AGENT_CODEX_CONFIG_UNREADABLE,
+            format!(
+                "读不了 {cn_path}：没法确认用户配了哪些 MCP 服务，所以不启动 codex（R-2 第 3 节）"
+            ),
+        )
+        .with("path", cn_path),
+    ));
+    let cfg_en = error_text_in(Lang::En, &cfg_err);
+    assert!(cfg_en.contains(cn_path), "{cfg_en}");
+    assert_english(&cfg_en.replace(cn_path, ""));
+    assert_eq!(error_text_in(Lang::Zh, &cfg_err), cfg_err.to_string());
+}

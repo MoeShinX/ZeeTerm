@@ -553,6 +553,71 @@ last words
         assert!(text.chars().count() < 1700, "{}", text.chars().count());
     }
 
+    #[test]
+    fn attach_tails_keeps_scrubbing_and_length_limit_for_structured_params() {
+        use crate::ai::agent::AgentError;
+        use crate::error::{reason_keys, ErrorWithCode};
+
+        let stdout = tail_buf();
+        let stderr = tail_buf();
+        let sk = fake_sk();
+        let begin = format!("{}{}", "-----BEGIN OPENSSH ", "PRIVATE KEY-----");
+        let end = format!("{}{}", "-----END OPENSSH ", "PRIVATE KEY-----");
+        let key_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+
+        push_tail(&stdout, &format!("token={sk}"), TAIL_LINES);
+        push_tail(
+            &stdout,
+            "server listening on http://127.0.0.1:36195",
+            TAIL_LINES,
+        );
+        push_tail(&stderr, &begin, TAIL_LINES);
+        push_tail(&stderr, key_body, TAIL_LINES);
+        push_tail(&stderr, &end, TAIL_LINES);
+        for _ in 0..20 {
+            push_tail(&stderr, &"z".repeat(400), TAIL_LINES);
+        }
+
+        let tails = tail_parts(&stdout, &stderr);
+        let reason = Reason::new(reason_keys::AGENT_READY_TIMEOUT, "等待就绪超时（60 秒）")
+            .with("agent", "opencode")
+            .with("secs", 60);
+        let err = AgentError::StartFailed(attach_tails(reason, &tails));
+        let display = err.to_string();
+        let params = err.params();
+        let out_param = params
+            .iter()
+            .find(|(k, _)| *k == "stdout_tail")
+            .map(|(_, v)| v.as_str())
+            .expect("stdout_tail param");
+        let err_param = params
+            .iter()
+            .find(|(k, _)| *k == "stderr_tail")
+            .map(|(_, v)| v.as_str())
+            .expect("stderr_tail param");
+
+        for secret in [sk.as_str(), key_body, "PRIVATE KEY"] {
+            assert!(
+                !out_param.contains(secret),
+                "stdout_tail leaked {secret}: {out_param}"
+            );
+            assert!(
+                !err_param.contains(secret),
+                "stderr_tail leaked {secret}: {err_param}"
+            );
+            assert!(
+                !display.contains(secret),
+                "display leaked {secret}: {display}"
+            );
+        }
+        assert!(out_param.contains("server listening on http://127.0.0.1:36195"));
+        assert!(
+            err_param.chars().count() <= MAX_TAIL_TEXT_CHARS + 1,
+            "stderr_tail too long: {}",
+            err_param.chars().count()
+        );
+    }
+
     /// K06：作业句柄一关（相当于 ZeeTerm 进程结束），里面的进程树要被系统结束，
     /// 包括绑定之后才派生出来的子进程。
     #[cfg(windows)]

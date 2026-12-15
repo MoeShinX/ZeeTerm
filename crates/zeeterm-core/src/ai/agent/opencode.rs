@@ -2978,4 +2978,114 @@ pub(crate) mod tests {
             std::path::PathBuf::from("/data/agent-workspace/opencode-config")
         );
     }
+
+    #[tokio::test]
+    async fn wait_ready_reports_timeout_with_reason_key_and_secs() {
+        use crate::error::ErrorWithCode;
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer
+            .write_all(b"server listening on http://127.0.0.1:36195\n")
+            .await
+            .expect("write");
+        let tail = tail_buf();
+        let mut lines = Lines::new(reader, Arc::clone(&tail));
+        let reason = wait_ready(&mut lines, &Duration::from_millis(50))
+            .await
+            .expect_err("should time out");
+        assert_eq!(reason.key(), reason_keys::AGENT_READY_TIMEOUT);
+        assert!(
+            reason
+                .params()
+                .iter()
+                .any(|(k, v)| *k == "agent" && v == "opencode"),
+            "{:?}",
+            reason.params()
+        );
+        assert!(
+            reason
+                .params()
+                .iter()
+                .any(|(k, v)| *k == "secs" && v == "0"),
+            "{:?}",
+            reason.params()
+        );
+        let tails = tail_parts(&tail, &tail_buf());
+        let err = AgentError::StartFailed(attach_tails(reason, &tails));
+        assert_eq!(err.code(), "agent.start_failed");
+        let params = err.params();
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "stdout_tail"
+                    && v == "server listening on http://127.0.0.1:36195"),
+            "{params:?}"
+        );
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn wait_ready_reports_early_exit_on_eof() {
+        use crate::error::ErrorWithCode;
+
+        let (writer, reader) = tokio::io::duplex(256);
+        drop(writer);
+        let tail = tail_buf();
+        let mut lines = Lines::new(reader, tail);
+        let reason = wait_ready(&mut lines, &Duration::from_secs(5))
+            .await
+            .expect_err("should detect early exit");
+        assert_eq!(reason.key(), reason_keys::AGENT_EXITED_EARLY);
+        let err = AgentError::StartFailed(reason);
+        assert_eq!(err.code(), "agent.start_failed");
+        assert!(
+            err.params()
+                .iter()
+                .any(|(k, v)| *k == "agent" && v == "opencode"),
+            "{:?}",
+            err.params()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_reports_stdout_read_error() {
+        use crate::error::ErrorWithCode;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailingReader;
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe broken",
+                )))
+            }
+        }
+
+        let tail = tail_buf();
+        let mut lines = Lines::new(FailingReader, tail);
+        let reason = wait_ready(&mut lines, &Duration::from_secs(5))
+            .await
+            .expect_err("should surface read failure");
+        assert_eq!(reason.key(), reason_keys::AGENT_READ_STDOUT_FAILED);
+        let err = AgentError::StartFailed(reason);
+        assert_eq!(err.code(), "agent.start_failed");
+        let params = err.params();
+        assert!(
+            params.iter().any(|(k, v)| *k == "agent" && v == "opencode"),
+            "{params:?}"
+        );
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "err" && v.contains("pipe broken")),
+            "{params:?}"
+        );
+    }
 }
