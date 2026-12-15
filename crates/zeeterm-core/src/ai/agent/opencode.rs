@@ -2985,8 +2985,9 @@ pub(crate) mod tests {
         use tokio::io::AsyncWriteExt;
 
         let (mut writer, reader) = tokio::io::duplex(1024);
+        // 一行不算就绪的输出（`server listening on` 在 #37 之后已经算就绪了）。
         writer
-            .write_all(b"server listening on http://127.0.0.1:36195\n")
+            .write_all(b"starting opencode server\n")
             .await
             .expect("write");
         let tail = tail_buf();
@@ -3018,8 +3019,7 @@ pub(crate) mod tests {
         assert!(
             params
                 .iter()
-                .any(|(k, v)| *k == "stdout_tail"
-                    && v == "server listening on http://127.0.0.1:36195"),
+                .any(|(k, v)| *k == "stdout_tail" && v == "starting opencode server"),
             "{params:?}"
         );
         drop(writer);
