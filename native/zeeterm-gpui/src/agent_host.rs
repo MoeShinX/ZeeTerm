@@ -1424,7 +1424,7 @@ pub async fn send_unless_cancelled(
     conversation
         .send(text, model)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| crate::error_text::error_text(&err))?;
     Ok(true)
 }
 
@@ -1508,7 +1508,7 @@ impl SharedRuntime {
             SharedRuntime::OpenCode(runtime) => runtime.models().await,
             SharedRuntime::Codex(runtime) => runtime.models().await,
         }
-        .map_err(|err| err.to_string())
+        .map_err(|err| crate::error_text::error_text(&err))
     }
 }
 
@@ -1691,7 +1691,7 @@ impl AgentHub {
                 SharedRuntime::OpenCode(
                     AgentRuntime::start(options, idle_timeout(OPENCODE_IDLE_TIMEOUT))
                         .await
-                        .map_err(|err| err.to_string())?,
+                        .map_err(|err| crate::error_text::error_text(&err))?,
                 )
             }
             AgentKind::Codex => {
@@ -1710,7 +1710,7 @@ impl AgentHub {
                 SharedRuntime::Codex(
                     CodexRuntime::start(options, idle_timeout(CODEX_IDLE_TIMEOUT))
                         .await
-                        .map_err(|err| err.to_string())?,
+                        .map_err(|err| crate::error_text::error_text(&err))?,
                 )
             }
         };
@@ -1773,7 +1773,7 @@ impl AgentHub {
                 );
                 let conversation = claude::ClaudeConversation::create(options, CLAUDE_IDLE_TIMEOUT)
                     .await
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| crate::error_text::error_text(&err))?;
                 (conversation as Arc<dyn AgentConversation>, resume.is_some())
             }
             // opencode / codex：共用进程里的一个对话。进程意外没了之后，下一次发消息由
@@ -1838,11 +1838,11 @@ impl AgentHub {
                 let (conversation, resumed) = runtime
                     .open_conversation_resuming(capability, events, resume.as_deref())
                     .await
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| crate::error_text::error_text(&err))?;
                 // 重开时也要绑上：opencode 每个对话的工具授权是 scope 派生的独立 session 密钥。
                 conversation
                     .bind_tool_scope(scope.clone())
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| crate::error_text::error_text(&err))?;
                 Ok((conversation as Arc<dyn AgentConversation>, resumed))
             }
             AgentKind::Codex => {
@@ -1854,7 +1854,7 @@ impl AgentHub {
                 let (conversation, resumed) = runtime
                     .open_conversation_resuming(capability, events, resume.as_deref())
                     .await
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| crate::error_text::error_text(&err))?;
                 Ok((conversation as Arc<dyn AgentConversation>, resumed))
             }
             AgentKind::Claude | AgentKind::Builtin => {
@@ -2081,7 +2081,7 @@ pub async fn live_codex_logged_in() -> Option<Result<bool, String>> {
         runtime
             .account_logged_in()
             .await
-            .map_err(|err| err.to_string()),
+            .map_err(|err| crate::error_text::error_text(&err)),
     )
 }
 
