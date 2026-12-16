@@ -305,6 +305,7 @@ impl AgentChatDemo {
                 Textarea::new(&self.input)
                     .flex_1()
                     .h(::gpui::px(72.0))
+                    .overflow_hidden()
                     .disabled(disabled),
             )
             .child(

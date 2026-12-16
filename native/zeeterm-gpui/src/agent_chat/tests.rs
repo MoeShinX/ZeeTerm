@@ -1880,3 +1880,365 @@ fn selecting_chat_text_copies_what_is_shown_not_the_markdown_source() {
         );
     }
 }
+
+// ---- U72：AI 输入框固定 / 可拖高度下框内滚动，不溢出盖住工具栏 ----
+
+#[cfg(test)]
+mod input_overflow_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use ::gpui::{
+        AppContext as _, Bounds, Context, Entity, Modifiers, MouseButton, Pixels, Render,
+        TestAppContext, VisualTestContext, Window, canvas, div, point, px, size,
+    };
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::input::{Textarea, TextareaState};
+    use gpui_kit::component::{h_flex, v_flex};
+    use gpui_kit::{ParentElement, Styled};
+
+    use crate::main_window::bar_height;
+
+    struct ComposerHarness {
+        input: Entity<TextareaState>,
+        height: f32,
+        input_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        toolbar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        toolbar_clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for ComposerHarness {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let input_cell = Rc::clone(&self.input_bounds);
+            let toolbar_cell = Rc::clone(&self.toolbar_bounds);
+            let clicks = Rc::clone(&self.toolbar_clicks);
+            v_flex().w(px(360.0)).p_2().child(
+                v_flex()
+                    .w_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| input_cell.set(Some(bounds)),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(
+                                Textarea::new(&self.input)
+                                    .w_full()
+                                    .h(px(self.height))
+                                    .overflow_hidden()
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .relative()
+                            .w_full()
+                            .h(px(32.0))
+                            .items_center()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| toolbar_cell.set(Some(bounds)),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(Button::new("test-toolbar-btn").label("Mode").on_click(
+                                move |_, _, _| {
+                                    clicks.set(clicks.get() + 1);
+                                },
+                            )),
+                    ),
+            )
+        }
+    }
+
+    fn eight_lines() -> String {
+        (1..=8)
+            .map(|n| format!("line-{n}-abcdefghijklmno"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 默认 75px 高度下输入 8 行：输入框不撑破高度、不盖住工具栏，超出部分框内滚动，
+    /// 光标留在可视区内，点击最后一行文字中间能把光标落到那一行且不误点工具栏；
+    /// 把输入框拖高到 220px 后，可视区随框高增大，能显示超过 4 行。
+    #[::gpui::test]
+    fn ai_composer_input_scrolls_inside_fixed_and_dragged_heights(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let input_bounds = Rc::new(Cell::new(None));
+        let toolbar_bounds = Rc::new(Cell::new(None));
+        let toolbar_clicks = Rc::new(Cell::new(0));
+        let mut input_entity = None;
+
+        let window = cx.open_window(size(px(420.0), px(420.0)), |window, cx| {
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("placeholder")
+                    .submit_on_enter(true)
+            });
+            input_entity = Some(input.clone());
+            ComposerHarness {
+                input,
+                height: bar_height::AI_INPUT_DEFAULT,
+                input_bounds: Rc::clone(&input_bounds),
+                toolbar_bounds: Rc::clone(&toolbar_bounds),
+                toolbar_clicks: Rc::clone(&toolbar_clicks),
+            }
+        });
+        let input = input_entity.expect("input");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        // 模拟粘贴/输入 8 行（光标留在第 8 行末尾）并聚焦。
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.insert(eight_lines(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        // 再渲染一帧以应用自动滚动后的位置。
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let in_rect = input_bounds.get().expect("量到输入框区域");
+        let bar_rect = toolbar_bounds.get().expect("量到工具栏区域");
+        assert!(
+            (f32::from(in_rect.size.height) - bar_height::AI_INPUT_DEFAULT).abs() <= 1.0,
+            "输入框高度应严格等于 75px，实际 {:?}",
+            in_rect.size.height
+        );
+        assert!(
+            in_rect.bottom() <= bar_rect.top() + px(0.5),
+            "输入框底边 {:?} 不得压进工具栏顶边 {:?}",
+            in_rect.bottom(),
+            bar_rect.top()
+        );
+
+        let (scroll_75, caret_75) = vcx.read(|cx| {
+            let state = input.read(cx);
+            (state.scroll_offset(), state.cursor_layout())
+        });
+        assert!(
+            scroll_75.y < px(0.0),
+            "8 行文本在 75px 框里应向下滚动，scroll_offset = {scroll_75:?}"
+        );
+        let (caret_rect, line_h) = caret_75.expect("聚焦时应量到光标位置");
+        let caret_top = caret_rect.top() + scroll_75.y;
+        let caret_bottom = caret_rect.bottom() + scroll_75.y;
+        assert!(
+            caret_top >= in_rect.top() - px(1.0) && caret_bottom <= in_rect.bottom() + px(1.0),
+            "滚后光标 [{caret_top:?}, {caret_bottom:?}] 应完整落在输入框 {:?} 内（不被工具栏挡住）",
+            in_rect
+        );
+
+        // 点最后一行可见文字中间：光标应落到第 8 行（0-based = 7）中间，且不点中工具栏。
+        let click_pt = point(in_rect.left() + px(48.0), (caret_top + caret_bottom) * 0.5);
+        vcx.simulate_mouse_move(click_pt, None, Modifiers::default());
+        vcx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(toolbar_clicks.get(), 0, "点最后一行文字不得点中下方工具栏");
+        let pos = vcx.read(|cx| input.read(cx).cursor_position());
+        assert_eq!(pos.line, 7, "点击最后一行应把光标落到第 8 行，实际 {pos:?}");
+        assert!(
+            pos.character > 0 && pos.character < 20,
+            "点在行中段光标应落在行中间，实际 {pos:?}"
+        );
+
+        // 拖高输入框到 220px：可视区跟着变高，8 行全部放得下（不再被 4 行封顶）。
+        let dragged_h = 220.0;
+        let _ = window.update(&mut vcx, |view, _window, cx| {
+            view.height = dragged_h;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let tall_rect = input_bounds.get().expect("量到拖高后的输入框");
+        let tall_bar = toolbar_bounds.get().expect("量到拖高后的工具栏");
+        assert!(
+            (f32::from(tall_rect.size.height) - dragged_h).abs() <= 1.0,
+            "拖高后输入框高度应等于 {dragged_h}px，实际 {:?}",
+            tall_rect.size.height
+        );
+        assert!(
+            tall_rect.bottom() <= tall_bar.top() + px(0.5),
+            "拖高后输入框底边仍不得压进工具栏"
+        );
+        let visible_rows = (f32::from(tall_rect.size.height) / f32::from(line_h)).floor() as usize;
+        assert!(
+            visible_rows > 4,
+            "拖高到 {dragged_h}px 后可见行数应大于 4，实际 {visible_rows}"
+        );
+    }
+
+    /// 独立 AI 窗口固定 72px 高度下输入 8 行：同样不溢出、框内滚动且光标可见。
+    #[::gpui::test]
+    fn standalone_window_input_scrolls_inside_72px_height(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let input_bounds = Rc::new(Cell::new(None));
+        let toolbar_bounds = Rc::new(Cell::new(None));
+        let toolbar_clicks = Rc::new(Cell::new(0));
+        let mut input_entity = None;
+
+        let window = cx.open_window(size(px(500.0), px(300.0)), |window, cx| {
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("placeholder")
+                    .submit_on_enter(true)
+            });
+            input_entity = Some(input.clone());
+            ComposerHarness {
+                input,
+                height: 72.0,
+                input_bounds: Rc::clone(&input_bounds),
+                toolbar_bounds: Rc::clone(&toolbar_bounds),
+                toolbar_clicks: Rc::clone(&toolbar_clicks),
+            }
+        });
+        let input = input_entity.expect("input");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.insert(eight_lines(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let in_rect = input_bounds.get().expect("量到输入框区域");
+        let bar_rect = toolbar_bounds.get().expect("量到下方区域");
+        assert!((f32::from(in_rect.size.height) - 72.0).abs() <= 1.0);
+        assert!(in_rect.bottom() <= bar_rect.top() + px(0.5));
+        let (scroll, caret) = vcx.read(|cx| {
+            let state = input.read(cx);
+            (state.scroll_offset(), state.cursor_layout())
+        });
+        assert!(scroll.y < px(0.0), "72px 框输入 8 行应滚动");
+        let (caret_rect, _) = caret.expect("光标位置");
+        let caret_top = caret_rect.top() + scroll.y;
+        let caret_bottom = caret_rect.bottom() + scroll.y;
+        assert!(
+            caret_top >= in_rect.top() - px(1.0) && caret_bottom <= in_rect.bottom() + px(1.0),
+            "独立窗口滚后光标 [{caret_top:?}, {caret_bottom:?}] 应留在 72px 框 {:?} 内",
+            in_rect
+        );
+    }
+
+    /// 队列编辑框用 `auto_grow(1, 4)` 且没有固定高度：长到 4 行后把下方按钮往下推、自身框内滚动，不会盖住按钮。
+    #[::gpui::test]
+    fn queue_edit_auto_grow_without_fixed_height_does_not_overlap_buttons(cx: &mut TestAppContext) {
+        struct QueueEditHarness {
+            input: Entity<TextareaState>,
+            input_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+            buttons_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        }
+        impl Render for QueueEditHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let in_cell = Rc::clone(&self.input_bounds);
+                let btn_cell = Rc::clone(&self.buttons_bounds);
+                v_flex()
+                    .w(px(360.0))
+                    .gap_1()
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| in_cell.set(Some(bounds)),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(Textarea::new(&self.input).w_full()),
+                    )
+                    .child(
+                        h_flex()
+                            .relative()
+                            .h(px(28.0))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| btn_cell.set(Some(bounds)),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(Button::new("q-save").label("Save")),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let input_bounds = Rc::new(Cell::new(None));
+        let buttons_bounds = Rc::new(Cell::new(None));
+        let mut input_entity = None;
+
+        let window = cx.open_window(size(px(420.0), px(360.0)), |window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4));
+            input_entity = Some(input.clone());
+            QueueEditHarness {
+                input,
+                input_bounds: Rc::clone(&input_bounds),
+                buttons_bounds: Rc::clone(&buttons_bounds),
+            }
+        });
+        let input = input_entity.expect("input");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.insert(eight_lines(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let in_rect = input_bounds.get().expect("输入框区域");
+        let btn_rect = buttons_bounds.get().expect("按钮区域");
+        assert!(
+            in_rect.bottom() <= btn_rect.top() + px(0.5),
+            "队列编辑框底边 {:?} 不得压进保存/取消按钮顶边 {:?}",
+            in_rect.bottom(),
+            btn_rect.top()
+        );
+        let scroll = vcx.read(|cx| input.read(cx).scroll_offset());
+        assert!(scroll.y < px(0.0), "超过 4 行后队列编辑框应在框内滚动");
+    }
+}

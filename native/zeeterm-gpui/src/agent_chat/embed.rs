@@ -1008,6 +1008,29 @@ impl AgentChatDemo {
     }
 
     #[cfg(debug_assertions)]
+    pub fn type_input_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+            state.insert(text, window, cx);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_input_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        if let Some(embed) = self.embed.as_mut() {
+            let panel_height = embed
+                .panel_bounds
+                .get()
+                .map_or(600.0, |b| f32::from(b.size.height));
+            embed.input_height = bar_height::clamp_ai_input(height, panel_height);
+            self.commit_input_height();
+            cx.notify();
+        }
+    }
+
+    #[cfg(debug_assertions)]
     pub fn send_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send(window, cx);
     }
@@ -2276,6 +2299,7 @@ impl AgentChatDemo {
                 Textarea::new(&self.input)
                     .w_full()
                     .h(px(input_height))
+                    .overflow_hidden()
                     .appearance(false)
                     .bordered(false)
                     .disabled(blocked),
