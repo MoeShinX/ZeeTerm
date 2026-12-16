@@ -122,6 +122,22 @@ enum CoreErrorMsg {
     AgentStartFailed,
     AgentTransport,
     AgentBusy,
+    ZmodemInvalidDirectory,
+    ZmodemFileTooLarge,
+    ZmodemInsufficientDiskSpace,
+    ZmodemExceededDeclaredSize,
+    ZmodemExceededUnknownSizeLimit,
+    ZmodemSizeMismatch,
+    ZmodemTooManyRetries,
+    ZmodemTotalTimeout,
+    ZmodemDisconnected,
+    ZmodemWriteFailed,
+    ZmodemRemoteFileError,
+    ZmodemProtocolRejected,
+    ZmodemLocalReadFailed,
+    ZmodemLocalWriteFailed,
+    ZmodemFinalizeFailed,
+    ZmodemWorkerStartFailed,
 }
 
 impl Msg for CoreErrorMsg {
@@ -252,6 +268,32 @@ impl Msg for CoreErrorMsg {
             Self::AgentStartFailed => "智能体启动失败：{detail}",
             Self::AgentTransport => "智能体通信出错：{detail}",
             Self::AgentBusy => "上一轮回复还没结束",
+            Self::ZmodemInvalidDirectory => "选择的保存目录不可访问",
+            Self::ZmodemFileTooLarge => {
+                "文件 {name} 大小（{size} 字节）达到或超过 4 GiB，ZMODEM 协议不支持"
+            }
+            Self::ZmodemInsufficientDiskSpace => {
+                "保存目录所在磁盘剩余空间不足（{name} 需要 {required} 字节，当前可用 {available} 字节）"
+            }
+            Self::ZmodemExceededDeclaredSize => {
+                "远端发送的数据超过了声明的文件大小（{name}，声明 {declared} 字节），已中止"
+            }
+            Self::ZmodemExceededUnknownSizeLimit => {
+                "未声明大小的文件最多接收 {limit}（{name}），已中止"
+            }
+            Self::ZmodemSizeMismatch => {
+                "文件 {name} 传输结束时大小不符（声明 {expected} 字节，实际收到 {actual} 字节）"
+            }
+            Self::ZmodemTooManyRetries => "ZMODEM 重试或超时次数过多",
+            Self::ZmodemTotalTimeout => "ZMODEM 传输总耗时超过上限",
+            Self::ZmodemDisconnected => "ZMODEM 传输期间会话已断开",
+            Self::ZmodemWriteFailed => "无法向远端写入 ZMODEM 数据",
+            Self::ZmodemRemoteFileError => "远端报告文件读写错误",
+            Self::ZmodemProtocolRejected => "远端未接受文件传输请求",
+            Self::ZmodemLocalReadFailed => "读取本地文件 {name} 失败：{detail}",
+            Self::ZmodemLocalWriteFailed => "写入本地文件 {name} 失败：{detail}",
+            Self::ZmodemFinalizeFailed => "保存文件 {name} 失败：{detail}",
+            Self::ZmodemWorkerStartFailed => "启动 ZMODEM 传输工作线程失败：{detail}",
         }
     }
 
@@ -430,6 +472,32 @@ impl Msg for CoreErrorMsg {
             Self::AgentStartFailed => "Failed to start the agent: {detail}",
             Self::AgentTransport => "Agent communication error: {detail}",
             Self::AgentBusy => "The previous turn has not finished yet",
+            Self::ZmodemInvalidDirectory => "Selected download folder is not accessible",
+            Self::ZmodemFileTooLarge => {
+                "File {name} ({size} bytes) is 4 GiB or larger, which is not supported by ZMODEM"
+            }
+            Self::ZmodemInsufficientDiskSpace => {
+                "Not enough disk space in the download folder ({name} requires {required} bytes, {available} bytes available)"
+            }
+            Self::ZmodemExceededDeclaredSize => {
+                "Remote sent more data than the declared file size ({name}, declared {declared} bytes); transfer aborted"
+            }
+            Self::ZmodemExceededUnknownSizeLimit => {
+                "Files without a declared size are limited to {limit} ({name}); transfer aborted"
+            }
+            Self::ZmodemSizeMismatch => {
+                "File {name} ended with a size mismatch (declared {expected} bytes, received {actual} bytes)"
+            }
+            Self::ZmodemTooManyRetries => "Too many ZMODEM retries or timeouts",
+            Self::ZmodemTotalTimeout => "ZMODEM transfer exceeded the total time limit",
+            Self::ZmodemDisconnected => "Session disconnected during ZMODEM transfer",
+            Self::ZmodemWriteFailed => "Failed to write ZMODEM data to the remote session",
+            Self::ZmodemRemoteFileError => "Remote reported a file I/O error",
+            Self::ZmodemProtocolRejected => "Remote did not accept the file transfer request",
+            Self::ZmodemLocalReadFailed => "Failed to read local file {name}: {detail}",
+            Self::ZmodemLocalWriteFailed => "Failed to write local file {name}: {detail}",
+            Self::ZmodemFinalizeFailed => "Failed to save file {name}: {detail}",
+            Self::ZmodemWorkerStartFailed => "Failed to start ZMODEM transfer worker: {detail}",
         }
     }
 }
@@ -546,6 +614,22 @@ fn message_for(code: &str) -> Option<CoreErrorMsg> {
         "agent.start_failed" => CoreErrorMsg::AgentStartFailed,
         "agent.transport" => CoreErrorMsg::AgentTransport,
         "agent.busy" => CoreErrorMsg::AgentBusy,
+        "zmodem.invalid_directory" => CoreErrorMsg::ZmodemInvalidDirectory,
+        "zmodem.file_too_large" => CoreErrorMsg::ZmodemFileTooLarge,
+        "zmodem.insufficient_disk_space" => CoreErrorMsg::ZmodemInsufficientDiskSpace,
+        "zmodem.exceeded_declared_size" => CoreErrorMsg::ZmodemExceededDeclaredSize,
+        "zmodem.exceeded_unknown_size_limit" => CoreErrorMsg::ZmodemExceededUnknownSizeLimit,
+        "zmodem.size_mismatch" => CoreErrorMsg::ZmodemSizeMismatch,
+        "zmodem.too_many_retries" => CoreErrorMsg::ZmodemTooManyRetries,
+        "zmodem.total_timeout" => CoreErrorMsg::ZmodemTotalTimeout,
+        "zmodem.disconnected" => CoreErrorMsg::ZmodemDisconnected,
+        "zmodem.write_failed" => CoreErrorMsg::ZmodemWriteFailed,
+        "zmodem.remote_file_error" => CoreErrorMsg::ZmodemRemoteFileError,
+        "zmodem.protocol_rejected" => CoreErrorMsg::ZmodemProtocolRejected,
+        "zmodem.local_read_failed" => CoreErrorMsg::ZmodemLocalReadFailed,
+        "zmodem.local_write_failed" => CoreErrorMsg::ZmodemLocalWriteFailed,
+        "zmodem.finalize_failed" => CoreErrorMsg::ZmodemFinalizeFailed,
+        "zmodem.worker_start_failed" => CoreErrorMsg::ZmodemWorkerStartFailed,
         _ => return None,
     })
 }
@@ -1617,5 +1701,64 @@ mod tests {
         };
         let en = error_text_in(Lang::En, &none);
         assert!(!has_cjk(&en), "{en}");
+    }
+
+    #[test]
+    fn zmodem_errors_render_cleanly_in_zh_and_en() {
+        use zeeterm_core::zmodem::{UNKNOWN_SIZE_HARD_LIMIT, ZmodemError};
+        let samples = vec![
+            ZmodemError::InvalidDirectory,
+            ZmodemError::FileTooLarge {
+                name: "big.iso".into(),
+                size: 5_000_000_000,
+            },
+            ZmodemError::InsufficientDiskSpace {
+                name: "dump.bin".into(),
+                required: 1000,
+                available: 100,
+            },
+            ZmodemError::ExceededDeclaredSize {
+                name: "a.bin".into(),
+                declared: 10,
+            },
+            ZmodemError::ExceededUnknownSizeLimit {
+                name: "stream.bin".into(),
+                limit: UNKNOWN_SIZE_HARD_LIMIT,
+            },
+            ZmodemError::SizeMismatch {
+                name: "b.bin".into(),
+                expected: 100,
+                actual: 50,
+            },
+            ZmodemError::TooManyRetries,
+            ZmodemError::TotalTimeout,
+            ZmodemError::Disconnected,
+            ZmodemError::WriteFailed,
+            ZmodemError::RemoteFileError,
+            ZmodemError::ProtocolRejected,
+            ZmodemError::LocalReadFailed {
+                name: "in.txt".into(),
+                detail: "permission denied".into(),
+            },
+            ZmodemError::LocalWriteFailed {
+                name: "out.txt".into(),
+                detail: "disk full".into(),
+            },
+            ZmodemError::FinalizeFailed {
+                name: "out.txt".into(),
+                detail: "io error".into(),
+            },
+            ZmodemError::WorkerStartFailed {
+                detail: "os error".into(),
+            },
+        ];
+        for err in samples {
+            let zh = error_text_in(Lang::Zh, &err);
+            assert_eq!(zh, err.to_string(), "code={}", err.code());
+            assert!(!zh.contains('{'), "未替换占位符：{zh}");
+            let en = error_text_in(Lang::En, &err);
+            assert!(!has_cjk(&en), "英文文案不应含中文：{en}");
+            assert!(!en.contains('{'), "未替换占位符：{en}");
+        }
     }
 }
