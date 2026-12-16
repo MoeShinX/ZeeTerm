@@ -423,6 +423,17 @@ fn upgrading_from_version_thirteen_keeps_existing_endpoints_and_allows_openai_re
                 [],
             )
             .is_err());
+        // 删掉过的接口：编号不能在升级后被新接口复用（AUTOINCREMENT 计数要带过去）。
+        conn.execute(
+            "INSERT INTO ai_endpoints (uid, name, kind, base_url, created_at, updated_at) \
+             VALUES ('ep-gone', 'Deleted', 'openai_chat', 'https://api.example.com/v1', 13, 13)",
+            [],
+        )
+        .unwrap();
+        let gone_id = conn.last_insert_rowid();
+        conn.execute("DELETE FROM ai_endpoints WHERE id = ?1", [gone_id])
+            .unwrap();
+        assert_eq!(gone_id, 3);
     }
 
     let db = Database::open(&path).expect("升级到 v14");
@@ -469,6 +480,7 @@ fn upgrading_from_version_thirteen_keeps_existing_endpoints_and_allows_openai_re
     let saved = db.ai_endpoint_save(&resp).unwrap();
     assert_eq!(saved.kind, EndpointKind::OpenAiResponses);
     assert!(saved.has_key);
+    assert!(saved.id > 3, "删掉的 3 号不能被复用，实际 {}", saved.id);
     assert_eq!(
         db.ai_endpoint_get(saved.id).unwrap().kind,
         EndpointKind::OpenAiResponses

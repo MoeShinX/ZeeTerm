@@ -14,7 +14,8 @@
 //!   每次都带上本地完整对话历史）。
 //! - 系统提示词走 `instructions`（为空则省略）；对话历史走 `input` 数组：
 //!   - `Message::User` → `{"role": "user", "content": text}`
-//!   - `Message::Assistant` → 先按原序回传 `ReasoningBlock::ResponsesItem`（`type: "reasoning"`），
+//!   - `Message::Assistant` → 先按原序回传带加密内容的 `ReasoningBlock::ResponsesItem`（`type: "reasoning"`；
+//!     没有 `encrypted_content` 的不回传，因为 `store: false` 下只带 id 会被服务端拒绝），
 //!     再写非空正文 `{"role": "assistant", "content": text}`，再写每个工具调用
 //!     `{"type": "function_call", "call_id": ..., "name": ..., "arguments": ...}`。
 //!     其它 provider 产出的 `Thinking` / `Redacted` 块按约定忽略。
@@ -73,6 +74,12 @@ fn push_assistant_items(out: &mut Vec<Value>, assistant: &AssistantMessage) {
             summary,
         } = block
         {
+            // 我们固定 `store: false`，服务端不保留 reasoning item：只带 id 回传会被拒
+            // （"Item with id ... not found"），整轮失败。网关没给加密内容的思考块就不回传，
+            // 模型少了上一轮的思考，但对话能继续。
+            let Some(enc) = encrypted_content.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
             let mut item = Map::new();
             item.insert("type".into(), json!("reasoning"));
             if !id.is_empty() {
@@ -83,9 +90,7 @@ fn push_assistant_items(out: &mut Vec<Value>, assistant: &AssistantMessage) {
                 .map(|text| json!({"type": "summary_text", "text": text}))
                 .collect();
             item.insert("summary".into(), Value::Array(summary_items));
-            if let Some(enc) = encrypted_content.as_deref().filter(|s| !s.is_empty()) {
-                item.insert("encrypted_content".into(), json!(enc));
-            }
+            item.insert("encrypted_content".into(), json!(enc));
             out.push(Value::Object(item));
         }
     }
@@ -786,6 +791,55 @@ mod tests {
                 "call_id": "call_1",
                 "output": "/dev/sda1 40%"
             })
+        );
+    }
+
+    /// 有的网关不返回 `encrypted_content`：这样的思考块不能回传（`store: false` 下服务端
+    /// 找不到那个 id，会拒绝整轮），只回传带加密内容的。
+    #[test]
+    fn reasoning_items_without_encrypted_content_are_not_replayed() {
+        let mut req = base_request();
+        req.messages = vec![
+            Message::User {
+                text: "check disk".into(),
+            },
+            Message::Assistant(AssistantMessage {
+                text: "Let me check.".into(),
+                reasoning: vec![
+                    ReasoningBlock::ResponsesItem {
+                        id: "rs_no_enc".into(),
+                        encrypted_content: None,
+                        summary: vec!["summary only".into()],
+                    },
+                    ReasoningBlock::ResponsesItem {
+                        id: "rs_empty_enc".into(),
+                        encrypted_content: Some(String::new()),
+                        summary: vec![],
+                    },
+                    ReasoningBlock::ResponsesItem {
+                        id: "rs_ok".into(),
+                        encrypted_content: Some("enc_ok".into()),
+                        summary: vec![],
+                    },
+                ],
+                tool_calls: vec![],
+            }),
+        ];
+
+        let body = build_body(&req);
+        let input = body["input"].as_array().expect("input array");
+        let reasoning: Vec<&Value> = input
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .collect();
+        assert_eq!(reasoning.len(), 1, "{input:?}");
+        assert_eq!(reasoning[0]["id"], "rs_ok");
+        assert_eq!(reasoning[0]["encrypted_content"], "enc_ok");
+        assert!(!body.to_string().contains("rs_no_enc"));
+        assert!(!body.to_string().contains("rs_empty_enc"));
+        assert_eq!(
+            input.last(),
+            Some(&json!({"role": "assistant", "content": "Let me check."}))
         );
     }
 
