@@ -267,6 +267,7 @@ where
         mut commands,
         mut closing,
         mut resizes,
+        mut zmodem_cancel,
     } = ends;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let raw = options.raw_tcp;
@@ -301,6 +302,7 @@ where
         })
         .flatten();
     let (zmodem_out_tx, mut zmodem_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (zmodem_abort_tx, mut zmodem_abort_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (zmodem_ev_tx, mut zmodem_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let zmodem = ZmodemBridge::new(
         ZmodemConfig {
@@ -308,6 +310,7 @@ where
             ..Default::default()
         },
         zmodem_out_tx,
+        zmodem_abort_tx,
         zmodem_ev_tx,
     );
     let mut zmodem_done: Option<tokio::sync::oneshot::Receiver<WorkerDone>> = None;
@@ -330,6 +333,9 @@ where
     let mut ticker = tokio::time::interval(keepalive);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // 第一个 tick 立刻到，跳过
+    let mut zmodem_tick = tokio::time::interval(Duration::from_secs(1));
+    zmodem_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    zmodem_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -338,11 +344,36 @@ where
                 session.zmodem.shutdown();
                 break;
             }
+            changed = zmodem_cancel.changed() => {
+                if changed.is_err() {
+                    session.zmodem.shutdown();
+                    break;
+                }
+                let _ = zmodem_cancel.borrow_and_update();
+                let returned = session.zmodem.cancel();
+                while zmodem_out_rx.try_recv().is_ok() {}
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    session.out.zmodem_event(ev);
+                }
+                if !session.emit_visible(&returned) {
+                    session.zmodem.shutdown();
+                    break;
+                }
+            }
             Some(ev) = zmodem_ev_rx.recv() => {
                 session.out.zmodem_event(ev);
             }
+            Some(abort_bytes) = zmodem_abort_rx.recv() => {
+                while zmodem_out_rx.try_recv().is_ok() {}
+                session.queue_raw_zmodem(&abort_bytes);
+            }
             Some(bytes) = zmodem_out_rx.recv(), if session.outbox.len() < OUTBOX_SOFT_LIMIT => {
-                session.queue_raw_zmodem(&bytes);
+                if let Ok(abort_bytes) = zmodem_abort_rx.try_recv() {
+                    while zmodem_out_rx.try_recv().is_ok() {}
+                    session.queue_raw_zmodem(&abort_bytes);
+                } else {
+                    session.queue_raw_zmodem(&bytes);
+                }
             }
             done = wait_zmodem_done(&mut zmodem_done) => {
                 zmodem_done = None;
@@ -357,6 +388,16 @@ where
                     if !session.emit_visible(&leftover) {
                         break;
                     }
+                }
+            }
+            _ = zmodem_tick.tick(), if session.zmodem.needs_timeout_tick() => {
+                let returned = session.zmodem.check_timeout();
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    session.out.zmodem_event(ev);
+                }
+                if !session.emit_visible(&returned) {
+                    session.zmodem.shutdown();
+                    break;
                 }
             }
             written = writer.write(&session.outbox), if !session.outbox.is_empty() => {
@@ -425,11 +466,16 @@ where
                         }
                     }
                     Some(BackendCommand::Zmodem(cmd)) => {
-                        if let Some(rx) = session.zmodem.handle_command(cmd) {
+                        let action = session.zmodem.handle_command(cmd);
+                        if let Some(rx) = action.worker {
                             zmodem_done = Some(rx);
                         }
                         while let Ok(ev) = zmodem_ev_rx.try_recv() {
                             session.out.zmodem_event(ev);
+                        }
+                        if !session.emit_visible(&action.pass_through) {
+                            session.zmodem.shutdown();
+                            break;
                         }
                     }
                     Some(other) => session.on_command(other),

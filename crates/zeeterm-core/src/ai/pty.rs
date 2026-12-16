@@ -380,6 +380,11 @@ impl TerminalState {
             .store(busy, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// 此刻是否有 AI 命令正在这个终端里执行。
+    pub fn is_ai_running(&self) -> bool {
+        self.ai_running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// 原子地检查并抢占这个终端：能就地执行就占位并返回 `Ok`，否则返回原因。
     ///
     /// 检查和占位必须一次做完。分成"先 [`TerminalState::placement`] 检查、后

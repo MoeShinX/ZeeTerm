@@ -6,6 +6,7 @@ struct Fixture {
     session: Session,
     events: std::sync::mpsc::Receiver<SessionEvent>,
     _zmodem_out: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    _zmodem_abort: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     _zmodem_ev: tokio::sync::mpsc::UnboundedReceiver<ZmodemBridgeEvent>,
 }
 
@@ -13,6 +14,7 @@ fn fixture() -> Fixture {
     let options = TelnetOptions::default();
     let (events, event_rx) = std::sync::mpsc::channel();
     let (zmodem_out_tx, zmodem_out_rx) = tokio::sync::mpsc::channel(32);
+    let (zmodem_abort_tx, zmodem_abort_rx) = tokio::sync::mpsc::unbounded_channel();
     let (zmodem_ev_tx, zmodem_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (negotiator, initial) = Negotiator::new(NegotiatorConfig {
         naws: options.naws,
@@ -38,6 +40,7 @@ fn fixture() -> Fixture {
                 ..Default::default()
             },
             zmodem_out_tx,
+            zmodem_abort_tx,
             zmodem_ev_tx,
         ),
         outbox: initial,
@@ -49,6 +52,7 @@ fn fixture() -> Fixture {
         session,
         events: event_rx,
         _zmodem_out: zmodem_out_rx,
+        _zmodem_abort: zmodem_abort_rx,
         _zmodem_ev: zmodem_ev_rx,
     }
 }
