@@ -1265,10 +1265,21 @@ impl Pane {
         self.flush_replies();
         if let Some(dir) = self.driver.take_zmodem_offer() {
             self.zmodem_pending_offer = Some(dir);
-            self.zmodem_phase = Some(zmodem_ops::PaneZmodem::Picking(dir));
             changed = true;
         }
-        if let Some(progress) = self.driver.zmodem_progress().cloned() {
+        if self.driver.take_zmodem_offer_dismissed() {
+            self.zmodem_pending_offer = None;
+            if matches!(self.zmodem_phase, Some(zmodem_ops::PaneZmodem::Prompting { .. })) {
+                self.zmodem_phase = None;
+            }
+            changed = true;
+        }
+        if let Some(progress) = self.driver.zmodem_progress().cloned()
+            && !matches!(
+                self.zmodem_phase,
+                Some(zmodem_ops::PaneZmodem::Cancelling(_))
+            )
+        {
             let next = zmodem_ops::PaneZmodem::Transferring(progress);
             if self.zmodem_phase.as_ref() != Some(&next) {
                 self.zmodem_phase = Some(next);
@@ -1440,7 +1451,12 @@ impl Pane {
         if bytes.is_empty() {
             return WriteOutcome::Rejected(RejectReason::Empty);
         }
-        if self.state != PaneState::Live || self.zmodem_phase.is_some() {
+        if self.state != PaneState::Live
+            || self
+                .zmodem_phase
+                .as_ref()
+                .is_some_and(zmodem_ops::PaneZmodem::is_capturing)
+        {
             return WriteOutcome::Rejected(RejectReason::NotLive);
         }
         // 锁屏（V2-U26）：键盘、粘贴、快捷命令、撰写栏、广播都从这里出去，锁着时一律丢掉。
@@ -2369,7 +2385,7 @@ impl TerminalWorkspace {
                     let sessions = this.poll_sessions();
                     // 远端程序（Codex、vim、tmux）用 OSC 52 请求写剪贴板：每拍都处理，后台标签也一样。
                     this.flush_remote_clipboard(cx);
-                    // ZMODEM 传输邀请与结束通知：同样每拍处理，后台标签也弹窗/通知。
+                    // ZMODEM 传输邀请卡片（后台标签延迟到前台再提示）与结束通知。
                     this.flush_zmodem(cx);
                     // 断线自动重连的节拍：开始新一轮、到点发起、刷新遮罩倒计时（V2-U44）。
                     let auto =
@@ -6137,7 +6153,10 @@ impl TerminalWorkspace {
                     .when(
                         show_latency
                             && pane.state == PaneState::Live
-                            && pane.zmodem_phase.is_none(),
+                            && !pane
+                                .zmodem_phase
+                                .as_ref()
+                                .is_some_and(zmodem_ops::PaneZmodem::is_visible),
                         |d| {
                             d.children(latency_badge(
                                 index,
