@@ -47,9 +47,13 @@ const CHUNK_SIZE_DEFAULT: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZmodemBridgeEvent {
     /// 检测到远端发起邀请，请界面在窗格内显示确认卡片（不自动弹系统选择框）。
-    Offer { direction: ZmodemDirection },
+    Offer {
+        direction: ZmodemDirection,
+    },
     /// 邀请被忽略、超时或本会话禁用了 ZMODEM，请界面安静关闭提示卡片。
-    OfferDismissed { direction: ZmodemDirection },
+    OfferDismissed {
+        direction: ZmodemDirection,
+    },
     Progress(ZmodemProgress),
     Finished(ZmodemOutcome),
 }
@@ -220,11 +224,11 @@ impl ZmodemBridge {
                 self.detector.reset();
                 self.enter_cooldown(now);
                 let _ = self.abort_tx.send(CAN_ABORT.to_vec());
-                let _ = self
-                    .events_tx
-                    .send(ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
-                        direction,
-                    }));
+                let _ =
+                    self.events_tx
+                        .send(ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
+                            direction,
+                        }));
                 buffered_rx
             }
             _ => Vec::new(),
@@ -261,16 +265,12 @@ impl ZmodemBridge {
             return if self.is_capturing() {
                 FeedAction::Consumed
             } else {
-                FeedAction::Pass {
-                    bytes,
-                    offer: None,
-                }
+                FeedAction::Pass { bytes, offer: None }
             };
         }
 
         let now = Instant::now();
-        if matches!(self.state, State::Idle)
-            && (self.disabled_for_session || self.in_cooldown(now))
+        if matches!(self.state, State::Idle) && (self.disabled_for_session || self.in_cooldown(now))
         {
             // 本会话禁用或冷却期内：不检测、不吞字节，原样显示在终端里。
             return FeedAction::Pass {
@@ -454,7 +454,9 @@ impl ZmodemBridge {
                             buffered_rx,
                             ..
                         } => (remote_header, buffered_rx, true),
-                        State::Prompting { remote_header, .. } => (remote_header, Vec::new(), false),
+                        State::Prompting { remote_header, .. } => {
+                            (remote_header, Vec::new(), false)
+                        }
                         other => {
                             self.state = other;
                             return CommandAction {
@@ -1348,7 +1350,8 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                                     ZHeader::with_pos(FrameType::Zack, part.pos as u32)
                                         .encode_hex(),
                                 ) {
-                                    stream_err = Some((io.send_stop_outcome(direction, stop), false));
+                                    stream_err =
+                                        Some((io.send_stop_outcome(direction, stop), false));
                                     break;
                                 }
                             }
@@ -2435,16 +2438,15 @@ mod tests {
         );
         let action = bridge.handle_command(ZmodemCommand::Cancel);
         assert_eq!(action.pass_through, b"buffered while picker open");
-        assert_eq!(
-            abort_rx.recv().await.as_deref(),
-            Some(CAN_ABORT.as_slice())
-        );
+        assert_eq!(abort_rx.recv().await.as_deref(), Some(CAN_ABORT.as_slice()));
         let mut events = Vec::new();
         while let Ok(ev) = ev_rx.try_recv() {
             events.push(ev);
         }
-        assert!(events.contains(&ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
-            direction: ZmodemDirection::Send,
-        })));
+        assert!(
+            events.contains(&ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
+                direction: ZmodemDirection::Send,
+            }))
+        );
     }
 }

@@ -372,7 +372,8 @@ impl TerminalWorkspace {
                             pane.zmodem_phase = None;
                             pane.zmodem_pending_offer = None;
                         }
-                        PaneZmodem::Picking(dir) | PaneZmodem::Transferring(ZmodemProgress { direction: dir, .. }) => {
+                        PaneZmodem::Picking(dir)
+                        | PaneZmodem::Transferring(ZmodemProgress { direction: dir, .. }) => {
                             let dir = *dir;
                             pane.backend.zmodem_cancel(generation);
                             pane.zmodem_phase = Some(PaneZmodem::Cancelling(dir));
@@ -635,6 +636,71 @@ impl TerminalWorkspace {
                 .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// 调试构建截图用：在本地演示标签里切换 ZMODEM 浮层状态（release 不编进去）。
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_u74_zmodem(
+        &mut self,
+        stage: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match stage {
+            "open" => {
+                let pane = Pane::new(
+                    Size {
+                        cols: 100,
+                        rows: 30,
+                    },
+                    self.settings.scrollback,
+                    next_generation(),
+                );
+                let index = self.tabs.push(Tab::new("demo-shell".to_owned(), pane));
+                self.tabs.select(index);
+                if let Some(pane) = self.pane_mut() {
+                    pane.driver
+                        .pump_mut()
+                        .feed_local(b"demo@host:~$ sz release-notes.tar.gz checksums.sha256\r\n");
+                    pane.refresh();
+                }
+            }
+            "prompt_recv" => {
+                let pane = self.pane_mut().ok_or("当前没有活动终端窗格")?;
+                pane.zmodem_phase = Some(PaneZmodem::Prompting {
+                    direction: ZmodemDirection::Receive,
+                    deferred: false,
+                });
+            }
+            "progress" => {
+                let pane = self.pane_mut().ok_or("当前没有活动终端窗格")?;
+                pane.zmodem_phase = Some(PaneZmodem::Transferring(ZmodemProgress {
+                    direction: ZmodemDirection::Receive,
+                    file_name: "release-notes.tar.gz".to_owned(),
+                    file_index: 1,
+                    total_files: 2,
+                    transferred: 3_670_016,
+                    total_bytes: 5_242_880,
+                    speed_bps: 1_843_200,
+                }));
+            }
+            "done" => {
+                let pane = self.pane_mut().ok_or("当前没有活动终端窗格")?;
+                pane.zmodem_phase = None;
+                pane.driver
+                    .pump_mut()
+                    .feed_local(b"Transfer complete.\r\ndemo@host:~$ ");
+                pane.refresh();
+                let (level, text) = format_outcome_notice(&ZmodemOutcome::Succeeded {
+                    direction: ZmodemDirection::Receive,
+                    files: 2,
+                    bytes: 5_242_880,
+                });
+                self.status.announce(level, text);
+            }
+            other => return Err(format!("未知的 u74_zmodem 阶段：{other}")),
+        }
+        cx.notify();
+        Ok(())
     }
 }
 

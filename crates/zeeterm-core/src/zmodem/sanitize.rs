@@ -48,7 +48,10 @@ pub fn safe_filename(raw_name: &str) -> String {
 }
 
 /// 在 `dir` 里独占创建一个 `.zeeterm-part` 临时文件，返回 `(净化后的安全文件名, 临时文件路径, 文件句柄)`。
-pub fn create_part_file(dir: &Path, raw_name: &str) -> Result<(String, PathBuf, File), ZmodemError> {
+pub fn create_part_file(
+    dir: &Path,
+    raw_name: &str,
+) -> Result<(String, PathBuf, File), ZmodemError> {
     if !dir.is_dir() {
         return Err(ZmodemError::InvalidDirectory);
     }
@@ -280,10 +283,7 @@ mod tests {
             std::fs::read(dir.path().join("report.txt")).expect("orig"),
             b"existing-do-not-overwrite"
         );
-        assert_eq!(
-            std::fs::read(&final_path).expect("final"),
-            b"new-download"
-        );
+        assert_eq!(std::fs::read(&final_path).expect("final"), b"new-download");
     }
 
     #[test]
