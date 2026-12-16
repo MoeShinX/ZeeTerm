@@ -423,6 +423,9 @@ const DOCK_KNOWN: &[&str] = &[
     "sftp_dock",
     "overview",
     "ai_text",
+    "ai_type",
+    "ai_input_height",
+    "ai_open_window",
     "ai_send",
     "ai_wait_reply",
     "ai_assert",
@@ -532,6 +535,41 @@ pub(super) fn run_dock(
             let chat = active_ai(this, cx).ok_or("AI 面板还没打开过")?;
             let text = a.replace("\\n", "\n");
             chat.update(cx, |chat, cx| chat.set_input_text(&text, window, cx));
+        }
+        "ai_type" => {
+            let chat = active_ai(this, cx).ok_or("AI 面板还没打开过")?;
+            let text = a.replace("\\n", "\n");
+            chat.update(cx, |chat, cx| chat.type_input_text(&text, window, cx));
+        }
+        "ai_input_height" => {
+            let chat = active_ai(this, cx).ok_or("AI 面板还没打开过")?;
+            let px_val: f32 = a
+                .parse()
+                .map_err(|_| format!("ai_input_height 要数字，收到：{a}"))?;
+            chat.update(cx, |chat, cx| chat.set_input_height(px_val, cx));
+        }
+        "ai_open_window" => {
+            let text = a.replace("\\n", "\n");
+            let options = ::gpui::WindowOptions {
+                window_bounds: Some(::gpui::WindowBounds::centered(
+                    ::gpui::size(::gpui::px(920.0), ::gpui::px(640.0)),
+                    cx,
+                )),
+                focus: true,
+                ..crate::window_frame::app_options()
+            };
+            let _ = cx.open_window(options, move |win, cx| {
+                let view = cx.new(|cx| {
+                    let mut chat = crate::agent_chat::AgentChatDemo::new(win, cx);
+                    if !text.is_empty() {
+                        chat.type_input_text(&text, win, cx);
+                    }
+                    chat
+                });
+                win.set_window_title("AI 对话");
+                win.focus(&view.read(cx).input_focus_handle(cx), cx);
+                view
+            });
         }
         "ai_send" => {
             let chat = active_ai(this, cx).ok_or("AI 面板还没打开过")?;

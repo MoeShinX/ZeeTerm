@@ -284,11 +284,14 @@ impl AgentChatDemo {
         let (host_tx, host_rx) = std::sync::mpsc::channel();
         let agent = agent_setup::default_agent(db.as_ref());
 
+        // 不设 `auto_grow`：嵌入面板（可拖高度，默认 75px）和独立窗口（固定 72px）都由外层
+        // `.h(...)` 决定框高；`auto_grow(1, 4)` 会把内部文本元素的 `min_size.height` 顶到
+        // 4 行高，反过来撑破 75px / 72px 框盖住下方工具栏，同时把拖高后的显示行数锁死在 4 行。
+        // 保持默认 `PlainText`（`rows = 1`）时，文本框精确填满外层高度，超出即框内滚动。
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(t(ChatMsg::InputPlaceholder))
                 .submit_on_enter(true)
-                .auto_grow(1, 4)
         });
         let _input_events = cx.subscribe_in(&input, window, |this, _input, event, window, cx| {
             if let InputEvent::PressEnter { shift, .. } = event
