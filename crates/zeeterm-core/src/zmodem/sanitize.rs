@@ -15,18 +15,28 @@ use super::ZmodemError;
 
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 把远端文件名净化为单层安全文件名（不含任何目录分隔符）。
+/// 判断字符是否为 Unicode 双向控制字符（可用于欺骗扩展名展示，如 RLO U+202E）。
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// 把远端文件名净化为单层安全文件名（不含任何目录分隔符和双向控制字符）。
 pub fn safe_filename(raw_name: &str) -> String {
     let base = raw_name
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(raw_name)
         .trim();
-    let cleaned = sanitize_local_name(base);
+    let stripped: String = base.chars().filter(|&c| !is_bidi_control(c)).collect();
+    let cleaned = sanitize_local_name(stripped.trim());
     if cleaned.is_empty()
         || cleaned == "."
         || cleaned == ".."
-        || (cleaned == "_" && (base.is_empty() || base == "." || base == ".."))
+        || (cleaned == "_"
+            && (stripped.trim().is_empty() || stripped.trim() == "." || stripped.trim() == ".."))
     {
         "zmodem_file".to_owned()
     } else {
@@ -93,6 +103,13 @@ mod tests {
             assert_eq!(safe_filename("CON.txt"), "_CON.txt");
             assert_eq!(safe_filename("a<b>c:d?.txt"), "a_b_c_d_.txt");
         }
+        // Unicode 双向控制字符（如 RLO U+202E、LRI/PDI 等）必须剥离。
+        assert_eq!(safe_filename("photo\u{202e}gpj.exe"), "photogpj.exe");
+        assert_eq!(
+            safe_filename("\u{2066}doc\u{2069}\u{200e}\u{200f}\u{061c}.txt"),
+            "doc.txt"
+        );
+        assert_eq!(safe_filename("\u{202e}"), "zmodem_file");
     }
 
     #[test]

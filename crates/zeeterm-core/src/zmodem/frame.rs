@@ -34,6 +34,10 @@ pub const CAN_ABORT: [u8; 20] = [
 
 /// 子包上限（正常文件子包通常 <= 8 KiB，留足余量防畸形包撑爆内存）。
 const MAX_SUBPACKET_LEN: usize = 128 * 1024;
+/// 单个子包在流上允许消耗的原始字节上限（含 ZDLE 转义与未转义 XON/XOFF），防 XON 洪水无限拖延。
+const MAX_SUBPACKET_WIRE_LEN: usize = MAX_SUBPACKET_LEN * 2 + 128;
+/// 单个帧头在流上允许积压的原始字节上限（正常 BIN32 帧头最多 ~25 字节），防帧头内 XON 洪水。
+const MAX_HEADER_WIRE_LEN: usize = 256;
 /// 连续 5 个 CAN（ZDLE）触发中止。
 const CAN_ABORT_COUNT: usize = 5;
 
@@ -243,7 +247,8 @@ pub fn encode_zdle_byte(out: &mut Vec<u8>, byte: u8, prev: u8, esc_ctl: bool) {
     let must_escape = match byte {
         ZDLE | 0x10 | 0x90 | XON | 0x91 | XOFF | 0x93 => true,
         0x7f | 0xff if esc_ctl => true,
-        b'@' | 0xc0 => (prev & 0x7f) == b'\r',
+        // lrzsz 规则：紧跟在 `@`（含第 8 位置位 0xc0）之后的 CR（\r / 0x8d）必须转义。
+        b'\r' | 0x8d => esc_ctl || (prev & 0x7f) == b'@',
         b if esc_ctl && (b & 0x60) == 0 => true,
         _ => false,
     };
@@ -269,6 +274,7 @@ pub fn encode_subpacket(data: &[u8], end: SubpacketEnd, use_crc32: bool, esc_ctl
     }
     out.push(ZDLE);
     out.push(end.as_byte());
+    prev = end.as_byte();
 
     if use_crc32 {
         let mut crc = super::crc::crc32_update(0xFFFF_FFFF, data);
@@ -365,6 +371,25 @@ pub enum ReadSubpacketOutcome {
 #[derive(Default)]
 pub struct FrameReader {
     buf: VecDeque<u8>,
+    subpacket: Option<SubpacketState>,
+}
+
+struct SubpacketState {
+    data: Vec<u8>,
+    wire_bytes: usize,
+    phase: SubpacketPhase,
+}
+
+enum SubpacketPhase {
+    Data {
+        can_run: usize,
+    },
+    Crc {
+        end: SubpacketEnd,
+        crc_buf: [u8; 4],
+        crc_len: usize,
+        can_run: usize,
+    },
 }
 
 impl FrameReader {
@@ -376,7 +401,12 @@ impl FrameReader {
         self.buf.extend(bytes);
     }
 
+    pub fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+
     pub fn take_remaining(&mut self) -> Vec<u8> {
+        self.subpacket = None;
         self.buf.drain(..).collect()
     }
 
@@ -396,6 +426,7 @@ impl FrameReader {
 
     /// 尝试从缓冲头读出一个完整的 ZMODEM 帧头。
     pub fn try_read_header(&mut self) -> ReadHeaderOutcome {
+        self.subpacket = None;
         let slice = self.buf.make_contiguous();
         let mut i = 0usize;
         let mut can_run = 0usize;
@@ -425,8 +456,9 @@ impl FrameReader {
                 p += 1;
             }
             if p >= slice.len() {
-                // `*` 在末尾，保留从 `start` 开始的字节等下一批。
-                self.buf.drain(..start);
+                // `*` 在末尾，保留从 `start` 开始的字节等下一批（限制连续 `*` 数量防堆叠）。
+                let keep_start = slice.len().saturating_sub(2).max(start);
+                self.buf.drain(..keep_start);
                 return ReadHeaderOutcome::NeedMore;
             }
             if slice[p] != ZDLE {
@@ -478,6 +510,10 @@ impl FrameReader {
                 ZBIN => match decode_zdle_fixed::<7>(&slice[p + 1..]) {
                     ZdleFixed::NeedMore => {
                         self.buf.drain(..start);
+                        if self.buf.len() > MAX_HEADER_WIRE_LEN {
+                            self.buf.clear();
+                            return ReadHeaderOutcome::BadCrc;
+                        }
                         return ReadHeaderOutcome::NeedMore;
                     }
                     ZdleFixed::Abort(consumed) => {
@@ -504,6 +540,10 @@ impl FrameReader {
                 ZBIN32 => match decode_zdle_fixed::<9>(&slice[p + 1..]) {
                     ZdleFixed::NeedMore => {
                         self.buf.drain(..start);
+                        if self.buf.len() > MAX_HEADER_WIRE_LEN {
+                            self.buf.clear();
+                            return ReadHeaderOutcome::BadCrc;
+                        }
                         return ReadHeaderOutcome::NeedMore;
                     }
                     ZdleFixed::Abort(consumed) => {
@@ -549,113 +589,122 @@ impl FrameReader {
         ReadHeaderOutcome::NeedMore
     }
 
-    /// 尝试读取一个完整的数据/文件信息子包（含帧结束符与 CRC 校验）。
+    /// 增量读取一个完整的数据/文件信息子包（含帧结束符与 CRC 校验）。
+    ///
+    /// 每字节只扫描一次，未转义的 XON/XOFF 当场丢弃、不留缓冲，且原始字节总量与解码长度均有硬上限。
     pub fn try_read_subpacket(&mut self, use_crc32: bool) -> ReadSubpacketOutcome {
-        let slice = self.buf.make_contiguous();
-        let mut data = Vec::with_capacity(slice.len().min(8192));
-        let mut pos = 0usize;
+        let cap_hint = self.buf.len().min(8192);
+        let mut state = self.subpacket.take().unwrap_or_else(|| SubpacketState {
+            data: Vec::with_capacity(cap_hint),
+            wire_bytes: 0,
+            phase: SubpacketPhase::Data { can_run: 0 },
+        });
+        let crc_needed = if use_crc32 { 4 } else { 2 };
 
-        let end = loop {
-            if pos >= slice.len() {
-                return ReadSubpacketOutcome::NeedMore;
+        while let Some(b) = self.buf.pop_front() {
+            state.wire_bytes = state.wire_bytes.saturating_add(1);
+            if state.wire_bytes > MAX_SUBPACKET_WIRE_LEN {
+                return ReadSubpacketOutcome::BadCrc;
             }
-            let b = slice[pos];
-            pos += 1;
-            // 未转义的 XON/XOFF 在子包里按线路流控忽略。
+            // 未转义的 XON/XOFF 在子包里按线路流控直接丢弃，不留在缓冲里。
             if is_unquoted_flow_char(b) {
                 continue;
             }
-            if b != ZDLE {
-                if data.len() >= MAX_SUBPACKET_LEN {
-                    self.buf.drain(..pos);
-                    return ReadSubpacketOutcome::BadCrc;
-                }
-                data.push(b);
-                continue;
-            }
 
-            // ZDLE 之后：先看是不是连续 CAN 中止。
-            let mut can_count = 1usize;
-            while pos < slice.len() && slice[pos] == ZDLE {
-                can_count += 1;
-                pos += 1;
-                if can_count >= CAN_ABORT_COUNT {
-                    self.buf.drain(..pos);
-                    return ReadSubpacketOutcome::Abort;
-                }
-            }
-            // 跳掉 ZDLE 后面紧跟的裸 XON/XOFF（若还没看到转义字节）。
-            while pos < slice.len() && is_unquoted_flow_char(slice[pos]) {
-                pos += 1;
-            }
-            if pos >= slice.len() {
-                return ReadSubpacketOutcome::NeedMore;
-            }
-            let esc = slice[pos];
-            pos += 1;
-            if let Some(end) = SubpacketEnd::from_byte(esc) {
-                break end;
-            }
-            let decoded = match esc {
-                ZRUB0 => 0x7f,
-                ZRUB1 => 0xff,
-                other => other ^ 0x40,
-            };
-            if data.len() >= MAX_SUBPACKET_LEN {
-                self.buf.drain(..pos);
-                return ReadSubpacketOutcome::BadCrc;
-            }
-            data.push(decoded);
-        };
-
-        // 读取紧跟在 frameend 后面的 CRC（2 字节或 4 字节，ZDLE 编码）。
-        if use_crc32 {
-            match decode_zdle_fixed::<4>(&slice[pos..]) {
-                ZdleFixed::NeedMore => ReadSubpacketOutcome::NeedMore,
-                ZdleFixed::Abort(consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    ReadSubpacketOutcome::Abort
-                }
-                ZdleFixed::FrameEnd(consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    ReadSubpacketOutcome::BadCrc
-                }
-                ZdleFixed::Done(crc_bytes, consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    let got = u32::from_le_bytes(crc_bytes);
-                    let mut crc = super::crc::crc32_update(0xFFFF_FFFF, &data);
-                    crc = !super::crc::crc32_byte(crc, end.as_byte());
-                    if got == crc {
-                        ReadSubpacketOutcome::Subpacket { data, end }
+            match &mut state.phase {
+                SubpacketPhase::Data { can_run } => {
+                    if b == ZDLE {
+                        *can_run += 1;
+                        if *can_run >= CAN_ABORT_COUNT {
+                            return ReadSubpacketOutcome::Abort;
+                        }
+                        continue;
+                    }
+                    if *can_run > 0 {
+                        *can_run = 0;
+                        if let Some(end) = SubpacketEnd::from_byte(b) {
+                            state.phase = SubpacketPhase::Crc {
+                                end,
+                                crc_buf: [0; 4],
+                                crc_len: 0,
+                                can_run: 0,
+                            };
+                            continue;
+                        }
+                        let decoded = match b {
+                            ZRUB0 => 0x7f,
+                            ZRUB1 => 0xff,
+                            other => other ^ 0x40,
+                        };
+                        if state.data.len() >= MAX_SUBPACKET_LEN {
+                            return ReadSubpacketOutcome::BadCrc;
+                        }
+                        state.data.push(decoded);
                     } else {
-                        ReadSubpacketOutcome::BadCrc
+                        if state.data.len() >= MAX_SUBPACKET_LEN {
+                            return ReadSubpacketOutcome::BadCrc;
+                        }
+                        state.data.push(b);
                     }
                 }
-            }
-        } else {
-            match decode_zdle_fixed::<2>(&slice[pos..]) {
-                ZdleFixed::NeedMore => ReadSubpacketOutcome::NeedMore,
-                ZdleFixed::Abort(consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    ReadSubpacketOutcome::Abort
-                }
-                ZdleFixed::FrameEnd(consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    ReadSubpacketOutcome::BadCrc
-                }
-                ZdleFixed::Done(crc_bytes, consumed) => {
-                    self.buf.drain(..pos + consumed);
-                    let got = u16::from_be_bytes(crc_bytes);
-                    let mut crc = crc16(&data);
-                    crc = super::crc::crc16_byte(crc, end.as_byte());
-                    if got == crc {
-                        ReadSubpacketOutcome::Subpacket { data, end }
+                SubpacketPhase::Crc {
+                    end,
+                    crc_buf,
+                    crc_len,
+                    can_run,
+                } => {
+                    if b == ZDLE {
+                        *can_run += 1;
+                        if *can_run >= CAN_ABORT_COUNT {
+                            return ReadSubpacketOutcome::Abort;
+                        }
+                        continue;
+                    }
+                    let decoded = if *can_run > 0 {
+                        *can_run = 0;
+                        if SubpacketEnd::from_byte(b).is_some() {
+                            return ReadSubpacketOutcome::BadCrc;
+                        }
+                        match b {
+                            ZRUB0 => 0x7f,
+                            ZRUB1 => 0xff,
+                            other => other ^ 0x40,
+                        }
                     } else {
-                        ReadSubpacketOutcome::BadCrc
+                        b
+                    };
+                    crc_buf[*crc_len] = decoded;
+                    *crc_len += 1;
+                    if *crc_len == crc_needed {
+                        let end = *end;
+                        let crc_bytes = *crc_buf;
+                        let data = state.data;
+                        if use_crc32 {
+                            let got = u32::from_le_bytes(crc_bytes);
+                            let mut crc = super::crc::crc32_update(0xFFFF_FFFF, &data);
+                            crc = !super::crc::crc32_byte(crc, end.as_byte());
+                            return if got == crc {
+                                ReadSubpacketOutcome::Subpacket { data, end }
+                            } else {
+                                ReadSubpacketOutcome::BadCrc
+                            };
+                        } else {
+                            let got = u16::from_be_bytes([crc_bytes[0], crc_bytes[1]]);
+                            let mut crc = crc16(&data);
+                            crc = super::crc::crc16_byte(crc, end.as_byte());
+                            return if got == crc {
+                                ReadSubpacketOutcome::Subpacket { data, end }
+                            } else {
+                                ReadSubpacketOutcome::BadCrc
+                            };
+                        }
                     }
                 }
             }
         }
+
+        self.subpacket = Some(state);
+        ReadSubpacketOutcome::NeedMore
     }
 }
 
@@ -843,5 +892,62 @@ mod tests {
         let minimal = parse_zfile_info(b"onlyname\0");
         assert_eq!(minimal.name, "onlyname");
         assert_eq!(minimal.size, None);
+    }
+
+    #[test]
+    fn encode_zdle_escapes_cr_after_at_not_at_after_cr() {
+        // `@` 后的 CR（\r 和 0x8d）必须转义。
+        let mut out = Vec::new();
+        encode_zdle_byte(&mut out, b'\r', b'@', false);
+        assert_eq!(out, vec![ZDLE, b'\r' ^ 0x40]);
+
+        out.clear();
+        encode_zdle_byte(&mut out, 0x8d, 0xc0, false);
+        assert_eq!(out, vec![ZDLE, 0x8d ^ 0x40]);
+
+        // CR 后的 `@` 在 esc_ctl=false 时不应转义。
+        out.clear();
+        encode_zdle_byte(&mut out, b'@', b'\r', false);
+        assert_eq!(out, vec![b'@']);
+
+        // 普通字符后的 CR 在 esc_ctl=false 时不应转义。
+        out.clear();
+        encode_zdle_byte(&mut out, b'\r', b'a', false);
+        assert_eq!(out, vec![b'\r']);
+    }
+
+    #[test]
+    fn xon_flood_in_subpacket_does_not_grow_buffer_and_hits_cap() {
+        let mut reader = FrameReader::new();
+        let xon_chunk = vec![XON; 4096];
+        let mut rejected = false;
+        for _ in 0..100 {
+            reader.push(&xon_chunk);
+            match reader.try_read_subpacket(true) {
+                ReadSubpacketOutcome::NeedMore => {
+                    assert_eq!(
+                        reader.buf_len(),
+                        0,
+                        "未转义 XON 应被增量消费，不能堆积在缓冲里"
+                    );
+                }
+                ReadSubpacketOutcome::BadCrc => {
+                    rejected = true;
+                    break;
+                }
+                other => panic!("意外结果：{other:?}"),
+            }
+        }
+        assert!(rejected, "持续 XON 洪水必须触发上限并报错");
+    }
+
+    #[test]
+    fn xon_flood_in_header_is_bounded() {
+        let mut reader = FrameReader::new();
+        reader.push(&[ZPAD, ZDLE, ZBIN32]);
+        let xon_chunk = vec![XON; 512];
+        reader.push(&xon_chunk);
+        assert_eq!(reader.try_read_header(), ReadHeaderOutcome::BadCrc);
+        assert_eq!(reader.buf_len(), 0);
     }
 }

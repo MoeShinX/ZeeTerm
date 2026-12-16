@@ -164,7 +164,7 @@ fn read_loop(
             Ok(ReadOutcome::Data(0)) => {}
             Ok(ReadOutcome::Data(count)) => {
                 let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
-                let action = bridge.feed_rx(&buffer[..count]);
+                let action = bridge.feed_rx(buffer[..count].to_vec());
                 drop(bridge);
                 if let FeedAction::Pass { bytes, .. } = action
                     && !bytes.is_empty()

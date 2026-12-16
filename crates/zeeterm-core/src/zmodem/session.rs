@@ -115,13 +115,13 @@ impl ZmodemBridge {
     }
 
     /// 处理刚从远端收到的原始字节。
-    pub fn feed_rx(&mut self, bytes: &[u8]) -> FeedAction {
+    pub fn feed_rx(&mut self, bytes: Vec<u8>) -> FeedAction {
         if bytes.is_empty() {
             return if self.is_active() {
                 FeedAction::Consumed
             } else {
                 FeedAction::Pass {
-                    bytes: Vec::new(),
+                    bytes,
                     offer: None,
                 }
             };
@@ -162,7 +162,7 @@ impl ZmodemBridge {
                 ..
             } => {
                 // 等待用户选文件/目录时，如果远端发了连续 5 个 CAN，提前结束等待。
-                if contains_five_cans(bytes) {
+                if contains_five_cans(&bytes) {
                     let dir = *direction;
                     self.state = State::Idle;
                     self.detector.reset();
@@ -172,12 +172,12 @@ impl ZmodemBridge {
                     return FeedAction::Consumed;
                 }
                 if buffered_rx.len() + bytes.len() <= MAX_WAIT_BUFFER {
-                    buffered_rx.extend_from_slice(bytes);
+                    buffered_rx.extend_from_slice(&bytes);
                 }
                 FeedAction::Consumed
             }
             State::Transferring { rx_tx, .. } => {
-                let _ = rx_tx.send(bytes.to_vec());
+                let _ = rx_tx.send(bytes);
                 FeedAction::Consumed
             }
         }
@@ -1446,7 +1446,7 @@ mod tests {
 
         // 远端（sender）发出 ZRQINIT，接收端检测到 Offer(Receive)。
         let zrqinit = ZHeader::with_pos(FrameType::Zrqinit, 0).encode_hex();
-        let FeedAction::Pass { bytes, offer } = receiver_bridge.feed_rx(&zrqinit) else {
+        let FeedAction::Pass { bytes, offer } = receiver_bridge.feed_rx(zrqinit) else {
             panic!("should trigger receive offer");
         };
         assert!(bytes.is_empty());
@@ -1459,7 +1459,7 @@ mod tests {
 
         // 接收端会立刻发出 ZRINIT，用它触发发送端 Offer(Send)。
         let zrinit_wire = a_to_b_rx.recv().await.expect("zrinit");
-        let FeedAction::Pass { offer, .. } = sender_bridge.feed_rx(&zrinit_wire) else {
+        let FeedAction::Pass { offer, .. } = sender_bridge.feed_rx(zrinit_wire) else {
             panic!("should trigger send offer");
         };
         assert_eq!(offer, Some(ZmodemDirection::Send));
@@ -1475,16 +1475,16 @@ mod tests {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => panic!("transfer timed out"),
                 Some(bytes) = a_to_b_rx.recv() => {
-                    sender_bridge.feed_rx(&bytes);
+                    sender_bridge.feed_rx(bytes);
                 }
                 Some(bytes) = b_to_a_rx.recv() => {
                     if bytes == b"OO" {
                         // 模拟发送端（远端 sz）发出 "OO" 后紧接着在同一包/下一刻打出的 shell 提示符。
                         let mut combined = bytes;
                         combined.extend_from_slice(b"user@host:~$ ");
-                        receiver_bridge.feed_rx(&combined);
+                        receiver_bridge.feed_rx(combined);
                     } else {
-                        receiver_bridge.feed_rx(&bytes);
+                        receiver_bridge.feed_rx(bytes);
                     }
                 }
                 Ok(done) = &mut send_done, if send_result.is_none() => {
@@ -1544,7 +1544,7 @@ mod tests {
         let mut bridge = ZmodemBridge::new(ZmodemConfig::default(), out_tx, ev_tx);
 
         let zrinit = ZHeader::zrinit(CANFDX | CANFC32, 0).encode_hex();
-        let _ = bridge.feed_rx(&zrinit);
+        let _ = bridge.feed_rx(zrinit);
         assert!(bridge.is_active());
 
         bridge.cancel();
