@@ -28,6 +28,17 @@ SELECT
     models, overrides, openai_options, preset_id, created_at, updated_at
 FROM ai_endpoints;
 
+-- 把旧表的自增计数带过去：只按现存最大 id 算的话，删掉过的接口编号会被新接口复用。
+-- 旧表从没插过行时 sqlite_sequence 里没有它，这两句什么都不做。
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'ai_endpoints_new', seq FROM sqlite_sequence
+WHERE name = 'ai_endpoints'
+  AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'ai_endpoints_new');
+UPDATE sqlite_sequence
+SET seq = MAX(seq, (SELECT seq FROM sqlite_sequence WHERE name = 'ai_endpoints'))
+WHERE name = 'ai_endpoints_new'
+  AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'ai_endpoints');
+
 DROP TABLE ai_endpoints;
 ALTER TABLE ai_endpoints_new RENAME TO ai_endpoints;
 
