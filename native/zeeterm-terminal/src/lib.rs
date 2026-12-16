@@ -320,6 +320,9 @@ pub struct TerminalModel {
     osc_guard: OscGuard,
     marks: VecDeque<ShellEvent>,
     dropped_marks: u64,
+    /// 由 OSC 133 / 633 推断的命令运行状态：`None` 表示尚未收到过 133/633 标记（未知），
+    /// `Some(true)` 表示正在执行命令（收到 `C`），`Some(false)` 表示停在提示符（收到 `A`/`B`/`D`）。
+    command_running: Option<bool>,
     /// 累计喂进来的远端字节数（见 [`ShellEvent::stream_pos`]）。
     stream_pos: u64,
     /// 每一行的绝对行号和第一次收到输出的时间（左侧行号 / 时间戳栏用），见 `rowlog`。
@@ -392,6 +395,7 @@ impl TerminalModel {
             osc_guard: OscGuard::new(),
             marks: VecDeque::new(),
             dropped_marks: 0,
+            command_running: None,
             stream_pos: 0,
             rowlog: RowLog::default(),
             main_history: 0,
@@ -595,6 +599,13 @@ impl TerminalModel {
                     col: self.term.grid().cursor.point.column.0,
                     alt_screen: self.alt_screen(),
                 };
+                match mark.kind {
+                    ShellMarkKind::CommandStart => self.command_running = Some(true),
+                    ShellMarkKind::CommandEnd { .. }
+                    | ShellMarkKind::PromptStart
+                    | ShellMarkKind::PromptEnd => self.command_running = Some(false),
+                    ShellMarkKind::CommandLine(_) | ShellMarkKind::Cwd { .. } => {}
+                }
                 if self.marks.len() >= MAX_PENDING_MARKS {
                     self.marks.pop_front();
                     self.dropped_marks += 1;
@@ -837,6 +848,11 @@ impl TerminalModel {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// 由 OSC 133 / 633 推断的命令运行状态（`None` = 远端无 shell 集成，未知）。
+    pub fn command_running(&self) -> Option<bool> {
+        self.command_running
+    }
+
     /// DECSET 1007：备用屏且远端没开鼠标上报时，是否允许把滚轮换成上 / 下方向键（默认开）。
     pub fn alternate_scroll(&self) -> bool {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
@@ -926,6 +942,7 @@ impl TerminalModel {
         self.osc.reset();
         self.osc_guard.reset();
         self.marks.clear();
+        self.command_running = None;
         let _ = self.take_replies();
         // 旧会话请求写剪贴板、还没被取走的文字同样作废。
         let _ = self.take_clipboard();
@@ -3189,5 +3206,32 @@ mod tests {
             }
             stats("只有 Alacritty 重排", &samples);
         }
+    }
+
+    #[test]
+    fn command_running_tracks_osc_133_lifecycle_and_resets_for_new_session() {
+        let mut term = model(24, 80, 100);
+        // 没收到任何 133/633 标记前是未知（None），OSC 7 目录标记也不改变它。
+        assert_eq!(term.command_running(), None);
+        term.feed(b"\x1b]7;file:///tmp\x07$ ");
+        assert_eq!(term.command_running(), None);
+
+        // 提示符开始 / 结束 -> 空闲。
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(term.command_running(), Some(false));
+
+        // 命令开始 -> 运行中。
+        term.feed(b"sleep 10\r\n\x1b]133;C\x07");
+        assert_eq!(term.command_running(), Some(true));
+
+        // 命令结束（含退出码）-> 空闲。
+        term.feed(b"\x1b]133;D;0\x07");
+        assert_eq!(term.command_running(), Some(false));
+
+        // OSC 633 同样生效；重连复位后回到未知。
+        term.feed(b"\x1b]633;C\x07");
+        assert_eq!(term.command_running(), Some(true));
+        term.reset_for_new_session();
+        assert_eq!(term.command_running(), None);
     }
 }
