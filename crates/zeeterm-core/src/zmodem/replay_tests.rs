@@ -14,15 +14,14 @@ use super::{
     ZmodemError, ZmodemOutcome,
 };
 
-fn test_bridge(
-    config: ZmodemConfig,
-    out_cap: usize,
-) -> (
+type TestBridgeParts = (
     ZmodemBridge,
     tokio_mpsc::Receiver<Vec<u8>>,
     tokio_mpsc::UnboundedReceiver<Vec<u8>>,
     tokio_mpsc::UnboundedReceiver<ZmodemBridgeEvent>,
-) {
+);
+
+fn test_bridge(config: ZmodemConfig, out_cap: usize) -> TestBridgeParts {
     let (out_tx, out_rx) = tokio_mpsc::channel(out_cap);
     let (abort_tx, abort_rx) = tokio_mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = tokio_mpsc::unbounded_channel();
