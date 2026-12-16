@@ -115,6 +115,7 @@ fn assistant_content(message: &AssistantMessage) -> Vec<Value> {
             ReasoningBlock::Redacted { data } => {
                 blocks.push(json!({"type": "redacted_thinking", "data": data}))
             }
+            ReasoningBlock::ResponsesItem { .. } => {}
         }
     }
     // 接口不接受空文本块。
