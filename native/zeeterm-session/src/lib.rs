@@ -544,6 +544,10 @@ impl<F: ByteFilter> SessionPump<F> {
         self.model.alt_screen()
     }
 
+    pub fn command_running(&self) -> Option<bool> {
+        self.model.command_running()
+    }
+
     pub fn alternate_scroll(&self) -> bool {
         self.model.alternate_scroll()
     }
