@@ -14,8 +14,8 @@ use zeeterm_core::sftp::transfer::backend::{
     SftpChannelProvider, SftpEndpoints, TransferChannelProvider,
 };
 use zeeterm_core::sftp::transfer::{
-    ConflictAction, ConflictResolver, Direction, ProgressReport, TransferEngine, TransferId,
-    TransferJob, TransferState,
+    ConflictAction, ConflictBatch, ConflictResolver, Direction, ProgressReport, TransferEngine,
+    TransferId, TransferJob, TransferState,
 };
 
 use super::engine::{
@@ -85,6 +85,54 @@ pub(super) struct BatchUploadOutcome {
     pub(super) batch_id: u64,
 }
 
+/// 一个上传任务：文件（`recursive = false`）或整个目录，落在 `remote_dir` 下、沿用本地名字。
+/// 所有上传入口（菜单、拖放、本地栏「上传到远端」、脚本）都从这里造任务，规则只有一份。
+fn upload_job(local: &str, remote_dir: &str, recursive: bool) -> Result<TransferJob, String> {
+    if remote_dir.is_empty() {
+        return Err(t(SftpMsg::RemoteDirNotReady).to_owned());
+    }
+    let target = if recursive {
+        upload_dir_target(remote_dir, local)?
+    } else {
+        upload_target(remote_dir, local)?
+    };
+    Ok(TransferJob {
+        direction: Direction::Upload,
+        source: local.to_owned(),
+        target,
+        recursive,
+        peer: None,
+    })
+}
+
+/// 把任务交给引擎并造出它在队列里的那一行。`submit` 内部 `tokio::spawn`，所以要套 runtime 上下文；
+/// 带 `batch` 时任务属于那个批次（「全部覆盖 / 跳过」只在批次内生效）。
+fn submit_row(
+    engine: &TransferEngine,
+    runtime: &tokio::runtime::Runtime,
+    job: TransferJob,
+    name: String,
+    batch: Option<&Arc<ConflictBatch>>,
+) -> TransferRow {
+    let direction = job.direction;
+    let (source, target) = (job.source.clone(), job.target.clone());
+    let id = {
+        let _guard = runtime.enter();
+        match batch {
+            Some(batch) => engine.submit_in_batch(job, batch),
+            None => engine.submit(job),
+        }
+    };
+    TransferRow::new(
+        id,
+        name,
+        direction,
+        batch.map(|batch| batch.id()),
+        source,
+        target,
+    )
+}
+
 /// 遍历一组本地路径 → 按文件 / 目录分类 → 排进同一个批次 → 汇总已排任务与第一条错误。
 /// 拖放和远端右键「上传」菜单共用这一份逻辑。
 pub(super) fn submit_local_uploads(
@@ -95,56 +143,25 @@ pub(super) fn submit_local_uploads(
     missing_prefix: SftpMsg,
 ) -> BatchUploadOutcome {
     let batch = engine.new_batch();
+    #[cfg(test)]
     let batch_id = batch.id();
     let mut started = Vec::new();
     let mut first_error = None;
     for path in paths {
         let local = path.display().to_string();
         let job = match classify_dropped_path(path) {
-            DropKind::File => {
-                if remote_dir.is_empty() {
-                    Err(t(SftpMsg::RemoteDirNotReady).to_owned())
-                } else {
-                    upload_target(remote_dir, &local).map(|target| TransferJob {
-                        direction: Direction::Upload,
-                        source: local.clone(),
-                        target,
-                        recursive: false,
-                        peer: None,
-                    })
-                }
-            }
-            DropKind::Dir => {
-                if remote_dir.is_empty() {
-                    Err(t(SftpMsg::RemoteDirNotReady).to_owned())
-                } else {
-                    upload_dir_target(remote_dir, &local).map(|target| TransferJob {
-                        direction: Direction::Upload,
-                        source: local.clone(),
-                        target,
-                        recursive: true,
-                        peer: None,
-                    })
-                }
-            }
+            DropKind::File => upload_job(&local, remote_dir, false),
+            DropKind::Dir => upload_job(&local, remote_dir, true),
             DropKind::Missing => Err(format!("{}{local}", t(missing_prefix))),
         };
         match job {
-            Ok(job) => {
-                let (source, target) = (job.source.clone(), job.target.clone());
-                let id = {
-                    let _guard = runtime.enter();
-                    engine.submit_in_batch(job, &batch)
-                };
-                started.push(TransferRow::new(
-                    id,
-                    local_file_name(&local),
-                    Direction::Upload,
-                    Some(batch_id),
-                    source,
-                    target,
-                ));
-            }
+            Ok(job) => started.push(submit_row(
+                engine,
+                runtime,
+                job,
+                local_file_name(&local),
+                Some(&batch),
+            )),
             Err(err) => {
                 first_error.get_or_insert(err);
             }
@@ -591,20 +608,8 @@ impl SftpDemo {
                 t(SftpMsg::TransferLocalFileMissingPrefix)
             ));
         }
-        if remote_dir.is_empty() {
-            return Err(t(SftpMsg::RemoteDirNotReady).to_owned());
-        }
-        let target = upload_target(remote_dir, local)?;
-        self.submit_job(
-            TransferJob {
-                direction: Direction::Upload,
-                source: local.to_owned(),
-                target,
-                recursive: false,
-                peer: None,
-            },
-            local_file_name(local),
-        )
+        let job = upload_job(local, remote_dir, false)?;
+        self.submit_job(job, local_file_name(local))
     }
 
     /// 排一个整目录上传：本地目录 → 远端 `cwd/<本地目录名>`，整棵本地树由引擎展开。
@@ -629,20 +634,8 @@ impl SftpDemo {
                 t(SftpMsg::TransferLocalDirMissingPrefix)
             ));
         }
-        if remote_dir.is_empty() {
-            return Err(t(SftpMsg::RemoteDirNotReady).to_owned());
-        }
-        let target = upload_dir_target(remote_dir, local)?;
-        self.submit_job(
-            TransferJob {
-                direction: Direction::Upload,
-                source: local.to_owned(),
-                target,
-                recursive: true,
-                peer: None,
-            },
-            local_file_name(local),
-        )
+        let job = upload_job(local, remote_dir, true)?;
+        self.submit_job(job, local_file_name(local))
     }
 
     /// 把这一次用户动作（一次上传 / 下载 / 拖放）提交的所有任务排进同一个新批次。
@@ -674,22 +667,12 @@ impl SftpDemo {
         );
         let runtime = runtime()?;
         let direction = job.direction;
-        let (source, target) = (job.source.clone(), job.target.clone());
-        let batch = self.batch_scope.clone();
-        let id = {
-            let _guard = runtime.enter();
-            match &batch {
-                Some(batch) => engine.submit_in_batch(job, batch),
-                None => engine.submit(job),
-            }
-        };
-        let mut row = TransferRow::new(
-            id,
+        let mut row = submit_row(
+            &engine,
+            runtime,
+            job,
             name.clone(),
-            direction,
-            batch.as_ref().map(|batch| batch.id()),
-            source,
-            target,
+            self.batch_scope.as_ref(),
         );
         row.peer = peer_ref;
         self.transfers.push(row);
