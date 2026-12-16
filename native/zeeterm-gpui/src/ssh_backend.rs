@@ -2314,6 +2314,7 @@ mod tests {
     #[test]
     fn ai_running_terminal_disables_zmodem_detection() {
         let Harness {
+            backend: _backend,
             io,
             mut source,
             mut commands,
@@ -2321,7 +2322,6 @@ mod tests {
             events_tx,
             events_rx,
             shell_tx,
-            ..
         } = harness(WriteMode::Ok, 8);
         let state = TerminalState::new();
         state.set_busy(true);
