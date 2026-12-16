@@ -52,12 +52,27 @@ pub fn new_marker() -> String {
     format!("__ZEETERM_{hex}__")
 }
 
-/// 写命令前先清掉输了一半的输入。
+/// 写命令前先清掉输了一半的输入（按远端 shell 区分，AI 助手和文件面板「在终端中打开」共用）。
+///
+/// - POSIX / fish / 未知 shell：Ctrl+K 删到行尾、Ctrl+U 删到行首（`\x0b\x15`），bash/zsh 下可用 Ctrl+Y 找回；
+/// - PowerShell / cmd：Esc（`\x1b`），PSReadLine 和 cmd 都会清空当前输入行。
+///
+/// AI 助手只在已确认的 POSIX shell 上就地执行，调 [`build_clear_prefix`]（即传
+/// [`InteractiveShell::Posix`](crate::ai::shell_kind::InteractiveShell::Posix)）时行为不变。
+pub fn clear_input_prefix(shell: crate::ai::shell_kind::InteractiveShell) -> &'static str {
+    use crate::ai::shell_kind::InteractiveShell;
+    match shell {
+        InteractiveShell::Posix | InteractiveShell::Fish | InteractiveShell::Unknown => "\x0b\x15",
+        InteractiveShell::PowerShell | InteractiveShell::Cmd => "\x1b",
+    }
+}
+
+/// 写命令前先清掉输了一半的输入（POSIX 专用便捷入口，转调 [`clear_input_prefix`]）。
 ///
 /// Ctrl+K 删到行尾、Ctrl+U 删到行首（POSIX 终端默认绑定）。Netcatty 的
 /// `buildPendingInputClearPrefix` 同款做法。
 pub fn build_clear_prefix() -> &'static str {
-    "\x0b\x15"
+    clear_input_prefix(crate::ai::shell_kind::InteractiveShell::Posix)
 }
 
 /// 单个参数包成 POSIX 单引号串（`'` 用 `'\''` 转义）。
@@ -779,5 +794,20 @@ mod tests {
         state.set_busy(false);
         state.feed(b"$ ");
         assert!(state.placement().is_ok());
+    }
+
+    #[test]
+    fn clear_input_prefix_handles_posix_fish_unknown_and_windows_shells() {
+        use crate::ai::shell_kind::InteractiveShell;
+        assert_eq!(clear_input_prefix(InteractiveShell::Posix), "\x0b\x15");
+        assert_eq!(clear_input_prefix(InteractiveShell::Fish), "\x0b\x15");
+        assert_eq!(clear_input_prefix(InteractiveShell::Unknown), "\x0b\x15");
+        assert_eq!(clear_input_prefix(InteractiveShell::PowerShell), "\x1b");
+        assert_eq!(clear_input_prefix(InteractiveShell::Cmd), "\x1b");
+        assert_eq!(
+            build_clear_prefix(),
+            clear_input_prefix(InteractiveShell::Posix),
+            "AI 助手沿用的 POSIX 清行前缀与共用函数一致"
+        );
     }
 }
