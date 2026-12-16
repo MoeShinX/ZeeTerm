@@ -54,16 +54,18 @@ impl ZmodemDetector {
         self.candidate.clear();
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> DetectOutcome {
+    pub fn feed(&mut self, bytes: Vec<u8>) -> DetectOutcome {
         if bytes.is_empty() {
-            return DetectOutcome::Pass(Vec::new());
+            return DetectOutcome::Pass(bytes);
         }
 
-        // 快路径：没有正在进行的候选且整块没有 `0x18` (ZDLE)，直接透传。
+        // 快路径：没有正在进行的候选且整块没有 `0x18` (ZDLE)，直接转移所有权透传，零复制。
         if self.candidate.is_empty() && !bytes.contains(&ZDLE) {
-            self.trailing_stars = count_trailing_stars(bytes);
-            return DetectOutcome::Pass(bytes.to_vec());
+            self.trailing_stars = count_trailing_stars(&bytes);
+            return DetectOutcome::Pass(bytes);
         }
+
+        let bytes = bytes.as_slice();
 
         let mut pass_through = Vec::new();
         let mut idx = 0usize;
@@ -373,7 +375,7 @@ mod tests {
     fn detects_sz_zrqinit_and_rz_zrinit_and_preserves_trailing() {
         let mut det = ZmodemDetector::new();
         let sz_seq = b"rz\r**\x18B00000000000000\r\n\x11EXTRA";
-        match det.feed(sz_seq) {
+        match det.feed(sz_seq.to_vec()) {
             DetectOutcome::Triggered {
                 pass_through,
                 direction,
@@ -391,7 +393,7 @@ mod tests {
 
         let mut det = ZmodemDetector::new();
         let rz_seq = b"rz waiting to receive.**\x18B0100000023be50\r\n\x11";
-        match det.feed(rz_seq) {
+        match det.feed(rz_seq.to_vec()) {
             DetectOutcome::Triggered {
                 pass_through,
                 direction,
@@ -412,12 +414,15 @@ mod tests {
     fn normal_output_with_stars_is_never_delayed() {
         let mut det = ZmodemDetector::new();
         assert_eq!(
-            det.feed(b"hello *"),
+            det.feed(b"hello *".to_vec()),
             DetectOutcome::Pass(b"hello *".to_vec())
         );
         // 即使上一块末尾是 `**`，下一块从 `\x18B...` 开始仍能触发。
-        assert_eq!(det.feed(b"**"), DetectOutcome::Pass(b"**".to_vec()));
-        match det.feed(b"\x18B0100000023be50\r\n") {
+        assert_eq!(
+            det.feed(b"**".to_vec()),
+            DetectOutcome::Pass(b"**".to_vec())
+        );
+        match det.feed(b"\x18B0100000023be50\r\n".to_vec()) {
             DetectOutcome::Triggered { direction, .. } => {
                 assert_eq!(direction, ZmodemDirection::Send);
             }
@@ -429,10 +434,10 @@ mod tests {
     fn split_hex_header_across_chunks_triggers_cleanly() {
         let mut det = ZmodemDetector::new();
         assert_eq!(
-            det.feed(b"rz\r**\x18B0100"),
+            det.feed(b"rz\r**\x18B0100".to_vec()),
             DetectOutcome::Pass(b"rz\r".to_vec())
         );
-        match det.feed(b"000023be50\r\n") {
+        match det.feed(b"000023be50\r\n".to_vec()) {
             DetectOutcome::Triggered {
                 pass_through,
                 direction,
@@ -451,6 +456,19 @@ mod tests {
     fn invalid_crc_is_flushed_without_triggering() {
         let mut det = ZmodemDetector::new();
         let bad = b"text**\x18B0100000023ffffafter";
-        assert_eq!(det.feed(bad), DetectOutcome::Pass(bad.to_vec()));
+        assert_eq!(det.feed(bad.to_vec()), DetectOutcome::Pass(bad.to_vec()));
+    }
+
+    #[test]
+    fn idle_fast_path_transfers_ownership_without_copying() {
+        let mut det = ZmodemDetector::new();
+        let input = vec![b'a'; 4096];
+        let orig_ptr = input.as_ptr();
+        match det.feed(input) {
+            DetectOutcome::Pass(out) => {
+                assert_eq!(out.as_ptr(), orig_ptr, "空闲快路径应零复制直接返回原缓冲");
+            }
+            other => panic!("期望 Pass，实际：{other:?}"),
+        }
     }
 }

@@ -208,7 +208,7 @@ impl Session {
         if visible.is_empty() {
             return true;
         }
-        match self.zmodem.feed_rx(&visible) {
+        match self.zmodem.feed_rx(visible) {
             FeedAction::Consumed => true,
             FeedAction::Pass { bytes, .. } => self.emit_visible(&bytes),
         }

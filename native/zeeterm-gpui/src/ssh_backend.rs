@@ -1109,7 +1109,7 @@ async fn session_loop_with_gate<W: ShellIo, S: ShellSource>(
                 match event {
                     Some(ShellEvent::Data(bytes)) => {
                         let raw_len = bytes.len();
-                        match zmodem.feed_rx(&bytes) {
+                        match zmodem.feed_rx(bytes) {
                             FeedAction::Consumed => {
                                 if let Some(g) = gate {
                                     g.on_ack(raw_len);
