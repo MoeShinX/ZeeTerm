@@ -11,6 +11,8 @@ use crate::error::ErrorWithCode;
 pub mod crc;
 pub mod detector;
 pub mod frame;
+#[cfg(test)]
+mod replay_tests;
 pub mod sanitize;
 pub mod session;
 
