@@ -1277,7 +1277,7 @@ impl Msg for SftpMsg {
             Self::MenuNew => "New",
             Self::MenuUpload => "Upload",
             Self::MenuUploadFiles => "Files…",
-            Self::MenuUploadFolders => "Folder…",
+            Self::MenuUploadFolders => "Folders…",
             Self::MenuFolder => "Folder",
             Self::MenuFile => "File",
             Self::MenuPaste => "Paste",
