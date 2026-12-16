@@ -129,7 +129,7 @@ enum CoreErrorMsg {
     ZmodemExceededUnknownSizeLimit,
     ZmodemSizeMismatch,
     ZmodemTooManyRetries,
-    ZmodemTotalTimeout,
+    ZmodemIdleTimeout,
     ZmodemDisconnected,
     ZmodemWriteFailed,
     ZmodemRemoteFileError,
@@ -285,7 +285,7 @@ impl Msg for CoreErrorMsg {
                 "文件 {name} 传输结束时大小不符（声明 {expected} 字节，实际收到 {actual} 字节）"
             }
             Self::ZmodemTooManyRetries => "ZMODEM 重试或超时次数过多",
-            Self::ZmodemTotalTimeout => "ZMODEM 传输总耗时超过上限",
+            Self::ZmodemIdleTimeout => "ZMODEM 传输长时间无数据进展，已中止",
             Self::ZmodemDisconnected => "ZMODEM 传输期间会话已断开",
             Self::ZmodemWriteFailed => "无法向远端写入 ZMODEM 数据",
             Self::ZmodemRemoteFileError => "远端报告文件读写错误",
@@ -489,7 +489,7 @@ impl Msg for CoreErrorMsg {
                 "File {name} ended with a size mismatch (declared {expected} bytes, received {actual} bytes)"
             }
             Self::ZmodemTooManyRetries => "Too many ZMODEM retries or timeouts",
-            Self::ZmodemTotalTimeout => "ZMODEM transfer exceeded the total time limit",
+            Self::ZmodemIdleTimeout => "ZMODEM transfer timed out with no progress",
             Self::ZmodemDisconnected => "Session disconnected during ZMODEM transfer",
             Self::ZmodemWriteFailed => "Failed to write ZMODEM data to the remote session",
             Self::ZmodemRemoteFileError => "Remote reported a file I/O error",
@@ -621,7 +621,7 @@ fn message_for(code: &str) -> Option<CoreErrorMsg> {
         "zmodem.exceeded_unknown_size_limit" => CoreErrorMsg::ZmodemExceededUnknownSizeLimit,
         "zmodem.size_mismatch" => CoreErrorMsg::ZmodemSizeMismatch,
         "zmodem.too_many_retries" => CoreErrorMsg::ZmodemTooManyRetries,
-        "zmodem.total_timeout" => CoreErrorMsg::ZmodemTotalTimeout,
+        "zmodem.idle_timeout" => CoreErrorMsg::ZmodemIdleTimeout,
         "zmodem.disconnected" => CoreErrorMsg::ZmodemDisconnected,
         "zmodem.write_failed" => CoreErrorMsg::ZmodemWriteFailed,
         "zmodem.remote_file_error" => CoreErrorMsg::ZmodemRemoteFileError,
@@ -1731,7 +1731,7 @@ mod tests {
                 actual: 50,
             },
             ZmodemError::TooManyRetries,
-            ZmodemError::TotalTimeout,
+            ZmodemError::IdleTimeout,
             ZmodemError::Disconnected,
             ZmodemError::WriteFailed,
             ZmodemError::RemoteFileError,

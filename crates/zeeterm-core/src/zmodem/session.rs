@@ -659,7 +659,7 @@ impl ZmodemBridge {
                 cancel,
                 config,
                 reader: FrameReader::new(),
-                started_at: Instant::now(),
+                last_data_progress_at: Instant::now(),
                 last_progress_at: Instant::now() - PROGRESS_INTERVAL,
                 last_progress_bytes: 0,
             };
@@ -718,7 +718,7 @@ enum WorkerTask {
 enum SendStop {
     Cancelled,
     Timeout,
-    TotalTimeout,
+    IdleTimeout,
     Disconnected,
 }
 
@@ -730,7 +730,9 @@ struct WorkerIo {
     cancel: Arc<AtomicBool>,
     config: ZmodemConfig,
     reader: FrameReader,
-    started_at: Instant,
+    /// 最近一次出现真实数据进展的时间（有效写盘字节增加、对端确认/推进发送偏移或完成文件）。
+    /// 握手/重试/重复帧不刷新该时间，从而既不掐断串口长传输，也不会放宽握手与协商超时。
+    last_data_progress_at: Instant,
     last_progress_at: Instant,
     last_progress_bytes: u64,
 }
@@ -740,12 +742,16 @@ impl WorkerIo {
         self.cancel.load(Ordering::Acquire)
     }
 
-    fn remaining_total(&self) -> Option<Duration> {
-        let elapsed = self.started_at.elapsed();
-        if elapsed >= self.config.total_timeout {
+    fn mark_data_progress(&mut self) {
+        self.last_data_progress_at = Instant::now();
+    }
+
+    fn remaining_idle(&self) -> Option<Duration> {
+        let elapsed = self.last_data_progress_at.elapsed();
+        if elapsed >= self.config.idle_progress_timeout {
             None
         } else {
-            Some(self.config.total_timeout - elapsed)
+            Some(self.config.idle_progress_timeout - elapsed)
         }
     }
 
@@ -754,16 +760,16 @@ impl WorkerIo {
         if bytes.is_empty() {
             return Ok(());
         }
-        let Some(total_rem) = self.remaining_total() else {
-            return Err(SendStop::TotalTimeout);
+        let Some(idle_rem) = self.remaining_idle() else {
+            return Err(SendStop::IdleTimeout);
         };
-        let deadline = Instant::now() + self.config.header_timeout.min(total_rem);
+        let deadline = Instant::now() + self.config.header_timeout.min(idle_rem);
         loop {
             if self.is_cancelled() {
                 return Err(SendStop::Cancelled);
             }
-            if self.remaining_total().is_none() {
-                return Err(SendStop::TotalTimeout);
+            if self.remaining_idle().is_none() {
+                return Err(SendStop::IdleTimeout);
             }
             match self.out_tx.try_send(bytes) {
                 Ok(()) => return Ok(()),
@@ -774,8 +780,8 @@ impl WorkerIo {
                     bytes = returned;
                     let now = Instant::now();
                     if now >= deadline {
-                        return if self.remaining_total().is_none() {
-                            Err(SendStop::TotalTimeout)
+                        return if self.remaining_idle().is_none() {
+                            Err(SendStop::IdleTimeout)
                         } else {
                             Err(SendStop::Timeout)
                         };
@@ -793,11 +799,11 @@ impl WorkerIo {
                 self.send_abort();
                 ZmodemOutcome::Cancelled { direction }
             }
-            SendStop::TotalTimeout => {
+            SendStop::IdleTimeout => {
                 self.send_abort();
                 ZmodemOutcome::Failed {
                     direction,
-                    error: ZmodemError::TotalTimeout,
+                    error: ZmodemError::IdleTimeout,
                 }
             }
             SendStop::Timeout => {
@@ -829,17 +835,17 @@ impl WorkerIo {
     }
 
     fn read_header(&mut self, timeout: Duration) -> Result<(HeaderEncoding, ZHeader), ReadStop> {
-        let Some(total_rem) = self.remaining_total() else {
-            return Err(ReadStop::TotalTimeout);
+        let Some(idle_rem) = self.remaining_idle() else {
+            return Err(ReadStop::IdleTimeout);
         };
-        let effective = timeout.min(total_rem);
+        let effective = timeout.min(idle_rem);
         let deadline = Instant::now() + effective;
         loop {
             if self.is_cancelled() {
                 return Err(ReadStop::Cancelled);
             }
-            if self.remaining_total().is_none() {
-                return Err(ReadStop::TotalTimeout);
+            if self.remaining_idle().is_none() {
+                return Err(ReadStop::IdleTimeout);
             }
             self.drain_nonblocking();
             match self.reader.try_read_header() {
@@ -850,8 +856,8 @@ impl WorkerIo {
             }
             let now = Instant::now();
             if now >= deadline {
-                return if self.remaining_total().is_none() {
-                    Err(ReadStop::TotalTimeout)
+                return if self.remaining_idle().is_none() {
+                    Err(ReadStop::IdleTimeout)
                 } else {
                     Err(ReadStop::Timeout)
                 };
@@ -870,17 +876,17 @@ impl WorkerIo {
         use_crc32: bool,
         timeout: Duration,
     ) -> Result<(Vec<u8>, SubpacketEnd), ReadStop> {
-        let Some(total_rem) = self.remaining_total() else {
-            return Err(ReadStop::TotalTimeout);
+        let Some(idle_rem) = self.remaining_idle() else {
+            return Err(ReadStop::IdleTimeout);
         };
-        let effective = timeout.min(total_rem);
+        let effective = timeout.min(idle_rem);
         let deadline = Instant::now() + effective;
         loop {
             if self.is_cancelled() {
                 return Err(ReadStop::Cancelled);
             }
-            if self.remaining_total().is_none() {
-                return Err(ReadStop::TotalTimeout);
+            if self.remaining_idle().is_none() {
+                return Err(ReadStop::IdleTimeout);
             }
             self.drain_nonblocking();
             match self.reader.try_read_subpacket(use_crc32) {
@@ -891,8 +897,8 @@ impl WorkerIo {
             }
             let now = Instant::now();
             if now >= deadline {
-                return if self.remaining_total().is_none() {
-                    Err(ReadStop::TotalTimeout)
+                return if self.remaining_idle().is_none() {
+                    Err(ReadStop::IdleTimeout)
                 } else {
                     Err(ReadStop::Timeout)
                 };
@@ -939,7 +945,7 @@ enum ReadStop {
     RemoteAbort,
     BadCrc,
     Timeout,
-    TotalTimeout,
+    IdleTimeout,
     Disconnected,
 }
 
@@ -986,14 +992,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
         }
-        if io.remaining_total().is_none() {
+        if io.remaining_idle().is_none() {
             if let Some(part) = current.take() {
                 part.cleanup();
             }
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Failed {
                 direction,
-                error: ZmodemError::TotalTimeout,
+                error: ZmodemError::IdleTimeout,
             });
         }
 
@@ -1012,14 +1018,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 }
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
             }
-            Err(ReadStop::TotalTimeout) => {
+            Err(ReadStop::IdleTimeout) => {
                 if let Some(part) = current.take() {
                     part.cleanup();
                 }
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    error: ZmodemError::TotalTimeout,
+                    error: ZmodemError::IdleTimeout,
                 });
             }
             Err(ReadStop::BadCrc | ReadStop::Timeout) => {
@@ -1116,14 +1122,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                     }
-                    Err(ReadStop::TotalTimeout) => {
+                    Err(ReadStop::IdleTimeout) => {
                         if let Some(part) = current.take() {
                             part.cleanup();
                         }
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            error: ZmodemError::TotalTimeout,
+                            error: ZmodemError::IdleTimeout,
                         });
                     }
                     Err(_) => {
@@ -1141,14 +1147,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                     }
-                    Err(ReadStop::TotalTimeout) => {
+                    Err(ReadStop::IdleTimeout) => {
                         if let Some(part) = current.take() {
                             part.cleanup();
                         }
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            error: ZmodemError::TotalTimeout,
+                            error: ZmodemError::IdleTimeout,
                         });
                     }
                     Err(ReadStop::Disconnected) => {
@@ -1333,6 +1339,9 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                                 break;
                             }
                             part.pos = part.pos.saturating_add(data.len() as u64);
+                            if !data.is_empty() {
+                                io.mark_data_progress();
+                            }
                             let elapsed = part.started_at.elapsed().as_secs_f64().max(0.001);
                             let speed_bps = (part.pos as f64 / elapsed) as u64;
                             let progress = ZmodemProgress {
@@ -1367,11 +1376,11 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                             stream_err = Some((ZmodemOutcome::Cancelled { direction }, false));
                             break;
                         }
-                        Err(ReadStop::TotalTimeout) => {
+                        Err(ReadStop::IdleTimeout) => {
                             stream_err = Some((
                                 ZmodemOutcome::Failed {
                                     direction,
-                                    error: ZmodemError::TotalTimeout,
+                                    error: ZmodemError::IdleTimeout,
                                 },
                                 true,
                             ));
@@ -1495,6 +1504,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         .to_owned();
                     files_done += 1;
                     total_transferred_all = total_transferred_all.saturating_add(transferred);
+                    io.mark_data_progress();
                     io.emit_progress(
                         ZmodemProgress {
                             direction,
@@ -1620,11 +1630,11 @@ fn run_sender(
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
         }
-        if io.remaining_total().is_none() {
+        if io.remaining_idle().is_none() {
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Failed {
                 direction,
-                error: ZmodemError::TotalTimeout,
+                error: ZmodemError::IdleTimeout,
             });
         }
 
@@ -1708,10 +1718,14 @@ fn run_sender(
                 Ok((_, hdr)) => match hdr.kind {
                     FrameType::Zrpos => {
                         offset = u64::from(hdr.pos());
+                        if offset > 0 {
+                            io.mark_data_progress();
+                        }
                         break;
                     }
                     FrameType::Zskip => {
                         skip_file = true;
+                        io.mark_data_progress();
                         break;
                     }
                     FrameType::Zcrc => {
@@ -1806,11 +1820,11 @@ fn run_sender(
                 Err(ReadStop::RemoteAbort) => {
                     return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                 }
-                Err(ReadStop::TotalTimeout) => {
+                Err(ReadStop::IdleTimeout) => {
                     io.send_abort();
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        error: ZmodemError::TotalTimeout,
+                        error: ZmodemError::IdleTimeout,
                     });
                 }
                 Err(ReadStop::BadCrc | ReadStop::Timeout) => {
@@ -1871,16 +1885,20 @@ fn run_sender(
 
         let mut file_done = false;
         let mut send_retries = 0usize;
+        // 发送侧已推进的最高偏移：窗口模式下以对端确认的偏移为准，流式模式（remote_buf == 0）
+        // 下以首次写入发送通道的最高偏移为准，重传旧偏移绝不重置无进展计时器。
+        let mut confirmed_offset = offset;
+        let mut streamed_high_water = offset;
         while !file_done {
             if io.is_cancelled() {
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
             }
-            if io.remaining_total().is_none() {
+            if io.remaining_idle().is_none() {
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    error: ZmodemError::TotalTimeout,
+                    error: ZmodemError::IdleTimeout,
                 });
             }
 
@@ -1912,11 +1930,11 @@ fn run_sender(
                     io.send_abort();
                     return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                 }
-                if io.remaining_total().is_none() {
+                if io.remaining_idle().is_none() {
                     io.send_abort();
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        error: ZmodemError::TotalTimeout,
+                        error: ZmodemError::IdleTimeout,
                     });
                 }
 
@@ -1928,7 +1946,12 @@ fn run_sender(
                     }
                     ReadHeaderOutcome::Header(_, hdr) => match hdr.kind {
                         FrameType::Zrpos => {
-                            offset = u64::from(hdr.pos());
+                            let new_pos = u64::from(hdr.pos());
+                            if new_pos > confirmed_offset {
+                                confirmed_offset = new_pos;
+                                io.mark_data_progress();
+                            }
+                            offset = new_pos;
                             send_retries += 1;
                             if send_retries > io.config.max_retries {
                                 io.send_abort();
@@ -1939,7 +1962,15 @@ fn run_sender(
                             }
                             break;
                         }
+                        FrameType::Zack => {
+                            let ack_pos = u64::from(hdr.pos());
+                            if ack_pos > confirmed_offset {
+                                confirmed_offset = ack_pos;
+                                io.mark_data_progress();
+                            }
+                        }
                         FrameType::Zskip => {
+                            io.mark_data_progress();
                             file_done = true;
                             break;
                         }
@@ -1989,14 +2020,20 @@ fn run_sender(
                             zrinit = next_init;
                             files_sent += 1;
                             total_bytes_sent = total_bytes_sent.saturating_add(offset);
+                            io.mark_data_progress();
                             file_done = true;
                             break;
                         }
                         EofReply::Skip => {
+                            io.mark_data_progress();
                             file_done = true;
                             break;
                         }
                         EofReply::Seek(new_pos) => {
+                            if new_pos > confirmed_offset {
+                                confirmed_offset = new_pos;
+                                io.mark_data_progress();
+                            }
                             offset = new_pos;
                             send_retries += 1;
                             if send_retries > io.config.max_retries {
@@ -2036,6 +2073,10 @@ fn run_sender(
                     let outcome = io.send_stop_outcome(direction, stop);
                     return io.finish_with_leftover(outcome);
                 }
+                if remote_buf == 0 && offset > streamed_high_water {
+                    streamed_high_water = offset;
+                    io.mark_data_progress();
+                }
 
                 let speed_bps =
                     (offset as f64 / started_at.elapsed().as_secs_f64().max(0.001)) as u64;
@@ -2052,14 +2093,28 @@ fn run_sender(
                     at_eof,
                 );
 
-                if window_full {
+                if end == SubpacketEnd::Zcrcw {
                     window_sent = 0;
-                    // 受限窗口：等 ZACK 或 ZRPOS。
+                    // 受限窗口：仅在实际发出 ZCRCW（非文件末尾 ZCRCE）时等待 ZACK 或 ZRPOS。
                     match io.read_header(io.config.header_timeout) {
                         Ok((_, hdr)) => match hdr.kind {
-                            FrameType::Zack => break, // 下一轮重发 ZDATA(offset)
+                            FrameType::Zack => {
+                                let ack_pos = u64::from(hdr.pos());
+                                // 部分实现（含测试夹具）ZACK 填的是当前偏移或 0；只要确认到新进度即刷新计时。
+                                let effective_ack = if ack_pos == 0 { offset } else { ack_pos };
+                                if effective_ack > confirmed_offset {
+                                    confirmed_offset = effective_ack;
+                                    io.mark_data_progress();
+                                }
+                                break; // 下一轮重发 ZDATA(offset)
+                            }
                             FrameType::Zrpos => {
-                                offset = u64::from(hdr.pos());
+                                let new_pos = u64::from(hdr.pos());
+                                if new_pos > confirmed_offset {
+                                    confirmed_offset = new_pos;
+                                    io.mark_data_progress();
+                                }
+                                offset = new_pos;
                                 send_retries += 1;
                                 if send_retries > io.config.max_retries {
                                     io.send_abort();
@@ -2092,11 +2147,11 @@ fn run_sender(
                         Err(ReadStop::RemoteAbort) => {
                             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                         }
-                        Err(ReadStop::TotalTimeout) => {
+                        Err(ReadStop::IdleTimeout) => {
                             io.send_abort();
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                error: ZmodemError::TotalTimeout,
+                                error: ZmodemError::IdleTimeout,
                             });
                         }
                         Err(_) => {
@@ -2194,10 +2249,10 @@ fn wait_after_eof(io: &mut WorkerIo) -> EofReply {
             Err(ReadStop::Cancelled | ReadStop::RemoteAbort) => {
                 return EofReply::Stop(ZmodemOutcome::Cancelled { direction });
             }
-            Err(ReadStop::TotalTimeout) => {
+            Err(ReadStop::IdleTimeout) => {
                 return EofReply::Stop(ZmodemOutcome::Failed {
                     direction,
-                    error: ZmodemError::TotalTimeout,
+                    error: ZmodemError::IdleTimeout,
                 });
             }
             Err(ReadStop::BadCrc | ReadStop::Timeout) => {
