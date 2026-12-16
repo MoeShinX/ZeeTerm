@@ -17,6 +17,16 @@ const OPENAI_TOOL_SAME_INDEX: &str = include_str!("fixtures/openai_tool_call_sam
 const OPENAI_COMMENTS: &str = include_str!("fixtures/openai_comments_no_done.sse");
 const OPENAI_MIDSTREAM_ERROR: &str = include_str!("fixtures/openai_error_midstream.sse");
 const OPENAI_ERROR_401: &str = include_str!("fixtures/openai_error_401.json");
+const OPENAI_RESPONSES_TEXT: &str = include_str!("fixtures/openai_responses_text.sse");
+const OPENAI_RESPONSES_REASONING: &str =
+    include_str!("fixtures/openai_responses_reasoning_text.sse");
+const OPENAI_RESPONSES_TOOL_SINGLE: &str =
+    include_str!("fixtures/openai_responses_tool_call_single.sse");
+const OPENAI_RESPONSES_TOOL_PARALLEL: &str =
+    include_str!("fixtures/openai_responses_tool_call_parallel.sse");
+const OPENAI_RESPONSES_ERROR_EVENT: &str =
+    include_str!("fixtures/openai_responses_error_event.sse");
+const OPENAI_RESPONSES_TRUNCATED: &str = include_str!("fixtures/openai_responses_truncated.sse");
 const GATEWAY_HTML: &str = include_str!("fixtures/gateway_error_page.html");
 const ANTHROPIC_TEXT: &str = include_str!("fixtures/anthropic_text.sse");
 const ANTHROPIC_THINKING: &str = include_str!("fixtures/anthropic_thinking_text.sse");
@@ -1198,6 +1208,33 @@ fn models_request_has_the_right_url_and_auth_for_each_kind() {
         "https://h/v1/models"
     );
     assert_eq!(
+        url(ProviderKind::OpenAiResponses, "https://h/v1/"),
+        "https://h/v1/models"
+    );
+    assert_eq!(
+        url(ProviderKind::OpenAiResponses, "https://h/v1/responses"),
+        "https://h/v1/models"
+    );
+    let responses_models = build_models_request(&ProviderConfig::new(
+        ProviderKind::OpenAiResponses,
+        "https://llm.example.test/v1/responses",
+        ApiKey::new(TEST_KEY),
+    ));
+    assert_eq!(responses_models.url, "https://llm.example.test/v1/models");
+    assert!(responses_models
+        .headers
+        .iter()
+        .any(|(k, v)| k == "authorization" && v == &format!("Bearer {TEST_KEY}")));
+    let responses_no_key = build_models_request(&ProviderConfig::new(
+        ProviderKind::OpenAiResponses,
+        "http://localhost:11434/v1/responses",
+        ApiKey::new(""),
+    ));
+    assert!(responses_no_key
+        .headers
+        .iter()
+        .all(|(k, _)| k != "authorization"));
+    assert_eq!(
         url(ProviderKind::Anthropic, "https://h"),
         "https://h/v1/models"
     );
@@ -1281,4 +1318,300 @@ mod loopback_get {
         );
         assert!(received.to_lowercase().contains("authorization: bearer"));
     }
+}
+
+#[tokio::test]
+async fn openai_responses_stream_chat_multi_turn_with_reasoning_replay_and_tool_call() {
+    use crate::ai::agent::builtin::provider::types::ReasoningParam;
+
+    let turn1_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"summary_index\":0,\"delta\":\"先查磁盘\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_turn1_blob\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"先查磁盘\"}]}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_df\",\"name\":\"run_command\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"command\\\":\\\"df -h\\\"}\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_df\",\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"df -h\\\"}\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens_details\":{\"reasoning_tokens\":8}}}}\n\n",
+    );
+    let turn2_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"磁盘空间充足\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":90,\"output_tokens\":12}}}\n\n",
+    );
+
+    let cfg = ProviderConfig::new(
+        ProviderKind::OpenAiResponses,
+        "https://api.example.com/v1",
+        ApiKey::new(TEST_KEY),
+    );
+
+    let mut req = ChatRequest {
+        model: "gpt-5".to_owned(),
+        system: "你是 SSH 运维助手".to_owned(),
+        messages: vec![Message::User {
+            text: "看看磁盘".to_owned(),
+        }],
+        tools: vec![ToolSpec {
+            name: "run_command".to_owned(),
+            description: "执行命令".to_owned(),
+            input_schema: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+        }],
+        max_output_tokens: 1024,
+        temperature: Some(0.2),
+        reasoning: ReasoningParam::Effort("medium".to_owned()),
+        cache_hint: false,
+    };
+
+    let t1 = StubTransport::new(Script::sse(vec![turn1_sse.as_bytes().to_vec()]));
+    let mut streamed_thinking = String::new();
+    let res1 = stream_chat(&t1, &cfg, &req, &mut |ev| {
+        if let StreamEvent::ReasoningDelta { text } = ev {
+            streamed_thinking.push_str(&text);
+        }
+    })
+    .await
+    .expect("第一轮成功");
+    assert_eq!(streamed_thinking, "先查磁盘");
+    assert_eq!(res1.stop, Some(StopReason::ToolUse));
+    assert_eq!(res1.tool_calls.len(), 1);
+    assert_eq!(res1.tool_calls[0].id, "call_df");
+    // Usage::input 扣除 cache_read（50 - 10 = 40），与 OpenAI Chat 口径一致。
+    assert_eq!(res1.usage.input, 40);
+    assert_eq!(res1.usage.output, 20);
+    assert_eq!(res1.usage.cache_read, 10);
+    assert_eq!(
+        res1.reasoning,
+        vec![ReasoningBlock::ResponsesItem {
+            id: "rs_1".to_owned(),
+            encrypted_content: Some("enc_turn1_blob".to_owned()),
+            summary: vec!["先查磁盘".to_owned()],
+        }]
+    );
+    assert_eq!(
+        t1.last_request().unwrap().url,
+        "https://api.example.com/v1/responses"
+    );
+
+    // 第二轮回传第一轮产出的 reasoning item、function_call 和 function_call_output。
+    req.messages.push(Message::Assistant(AssistantMessage {
+        text: res1.text,
+        reasoning: res1.reasoning,
+        tool_calls: res1
+            .tool_calls
+            .into_iter()
+            .map(|c| ToolCall {
+                id: c.id,
+                name: c.name,
+                arguments: c.arguments.expect("有效 JSON 参数"),
+            })
+            .collect(),
+    }));
+    req.messages.push(Message::ToolResult {
+        call_id: "call_df".to_owned(),
+        content: "/dev/sda1 40%".to_owned(),
+        is_error: false,
+    });
+    let t2 = StubTransport::new(Script::sse(vec![turn2_sse.as_bytes().to_vec()]));
+    let res2 = stream_chat(&t2, &cfg, &req, &mut |_| {})
+        .await
+        .expect("第二轮成功");
+    assert_eq!(res2.stop, Some(StopReason::EndTurn));
+    assert_eq!(res2.text, "磁盘空间充足");
+
+    let recorded2 = t2.last_request().unwrap();
+    assert_eq!(recorded2.url, "https://api.example.com/v1/responses");
+    let body2: Value = serde_json::from_slice(&recorded2.body).unwrap();
+    assert_eq!(body2["store"], json!(false));
+    assert_eq!(body2["include"], json!(["reasoning.encrypted_content"]));
+    let input = body2["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(input[1]["id"], "rs_1");
+    assert_eq!(input[1]["encrypted_content"], "enc_turn1_blob");
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[2]["call_id"], "call_df");
+    assert_eq!(input[3]["type"], "function_call_output");
+    assert_eq!(input[3]["call_id"], "call_df");
+}
+
+#[tokio::test]
+async fn live_openai_responses_connectivity_from_env() {
+    let base_url = match std::env::var("ZEETERM_RESPONSES_LIVE_BASE_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!(
+                "skipping live_openai_responses_connectivity_from_env: ZEETERM_RESPONSES_LIVE_BASE_URL not set"
+            );
+            return;
+        }
+    };
+    let model = match std::env::var("ZEETERM_RESPONSES_LIVE_MODEL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!(
+                "skipping live_openai_responses_connectivity_from_env: ZEETERM_RESPONSES_LIVE_MODEL not set"
+            );
+            return;
+        }
+    };
+    let api_key = std::env::var("ZEETERM_RESPONSES_LIVE_API_KEY").unwrap_or_default();
+
+    let transport = ReqwestTransport::build(None).expect("构建真实传输");
+    let cfg = ProviderConfig::new(
+        ProviderKind::OpenAiResponses,
+        base_url,
+        ApiKey::new(api_key),
+    );
+
+    // 1. 普通对话一轮
+    let plain_req = ChatRequest {
+        model: model.clone(),
+        system: "Reply with a single short word.".to_owned(),
+        messages: vec![Message::User {
+            text: "Say pong.".to_owned(),
+        }],
+        tools: Vec::new(),
+        max_output_tokens: 64,
+        temperature: None,
+        reasoning: crate::ai::agent::builtin::provider::types::ReasoningParam::Unspecified,
+        cache_hint: false,
+    };
+    let plain = stream_chat(&transport, &cfg, &plain_req, &mut |_| {})
+        .await
+        .expect("普通对话连通成功");
+    assert!(!plain.text.trim().is_empty());
+
+    // 2. 工具调用一轮 + 回传结果
+    let mut tool_req = ChatRequest {
+        model,
+        system: "When asked for a host echo, call the echo_tool once, then report the result."
+            .to_owned(),
+        messages: vec![Message::User {
+            text: "Call echo_tool with value hello.".to_owned(),
+        }],
+        tools: vec![ToolSpec {
+            name: "echo_tool".to_owned(),
+            description: "Echo a short string".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "value": { "type": "string" } },
+                "required": ["value"],
+                "additionalProperties": false
+            }),
+        }],
+        max_output_tokens: 256,
+        temperature: None,
+        reasoning: crate::ai::agent::builtin::provider::types::ReasoningParam::Unspecified,
+        cache_hint: false,
+    };
+    let turn1 = stream_chat(&transport, &cfg, &tool_req, &mut |_| {})
+        .await
+        .expect("工具调用第一轮成功");
+    assert!(!turn1.tool_calls.is_empty());
+    let call_id = turn1.tool_calls[0].id.clone();
+    tool_req.messages.push(Message::Assistant(AssistantMessage {
+        text: turn1.text,
+        reasoning: turn1.reasoning,
+        tool_calls: turn1
+            .tool_calls
+            .into_iter()
+            .map(|c| ToolCall {
+                id: c.id,
+                name: c.name,
+                arguments: c.arguments.expect("有效 JSON 参数"),
+            })
+            .collect(),
+    }));
+    tool_req.messages.push(Message::ToolResult {
+        call_id,
+        content: "echoed: hello".to_owned(),
+        is_error: false,
+    });
+    let turn2 = stream_chat(&transport, &cfg, &tool_req, &mut |_| {})
+        .await
+        .expect("工具调用第二轮成功");
+    assert!(!turn2.text.trim().is_empty());
+}
+
+#[tokio::test]
+async fn openai_responses_fixtures_replay_identically_across_all_chunkings() {
+    // 1. 纯文字
+    let out = replay_all_chunkings(ProviderKind::OpenAiResponses, OPENAI_RESPONSES_TEXT).await;
+    let turn = ok_turn(&out);
+    assert_eq!(turn.text, "你好，世界！");
+    assert_eq!(turn.stop, Some(StopReason::EndTurn));
+    assert_eq!(turn.usage.input, 100);
+    assert_eq!(turn.usage.cache_read, 20);
+    assert_eq!(turn.usage.output, 34);
+    assert!(out.1.contains(&text("你好，")));
+    assert!(out.1.contains(&text("世界！")));
+
+    // 2. 思考加文字
+    let out = replay_all_chunkings(ProviderKind::OpenAiResponses, OPENAI_RESPONSES_REASONING).await;
+    let turn = ok_turn(&out);
+    assert_eq!(turn.text, "结论在这里。");
+    assert_eq!(turn.stop, Some(StopReason::EndTurn));
+    assert_eq!(
+        turn.reasoning,
+        vec![ReasoningBlock::ResponsesItem {
+            id: "rs_1".into(),
+            encrypted_content: Some("enc_blob_abc".into()),
+            summary: vec!["先分析原因".into()],
+        }]
+    );
+    assert!(out.1.contains(&reasoning("先分析")));
+    assert!(out.1.contains(&reasoning("原因")));
+
+    // 3. 单个工具调用
+    let out =
+        replay_all_chunkings(ProviderKind::OpenAiResponses, OPENAI_RESPONSES_TOOL_SINGLE).await;
+    let turn = ok_turn(&out);
+    assert_eq!(turn.stop, Some(StopReason::ToolUse));
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].id, "call_single_1");
+    assert_eq!(turn.tool_calls[0].name, "run_command");
+    assert_eq!(
+        turn.tool_calls[0].arguments.as_ref().unwrap(),
+        &json!({"command": "uname -a"})
+    );
+    assert!(out.1.contains(&start("call_single_1", "run_command")));
+
+    // 4. 多个并行工具调用
+    let out = replay_all_chunkings(
+        ProviderKind::OpenAiResponses,
+        OPENAI_RESPONSES_TOOL_PARALLEL,
+    )
+    .await;
+    let turn = ok_turn(&out);
+    assert_eq!(turn.stop, Some(StopReason::ToolUse));
+    assert_eq!(turn.tool_calls.len(), 2);
+    assert_eq!(turn.tool_calls[0].id, "call_a");
+    assert_eq!(turn.tool_calls[1].id, "call_b");
+    assert_eq!(
+        turn.tool_calls[0].arguments.as_ref().unwrap(),
+        &json!({"command": "df -h"})
+    );
+    assert_eq!(
+        turn.tool_calls[1].arguments.as_ref().unwrap(),
+        &json!({"path": "/etc/os-release"})
+    );
+
+    // 5. 错误事件
+    let out =
+        replay_all_chunkings(ProviderKind::OpenAiResponses, OPENAI_RESPONSES_ERROR_EVENT).await;
+    let err = out.0.expect_err("response.failed 应返回错误");
+    assert_eq!(err.kind, ErrorKind::RateLimited);
+    assert_eq!(err.code.as_deref(), Some("rate_limit_exceeded"));
+
+    // 6. 中途断流
+    let out = replay_all_chunkings(ProviderKind::OpenAiResponses, OPENAI_RESPONSES_TRUNCATED).await;
+    let err = out.0.expect_err("缺少终结事件应返回 Interrupted");
+    assert_eq!(err.kind, ErrorKind::Interrupted);
 }

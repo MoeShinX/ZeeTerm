@@ -65,6 +65,13 @@ enum WireReasoning {
     Redacted {
         data: String,
     },
+    ResponsesItem {
+        id: String,
+        #[serde(default)]
+        encrypted_content: Option<String>,
+        #[serde(default)]
+        summary: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,6 +114,15 @@ fn to_wire(message: &Message) -> WireMessage {
                     ReasoningBlock::Redacted { data } => {
                         WireReasoning::Redacted { data: data.clone() }
                     }
+                    ReasoningBlock::ResponsesItem {
+                        id,
+                        encrypted_content,
+                        summary,
+                    } => WireReasoning::ResponsesItem {
+                        id: id.clone(),
+                        encrypted_content: encrypted_content.clone(),
+                        summary: summary.clone(),
+                    },
                 })
                 .collect(),
             tool_calls: a
@@ -147,6 +163,15 @@ fn from_wire(message: WireMessage) -> Message {
                         ReasoningBlock::Thinking { text, signature }
                     }
                     WireReasoning::Redacted { data } => ReasoningBlock::Redacted { data },
+                    WireReasoning::ResponsesItem {
+                        id,
+                        encrypted_content,
+                        summary,
+                    } => ReasoningBlock::ResponsesItem {
+                        id,
+                        encrypted_content,
+                        summary,
+                    },
                 })
                 .collect(),
             tool_calls: tool_calls
@@ -312,6 +337,11 @@ mod tests {
                     },
                     ReasoningBlock::Redacted {
                         data: "enc-data".into(),
+                    },
+                    ReasoningBlock::ResponsesItem {
+                        id: "rs_1".into(),
+                        encrypted_content: Some("enc-resp".into()),
+                        summary: vec!["step 1".into()],
                     },
                 ],
                 tool_calls: vec![ToolCall {

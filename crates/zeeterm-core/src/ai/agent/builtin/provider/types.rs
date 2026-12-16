@@ -26,6 +26,9 @@ pub enum ReasoningParam {
     Off,
     /// 用户没指定：什么思考参数都不发，包括 DeepSeek 的开关（模型按服务端的默认行为走）。
     Unspecified,
+    /// 模型支持思考、但用户没选具体强度：由支持思考摘要的 provider（如 OpenAI Responses）
+    /// 开启摘要与加密思考项回传，不强行指定 `effort`；其余 provider 按 `Unspecified` 处理。
+    Auto,
     /// 思考等级，原样交给 provider（`low` / `medium` / `high` / `xhigh` / `max` ……）。
     /// 具体哪些等级可用由能力识别（A1）决定，这里不校验。
     Effort(String),
@@ -44,6 +47,13 @@ pub enum ReasoningBlock {
     },
     /// Anthropic 的 `redacted_thinking`：不透明的加密数据，回传时必须原样带上。
     Redacted { data: String },
+    /// OpenAI Responses API 的 `reasoning` 输出项（`store: false` 下多轮推理必须原样回传）。
+    /// 只由 Responses 产出和回传，其它 provider 沿用现有逻辑丢掉不认识的块。
+    ResponsesItem {
+        id: String,
+        encrypted_content: Option<String>,
+        summary: Vec<String>,
+    },
 }
 
 /// assistant 发起的一次工具调用。
@@ -165,6 +175,13 @@ pub enum StreamEvent {
     /// Anthropic 的 `redacted_thinking` 块（同上，回传要用）。
     RedactedReasoning {
         data: String,
+    },
+    /// OpenAI Responses 的已完成 `reasoning` 输出项（`response.output_item.done` 时产出，
+    /// 带着 `id` / `encrypted_content` / `summary`，供后续轮次原样回传）。
+    ResponsesReasoningItem {
+        id: String,
+        encrypted_content: Option<String>,
+        summary: Vec<String>,
     },
     ToolCallStart {
         id: String,
@@ -306,6 +323,31 @@ impl TurnAccumulator {
             StreamEvent::RedactedReasoning { data } => {
                 self.reasoning
                     .push(ReasoningBlock::Redacted { data: data.clone() });
+                self.reasoning_open = false;
+            }
+            StreamEvent::ResponsesReasoningItem {
+                id,
+                encrypted_content,
+                summary,
+            } => {
+                // 流式期间靠 `ReasoningDelta` 推给界面看，会先在尾部建一个无签名的 `Thinking` 块；
+                // 等完整的 `reasoning` 输出项到达时替换掉它，只保留 `ResponsesItem` 给 Responses 回传。
+                if self.reasoning_open
+                    && matches!(
+                        self.reasoning.last(),
+                        Some(ReasoningBlock::Thinking {
+                            signature: None,
+                            ..
+                        })
+                    )
+                {
+                    self.reasoning.pop();
+                }
+                self.reasoning.push(ReasoningBlock::ResponsesItem {
+                    id: id.clone(),
+                    encrypted_content: encrypted_content.clone(),
+                    summary: summary.clone(),
+                });
                 self.reasoning_open = false;
             }
             StreamEvent::ToolCallStart { id, name } => self.calls.push(PendingCall {

@@ -5,6 +5,7 @@ use std::fmt;
 use super::anthropic::{self, AnthropicDecoder, AnthropicOptions};
 use super::error::ProviderError;
 use super::openai_chat::{self, OpenAiDecoder, OpenAiOptions};
+use super::openai_responses::{self, ResponsesDecoder};
 use super::sse::{SseEvent, SseParser};
 use super::transport::{ByteStream, HttpRequest, Transport};
 use super::types::{AssistantTurn, ChatRequest, StreamEvent, TurnAccumulator};
@@ -14,6 +15,8 @@ use super::types::{AssistantTurn, ChatRequest, StreamEvent, TurnAccumulator};
 pub enum ProviderKind {
     /// OpenAI 兼容 Chat Completions。
     OpenAiChat,
+    /// OpenAI Responses API。
+    OpenAiResponses,
     /// Anthropic Messages。
     Anthropic,
 }
@@ -94,6 +97,20 @@ pub fn build_http_request(
                 headers,
             )
         }
+        ProviderKind::OpenAiResponses => {
+            let mut headers = Vec::new();
+            if !config.api_key.is_empty() {
+                headers.push((
+                    "authorization".to_string(),
+                    format!("Bearer {}", config.api_key.expose()),
+                ));
+            }
+            (
+                openai_responses::endpoint_url(&config.base_url),
+                openai_responses::build_body(request),
+                headers,
+            )
+        }
         ProviderKind::Anthropic => {
             let mut headers = vec![(
                 "anthropic-version".to_string(),
@@ -122,6 +139,7 @@ pub fn build_http_request(
 
 enum Decoder {
     OpenAi(OpenAiDecoder),
+    OpenAiResponses(ResponsesDecoder),
     Anthropic(AnthropicDecoder),
 }
 
@@ -129,6 +147,7 @@ impl Decoder {
     fn push(&mut self, event: &SseEvent) -> Vec<StreamEvent> {
         match self {
             Decoder::OpenAi(d) => d.push(event),
+            Decoder::OpenAiResponses(d) => d.push(event),
             Decoder::Anthropic(d) => d.push(event),
         }
     }
@@ -136,6 +155,7 @@ impl Decoder {
     fn finish(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
         match self {
             Decoder::OpenAi(d) => d.finish(),
+            Decoder::OpenAiResponses(d) => d.finish(),
             Decoder::Anthropic(d) => d.finish(),
         }
     }
@@ -143,6 +163,7 @@ impl Decoder {
     fn is_done(&self) -> bool {
         match self {
             Decoder::OpenAi(d) => d.is_done(),
+            Decoder::OpenAiResponses(d) => d.is_done(),
             Decoder::Anthropic(d) => d.is_done(),
         }
     }
@@ -219,6 +240,7 @@ async fn run(
 
     let mut decoder = match config.kind {
         ProviderKind::OpenAiChat => Decoder::OpenAi(OpenAiDecoder::new()),
+        ProviderKind::OpenAiResponses => Decoder::OpenAiResponses(ResponsesDecoder::new()),
         ProviderKind::Anthropic => Decoder::Anthropic(AnthropicDecoder::new()),
     };
     let mut parser = SseParser::new();
@@ -305,6 +327,17 @@ pub fn build_models_request(config: &ProviderConfig) -> HttpRequest {
     let (url, mut headers) = match config.kind {
         ProviderKind::OpenAiChat => {
             let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+            let mut headers = Vec::new();
+            if !config.api_key.is_empty() {
+                headers.push((
+                    "authorization".to_string(),
+                    format!("Bearer {}", config.api_key.expose()),
+                ));
+            }
+            (format!("{base}/models"), headers)
+        }
+        ProviderKind::OpenAiResponses => {
+            let base = base.strip_suffix("/responses").unwrap_or(base);
             let mut headers = Vec::new();
             if !config.api_key.is_empty() {
                 headers.push((

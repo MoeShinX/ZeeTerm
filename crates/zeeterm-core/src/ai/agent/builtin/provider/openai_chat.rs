@@ -184,7 +184,7 @@ fn assistant_json(message: &AssistantMessage, echo_reasoning: bool) -> Option<Va
         .iter()
         .filter_map(|block| match block {
             ReasoningBlock::Thinking { text, .. } => Some(text.as_str()),
-            ReasoningBlock::Redacted { .. } => None,
+            ReasoningBlock::Redacted { .. } | ReasoningBlock::ResponsesItem { .. } => None,
         })
         .collect();
     let has_reasoning = echo_reasoning && !reasoning.is_empty();
@@ -306,7 +306,7 @@ pub fn build_body(request: &ChatRequest, options: &OpenAiOptions) -> Value {
                 body.insert("thinking".into(), json!({"type": "disabled"}));
             }
         }
-        ReasoningParam::Unspecified => {}
+        ReasoningParam::Unspecified | ReasoningParam::Auto => {}
     }
     if let Some(temperature) = request.temperature {
         body.insert("temperature".into(), temperature_json(temperature));

@@ -13,6 +13,7 @@ pub mod anthropic;
 pub mod client;
 pub mod error;
 pub mod openai_chat;
+pub mod openai_responses;
 pub mod sse;
 pub mod tools;
 pub mod transport;

@@ -62,6 +62,17 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
                             // 加密的思考块按长度估（base64，约 3 字符一个 token）。
                             (data.len() as u64).div_ceil(3)
                         }
+                        super::provider::ReasoningBlock::ResponsesItem {
+                            encrypted_content,
+                            summary,
+                            ..
+                        } => {
+                            let enc = encrypted_content
+                                .as_deref()
+                                .map_or(0, |d| (d.len() as u64).div_ceil(3));
+                            let sum: u64 = summary.iter().map(|s| estimate_text_tokens(s)).sum();
+                            enc + sum
+                        }
                     })
                     .sum();
                 let calls: u64 = assistant
