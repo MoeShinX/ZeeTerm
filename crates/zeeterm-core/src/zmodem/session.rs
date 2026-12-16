@@ -36,6 +36,7 @@ const MAX_WAIT_BUFFER: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
 const RX_POLL_WAIT: Duration = Duration::from_millis(100);
+const SEND_POLL_WAIT: Duration = Duration::from_millis(20);
 const OVER_AND_OUT_WAIT: Duration = Duration::from_millis(350);
 const STALE_ZRINIT_GRACE: Duration = Duration::from_secs(2);
 const DRAIN_BUF_CAP: usize = 256 * 1024;
@@ -45,7 +46,10 @@ const CHUNK_SIZE_DEFAULT: usize = 4096;
 /// 桥接层发给会话任务 / 界面的事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZmodemBridgeEvent {
+    /// 检测到远端发起邀请，请界面在窗格内显示确认卡片（不自动弹系统选择框）。
     Offer { direction: ZmodemDirection },
+    /// 邀请被忽略、超时或本会话禁用了 ZMODEM，请界面安静关闭提示卡片。
+    OfferDismissed { direction: ZmodemDirection },
     Progress(ZmodemProgress),
     Finished(ZmodemOutcome),
 }
@@ -53,20 +57,36 @@ pub enum ZmodemBridgeEvent {
 /// 界面通过后端发给 ZMODEM 桥的控制命令。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZmodemCommand {
+    /// 用户点击卡片上的「选择目录… / 选择文件…」，开始接管远端输出等待选择结果。
+    BeginPicker,
     AcceptReceive(PathBuf),
     AcceptSend(Vec<PathBuf>),
+    /// 用户点击卡片上的「忽略」（不发 CAN，进入冷却期）。
+    Dismiss,
+    /// 用户点击「本会话忽略 ZMODEM」（后续不再检测，不发 CAN 若尚未接管）。
+    DisableForSession,
+    /// 取消当前等待选择或进行中的传输。
     Cancel,
+}
+
+/// `handle_command` 返回给会话循环的结果。
+#[derive(Debug, Default)]
+pub struct CommandAction {
+    /// 若启动了传输工作线程，会话循环需监听并在结束后调用 [`ZmodemBridge::finish_worker`]。
+    pub worker: Option<oneshot::Receiver<WorkerDone>>,
+    /// 取消等待选文件期间需要归还给终端显示的已缓冲字节。
+    pub pass_through: Vec<u8>,
 }
 
 /// `feed_rx` 返回给会话循环的动作。
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedAction {
-    /// 空闲状态：这批字节正常送进终端，若识别出触发头还会带出 `offer`。
+    /// 未接管输出（空闲、冷却、禁用、或卡片等待用户点击中）：字节照常送进终端。
     Pass {
         bytes: Vec<u8>,
         offer: Option<ZmodemDirection>,
     },
-    /// ZMODEM 正在等待用户或传输中：来向字节已由 ZMODEM 接管，不进终端。
+    /// ZMODEM 已接管输出（打开选择框或传输中）：来向字节不进终端。
     Consumed,
 }
 
@@ -80,14 +100,24 @@ pub struct WorkerDone {
 
 enum State {
     Idle,
-    WaitingForUser {
+    /// 窗格内提示卡片展示中：不吞终端输出、不屏蔽键盘、60 秒后自动超时并进入冷却。
+    Prompting {
         direction: ZmodemDirection,
         remote_header: ZHeader,
+        started_at: Instant,
+    },
+    /// 用户已点击「选择…」，原生选择框打开中：接管并缓冲远端输出，取消或超时时归还缓冲并发 CAN。
+    WaitingForPicker {
+        direction: ZmodemDirection,
+        remote_header: ZHeader,
+        started_at: Instant,
         buffered_rx: Vec<u8>,
     },
     Transferring {
         cancel: Arc<AtomicBool>,
         rx_tx: mpsc::Sender<Vec<u8>>,
+        /// 工作线程退出到 `finish_worker` 之间到达的字节（例如 `OO` 之后的提示符），绝不丢弃。
+        post_worker_rx: Vec<u8>,
     },
 }
 
@@ -96,7 +126,10 @@ pub struct ZmodemBridge {
     config: ZmodemConfig,
     detector: ZmodemDetector,
     state: State,
+    cooldown_until: Option<Instant>,
+    disabled_for_session: bool,
     out_tx: tokio_mpsc::Sender<Vec<u8>>,
+    abort_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
     events_tx: tokio_mpsc::UnboundedSender<ZmodemBridgeEvent>,
 }
 
@@ -104,13 +137,17 @@ impl ZmodemBridge {
     pub fn new(
         config: ZmodemConfig,
         out_tx: tokio_mpsc::Sender<Vec<u8>>,
+        abort_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
         events_tx: tokio_mpsc::UnboundedSender<ZmodemBridgeEvent>,
     ) -> Self {
         Self {
             config,
             detector: ZmodemDetector::new(),
             state: State::Idle,
+            cooldown_until: None,
+            disabled_for_session: false,
             out_tx,
+            abort_tx,
             events_tx,
         }
     }
@@ -119,10 +156,109 @@ impl ZmodemBridge {
         !matches!(self.state, State::Idle)
     }
 
+    pub fn is_capturing(&self) -> bool {
+        matches!(
+            self.state,
+            State::WaitingForPicker { .. } | State::Transferring { .. }
+        )
+    }
+
+    pub fn needs_timeout_tick(&self) -> bool {
+        matches!(
+            self.state,
+            State::Prompting { .. } | State::WaitingForPicker { .. }
+        )
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled_for_session
+    }
+
+    /// 供 AI 终端接管会话前调用：如果正挂着未确认的提示卡片，安静关闭（不发 CAN）并重置检测器。
+    pub fn dismiss_prompt_for_ai(&mut self) {
+        self.detector.reset();
+        if let State::Prompting { direction, .. } = &self.state {
+            let dir = *direction;
+            self.state = State::Idle;
+            let _ = self
+                .events_tx
+                .send(ZmodemBridgeEvent::OfferDismissed { direction: dir });
+        }
+    }
+
+    /// 周期性检查等待超时（卡片等待 / 打开选择框等待）。
+    /// 返回需要归还给终端显示的已缓冲字节（若有）。
+    pub fn check_timeout(&mut self) -> Vec<u8> {
+        let now = Instant::now();
+        match &self.state {
+            State::Prompting { started_at, .. }
+                if now.duration_since(*started_at) >= self.config.wait_timeout =>
+            {
+                let State::Prompting { direction, .. } =
+                    std::mem::replace(&mut self.state, State::Idle)
+                else {
+                    return Vec::new();
+                };
+                self.detector.reset();
+                self.enter_cooldown(now);
+                let _ = self
+                    .events_tx
+                    .send(ZmodemBridgeEvent::OfferDismissed { direction });
+                Vec::new()
+            }
+            State::WaitingForPicker { started_at, .. }
+                if now.duration_since(*started_at) >= self.config.wait_timeout =>
+            {
+                let State::WaitingForPicker {
+                    direction,
+                    buffered_rx,
+                    ..
+                } = std::mem::replace(&mut self.state, State::Idle)
+                else {
+                    return Vec::new();
+                };
+                self.detector.reset();
+                self.enter_cooldown(now);
+                let _ = self.abort_tx.send(CAN_ABORT.to_vec());
+                let _ = self
+                    .events_tx
+                    .send(ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
+                        direction,
+                    }));
+                buffered_rx
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn enter_cooldown(&mut self, now: Instant) {
+        if !self.config.cooldown.is_zero() {
+            self.cooldown_until = Some(now + self.config.cooldown);
+        }
+    }
+
+    fn in_cooldown(&mut self, now: Instant) -> bool {
+        match self.cooldown_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.cooldown_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// 处理刚从远端收到的原始字节。
     pub fn feed_rx(&mut self, bytes: Vec<u8>) -> FeedAction {
+        let mut flushed = self.check_timeout();
         if bytes.is_empty() {
-            return if self.is_active() {
+            if !flushed.is_empty() {
+                return FeedAction::Pass {
+                    bytes: flushed,
+                    offer: None,
+                };
+            }
+            return if self.is_capturing() {
                 FeedAction::Consumed
             } else {
                 FeedAction::Pass {
@@ -132,121 +268,331 @@ impl ZmodemBridge {
             };
         }
 
+        let now = Instant::now();
+        if matches!(self.state, State::Idle)
+            && (self.disabled_for_session || self.in_cooldown(now))
+        {
+            // 本会话禁用或冷却期内：不检测、不吞字节，原样显示在终端里。
+            return FeedAction::Pass {
+                bytes: prepend_bytes(flushed, bytes),
+                offer: None,
+            };
+        }
+
         match &mut self.state {
             State::Idle => match self.detector.feed(bytes) {
                 DetectOutcome::Pass(pass) => FeedAction::Pass {
-                    bytes: pass,
+                    bytes: prepend_bytes(flushed, pass),
                     offer: None,
                 },
                 DetectOutcome::Triggered {
-                    pass_through,
+                    mut pass_through,
                     direction,
                     header,
                     trailing,
                     ..
                 } => {
-                    let mut buffered_rx = Vec::new();
-                    if trailing.len() <= MAX_WAIT_BUFFER {
-                        buffered_rx = trailing;
-                    }
-                    self.state = State::WaitingForUser {
+                    // 提示卡片显示期间不吞终端输出：触发头之后紧跟的字节也一并放行给终端。
+                    pass_through.extend_from_slice(&trailing);
+                    self.state = State::Prompting {
                         direction,
                         remote_header: header,
-                        buffered_rx,
+                        started_at: now,
                     };
                     let _ = self.events_tx.send(ZmodemBridgeEvent::Offer { direction });
                     FeedAction::Pass {
-                        bytes: pass_through,
+                        bytes: prepend_bytes(flushed, pass_through),
                         offer: Some(direction),
                     }
                 }
             },
-            State::WaitingForUser {
+            State::Prompting { .. } => {
+                // 卡片显示期间（用户还没点「选择…」）照常把终端输出显示出来，绝不吞字。
+                FeedAction::Pass {
+                    bytes: prepend_bytes(flushed, bytes),
+                    offer: None,
+                }
+            }
+            State::WaitingForPicker {
                 direction,
                 buffered_rx,
                 ..
             } => {
-                // 等待用户选文件/目录时，如果远端发了连续 5 个 CAN，提前结束等待。
+                // 等待系统选择框期间，如果远端发了连续 5 个 CAN，提前结束等待并归还之前缓冲的输出。
                 if contains_five_cans(&bytes) {
                     let dir = *direction;
-                    self.state = State::Idle;
+                    let State::WaitingForPicker {
+                        buffered_rx: returned,
+                        ..
+                    } = std::mem::replace(&mut self.state, State::Idle)
+                    else {
+                        return FeedAction::Consumed;
+                    };
                     self.detector.reset();
+                    self.enter_cooldown(now);
                     let ev =
                         ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled { direction: dir });
                     let _ = self.events_tx.send(ev);
-                    return FeedAction::Consumed;
+                    flushed.extend_from_slice(&returned);
+                    return if flushed.is_empty() {
+                        FeedAction::Consumed
+                    } else {
+                        FeedAction::Pass {
+                            bytes: flushed,
+                            offer: None,
+                        }
+                    };
                 }
                 if buffered_rx.len() + bytes.len() <= MAX_WAIT_BUFFER {
                     buffered_rx.extend_from_slice(&bytes);
                 }
                 FeedAction::Consumed
             }
-            State::Transferring { rx_tx, .. } => {
-                let _ = rx_tx.send(bytes);
+            State::Transferring {
+                rx_tx,
+                post_worker_rx,
+                ..
+            } => {
+                // 工作线程退出到 finish_worker 之间如果又有数据（如 OO 之后的 shell 提示符），
+                // rx_tx.send 会返回 Err(returned)，这里暂存起来等 finish_worker 一并归还终端。
+                if let Err(mpsc::SendError(returned)) = rx_tx.send(bytes) {
+                    post_worker_rx.extend_from_slice(&returned);
+                }
                 FeedAction::Consumed
             }
         }
     }
 
     /// 处理界面发来的 ZMODEM 控制命令。
-    /// 若返回了 `oneshot::Receiver<WorkerDone>`，调用方应在 `select!` 中监听它并在完成时调用 [`Self::finish_worker`]。
-    pub fn handle_command(&mut self, cmd: ZmodemCommand) -> Option<oneshot::Receiver<WorkerDone>> {
+    /// 先 `match &self.state` 核对状态和方向匹配后再迁移，绝不会因重复或过期命令破坏进行中的状态。
+    pub fn handle_command(&mut self, cmd: ZmodemCommand) -> CommandAction {
+        let mut pass_through = self.check_timeout();
         match cmd {
-            ZmodemCommand::AcceptReceive(dir) => {
-                let State::WaitingForUser {
-                    direction: ZmodemDirection::Receive,
-                    buffered_rx,
+            ZmodemCommand::BeginPicker => {
+                if !matches!(self.state, State::Prompting { .. }) {
+                    return CommandAction {
+                        worker: None,
+                        pass_through,
+                    };
+                }
+                let State::Prompting {
+                    direction,
+                    remote_header,
                     ..
                 } = std::mem::replace(&mut self.state, State::Idle)
                 else {
-                    return None;
+                    return CommandAction {
+                        worker: None,
+                        pass_through,
+                    };
                 };
-                Some(self.spawn_worker(WorkerTask::Receive { dir, buffered_rx }))
+                self.state = State::WaitingForPicker {
+                    direction,
+                    remote_header,
+                    started_at: Instant::now(),
+                    buffered_rx: Vec::new(),
+                };
+                CommandAction {
+                    worker: None,
+                    pass_through,
+                }
+            }
+            ZmodemCommand::AcceptReceive(dir) => {
+                let matches_receive = matches!(
+                    &self.state,
+                    State::Prompting {
+                        direction: ZmodemDirection::Receive,
+                        ..
+                    } | State::WaitingForPicker {
+                        direction: ZmodemDirection::Receive,
+                        ..
+                    }
+                );
+                if !matches_receive {
+                    return CommandAction {
+                        worker: None,
+                        pass_through,
+                    };
+                }
+                let buffered_rx = match std::mem::replace(&mut self.state, State::Idle) {
+                    State::WaitingForPicker { buffered_rx, .. } => buffered_rx,
+                    State::Prompting { .. } => Vec::new(),
+                    other => {
+                        self.state = other;
+                        return CommandAction {
+                            worker: None,
+                            pass_through,
+                        };
+                    }
+                };
+                CommandAction {
+                    worker: Some(self.spawn_worker(WorkerTask::Receive { dir, buffered_rx })),
+                    pass_through,
+                }
             }
             ZmodemCommand::AcceptSend(files) => {
-                let State::WaitingForUser {
-                    direction: ZmodemDirection::Send,
-                    remote_header,
-                    buffered_rx,
-                } = std::mem::replace(&mut self.state, State::Idle)
-                else {
-                    return None;
-                };
-                if files.is_empty() {
-                    let _ = self.out_tx.try_send(CAN_ABORT.to_vec());
-                    let cancelled = ZmodemOutcome::Cancelled {
+                let matches_send = matches!(
+                    &self.state,
+                    State::Prompting {
                         direction: ZmodemDirection::Send,
+                        ..
+                    } | State::WaitingForPicker {
+                        direction: ZmodemDirection::Send,
+                        ..
+                    }
+                );
+                if !matches_send {
+                    return CommandAction {
+                        worker: None,
+                        pass_through,
                     };
-                    let _ = self.events_tx.send(ZmodemBridgeEvent::Finished(cancelled));
-                    return None;
                 }
-                Some(self.spawn_worker(WorkerTask::Send {
-                    files,
-                    remote_header,
-                    buffered_rx,
-                }))
+                let (remote_header, buffered_rx, was_capturing) =
+                    match std::mem::replace(&mut self.state, State::Idle) {
+                        State::WaitingForPicker {
+                            remote_header,
+                            buffered_rx,
+                            ..
+                        } => (remote_header, buffered_rx, true),
+                        State::Prompting { remote_header, .. } => (remote_header, Vec::new(), false),
+                        other => {
+                            self.state = other;
+                            return CommandAction {
+                                worker: None,
+                                pass_through,
+                            };
+                        }
+                    };
+                if files.is_empty() {
+                    self.detector.reset();
+                    self.enter_cooldown(Instant::now());
+                    if was_capturing {
+                        pass_through.extend_from_slice(&buffered_rx);
+                        let _ = self.abort_tx.send(CAN_ABORT.to_vec());
+                        let cancelled = ZmodemOutcome::Cancelled {
+                            direction: ZmodemDirection::Send,
+                        };
+                        let _ = self.events_tx.send(ZmodemBridgeEvent::Finished(cancelled));
+                    } else {
+                        let _ = self.events_tx.send(ZmodemBridgeEvent::OfferDismissed {
+                            direction: ZmodemDirection::Send,
+                        });
+                    }
+                    return CommandAction {
+                        worker: None,
+                        pass_through,
+                    };
+                }
+                CommandAction {
+                    worker: Some(self.spawn_worker(WorkerTask::Send {
+                        files,
+                        remote_header,
+                        buffered_rx,
+                    })),
+                    pass_through,
+                }
+            }
+            ZmodemCommand::Dismiss => {
+                if matches!(self.state, State::Prompting { .. }) {
+                    let State::Prompting { direction, .. } =
+                        std::mem::replace(&mut self.state, State::Idle)
+                    else {
+                        return CommandAction {
+                            worker: None,
+                            pass_through,
+                        };
+                    };
+                    self.detector.reset();
+                    self.enter_cooldown(Instant::now());
+                    let _ = self
+                        .events_tx
+                        .send(ZmodemBridgeEvent::OfferDismissed { direction });
+                }
+                CommandAction {
+                    worker: None,
+                    pass_through,
+                }
+            }
+            ZmodemCommand::DisableForSession => {
+                self.disabled_for_session = true;
+                self.detector.reset();
+                match &self.state {
+                    State::Idle => {}
+                    State::Prompting { .. } => {
+                        let State::Prompting { direction, .. } =
+                            std::mem::replace(&mut self.state, State::Idle)
+                        else {
+                            return CommandAction {
+                                worker: None,
+                                pass_through,
+                            };
+                        };
+                        let _ = self
+                            .events_tx
+                            .send(ZmodemBridgeEvent::OfferDismissed { direction });
+                    }
+                    State::WaitingForPicker { .. } | State::Transferring { .. } => {
+                        let returned = self.cancel();
+                        pass_through.extend_from_slice(&returned);
+                    }
+                }
+                CommandAction {
+                    worker: None,
+                    pass_through,
+                }
             }
             ZmodemCommand::Cancel => {
-                self.cancel();
-                None
+                let returned = self.cancel();
+                pass_through.extend_from_slice(&returned);
+                CommandAction {
+                    worker: None,
+                    pass_through,
+                }
             }
         }
     }
 
     /// 取消当前等待或进行中的 ZMODEM 传输。
-    pub fn cancel(&mut self) {
+    ///
+    /// - 提示卡片尚未点击「选择…」时取消：按忽略处理，**不发 CAN**，进入冷却期；
+    /// - 打开选择框后取消：已接管输出，归还缓冲字节并发正规 `CAN_ABORT`，进入冷却期；
+    /// - 传输进行中取消：置位取消标志，由工作线程发送 `CAN_ABORT` 并经 `finish_worker` 收尾。
+    pub fn cancel(&mut self) -> Vec<u8> {
+        let now = Instant::now();
         match &self.state {
-            State::Idle => {}
-            State::WaitingForUser { direction, .. } => {
-                let dir = *direction;
-                self.state = State::Idle;
+            State::Idle => Vec::new(),
+            State::Prompting { .. } => {
+                let State::Prompting { direction, .. } =
+                    std::mem::replace(&mut self.state, State::Idle)
+                else {
+                    return Vec::new();
+                };
                 self.detector.reset();
-                let _ = self.out_tx.try_send(CAN_ABORT.to_vec());
-                let cancelled = ZmodemOutcome::Cancelled { direction: dir };
+                self.enter_cooldown(now);
+                let _ = self
+                    .events_tx
+                    .send(ZmodemBridgeEvent::OfferDismissed { direction });
+                Vec::new()
+            }
+            State::WaitingForPicker { .. } => {
+                let State::WaitingForPicker {
+                    direction,
+                    buffered_rx,
+                    ..
+                } = std::mem::replace(&mut self.state, State::Idle)
+                else {
+                    return Vec::new();
+                };
+                self.detector.reset();
+                self.enter_cooldown(now);
+                let _ = self.abort_tx.send(CAN_ABORT.to_vec());
+                let cancelled = ZmodemOutcome::Cancelled { direction };
                 let _ = self.events_tx.send(ZmodemBridgeEvent::Finished(cancelled));
+                buffered_rx
             }
             State::Transferring { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
+                Vec::new()
             }
         }
     }
@@ -255,7 +601,7 @@ impl ZmodemBridge {
     pub fn shutdown(&mut self) {
         match &self.state {
             State::Idle => {}
-            State::WaitingForUser { .. } => {
+            State::Prompting { .. } | State::WaitingForPicker { .. } => {
                 self.state = State::Idle;
                 self.detector.reset();
             }
@@ -265,14 +611,22 @@ impl ZmodemBridge {
         }
     }
 
-    /// 工作线程结束后收尾：切回空闲并归还剩余字节（同时发 `Finished` 事件）。
+    /// 工作线程结束后收尾：切回空闲并归还剩余字节（含工作线程退出后到达的字节），同时发 `Finished` 事件。
     pub fn finish_worker(&mut self, done: WorkerDone) -> Vec<u8> {
-        self.state = State::Idle;
+        let mut leftover = done.leftover;
+        if let State::Transferring { post_worker_rx, .. } =
+            std::mem::replace(&mut self.state, State::Idle)
+        {
+            leftover.extend_from_slice(&post_worker_rx);
+        }
         self.detector.reset();
+        if matches!(done.outcome, ZmodemOutcome::Cancelled { .. }) {
+            self.enter_cooldown(Instant::now());
+        }
         let _ = self
             .events_tx
             .send(ZmodemBridgeEvent::Finished(done.outcome));
-        done.leftover
+        leftover
     }
 
     fn spawn_worker(&mut self, task: WorkerTask) -> oneshot::Receiver<WorkerDone> {
@@ -286,16 +640,19 @@ impl ZmodemBridge {
         self.state = State::Transferring {
             cancel: Arc::clone(&cancel),
             rx_tx,
+            post_worker_rx: Vec::new(),
         };
 
         let config = self.config.clone();
         let out_tx = self.out_tx.clone();
+        let abort_tx = self.abort_tx.clone();
         let events_tx = self.events_tx.clone();
         let builder = std::thread::Builder::new().name("zeeterm-zmodem".to_owned());
         let spawned = builder.spawn(move || {
             let io = WorkerIo {
                 rx_rx,
                 out_tx,
+                abort_tx,
                 events_tx,
                 cancel,
                 config,
@@ -317,7 +674,7 @@ impl ZmodemBridge {
         if let Err(err) = spawned {
             self.state = State::Idle;
             self.detector.reset();
-            let _ = self.out_tx.try_send(CAN_ABORT.to_vec());
+            let _ = self.abort_tx.send(CAN_ABORT.to_vec());
             let (err_tx, err_rx) = oneshot::channel();
             let _ = err_tx.send(WorkerDone {
                 outcome: ZmodemOutcome::Failed {
@@ -334,6 +691,15 @@ impl ZmodemBridge {
     }
 }
 
+fn prepend_bytes(mut prefix: Vec<u8>, bytes: Vec<u8>) -> Vec<u8> {
+    if prefix.is_empty() {
+        bytes
+    } else {
+        prefix.extend_from_slice(&bytes);
+        prefix
+    }
+}
+
 enum WorkerTask {
     Receive {
         dir: PathBuf,
@@ -346,9 +712,18 @@ enum WorkerTask {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendStop {
+    Cancelled,
+    Timeout,
+    TotalTimeout,
+    Disconnected,
+}
+
 struct WorkerIo {
     rx_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: tokio_mpsc::Sender<Vec<u8>>,
+    abort_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
     events_tx: tokio_mpsc::UnboundedSender<ZmodemBridgeEvent>,
     cancel: Arc<AtomicBool>,
     config: ZmodemConfig,
@@ -372,15 +747,74 @@ impl WorkerIo {
         }
     }
 
-    fn send_bytes(&self, bytes: Vec<u8>) -> bool {
+    /// 带取消检测和超时的发送循环，通道满时不会永久阻塞。
+    fn send_bytes(&self, mut bytes: Vec<u8>) -> Result<(), SendStop> {
         if bytes.is_empty() {
-            return true;
+            return Ok(());
         }
-        self.out_tx.blocking_send(bytes).is_ok()
+        let Some(total_rem) = self.remaining_total() else {
+            return Err(SendStop::TotalTimeout);
+        };
+        let deadline = Instant::now() + self.config.header_timeout.min(total_rem);
+        loop {
+            if self.is_cancelled() {
+                return Err(SendStop::Cancelled);
+            }
+            if self.remaining_total().is_none() {
+                return Err(SendStop::TotalTimeout);
+            }
+            match self.out_tx.try_send(bytes) {
+                Ok(()) => return Ok(()),
+                Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(SendStop::Disconnected);
+                }
+                Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                    bytes = returned;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return if self.remaining_total().is_none() {
+                            Err(SendStop::TotalTimeout)
+                        } else {
+                            Err(SendStop::Timeout)
+                        };
+                    }
+                    let wait = (deadline - now).min(SEND_POLL_WAIT);
+                    std::thread::sleep(wait);
+                }
+            }
+        }
     }
 
+    fn send_stop_outcome(&self, direction: ZmodemDirection, stop: SendStop) -> ZmodemOutcome {
+        match stop {
+            SendStop::Cancelled => {
+                self.send_abort();
+                ZmodemOutcome::Cancelled { direction }
+            }
+            SendStop::TotalTimeout => {
+                self.send_abort();
+                ZmodemOutcome::Failed {
+                    direction,
+                    error: ZmodemError::TotalTimeout,
+                }
+            }
+            SendStop::Timeout => {
+                self.send_abort();
+                ZmodemOutcome::Failed {
+                    direction,
+                    error: ZmodemError::WriteFailed,
+                }
+            }
+            SendStop::Disconnected => ZmodemOutcome::Failed {
+                direction,
+                error: ZmodemError::Disconnected,
+            },
+        }
+    }
+
+    /// 通过独立高优先级中止通道发送 `CAN_ABORT`，通道满时也绝不丢弃。
     fn send_abort(&self) {
-        let _ = self.out_tx.try_send(CAN_ABORT.to_vec());
+        let _ = self.abort_tx.send(CAN_ABORT.to_vec());
     }
 
     fn drain_nonblocking(&mut self) {
@@ -530,11 +964,9 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
     let zrinit_flags = CANFDX | CANOVIO | CANFC32 | if io.config.esc_ctl { ESCCTL } else { 0 };
     let zrinit = ZHeader::zrinit(zrinit_flags, 0);
 
-    if !io.send_bytes(zrinit.encode_hex()) {
-        return io.finish_with_leftover(ZmodemOutcome::Failed {
-            direction,
-            error: ZmodemError::WriteFailed,
-        });
+    if let Err(stop) = io.send_bytes(zrinit.encode_hex()) {
+        let outcome = io.send_stop_outcome(direction, stop);
+        return io.finish_with_leftover(outcome);
     }
 
     let mut files_done = 0usize;
@@ -604,14 +1036,12 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                     Some(part) => ZHeader::with_pos(FrameType::Zrpos, part.pos as u32),
                     None => zrinit,
                 };
-                if !io.send_bytes(reply.encode_hex()) {
+                if let Err(stop) = io.send_bytes(reply.encode_hex()) {
                     if let Some(part) = current.take() {
                         part.cleanup();
                     }
-                    return io.finish_with_leftover(ZmodemOutcome::Failed {
-                        direction,
-                        error: ZmodemError::WriteFailed,
-                    });
+                    let outcome = io.send_stop_outcome(direction, stop);
+                    return io.finish_with_leftover(outcome);
                 }
                 continue;
             }
@@ -641,11 +1071,11 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         error: ZmodemError::TooManyRetries,
                     });
                 }
-                if current.is_none() && !io.send_bytes(zrinit.encode_hex()) {
-                    return io.finish_with_leftover(ZmodemOutcome::Failed {
-                        direction,
-                        error: ZmodemError::WriteFailed,
-                    });
+                if current.is_none() {
+                    if let Err(stop) = io.send_bytes(zrinit.encode_hex()) {
+                        let outcome = io.send_stop_outcome(direction, stop);
+                        return io.finish_with_leftover(outcome);
+                    }
                 }
             }
             FrameType::Zsinit => {
@@ -667,14 +1097,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 let _ = remote_esc_ctl;
                 match io.read_subpacket(use_crc32, io.config.header_timeout) {
                     Ok(_) => {
-                        if !io.send_bytes(ZHeader::with_pos(FrameType::Zack, 0).encode_hex()) {
+                        if let Err(stop) =
+                            io.send_bytes(ZHeader::with_pos(FrameType::Zack, 0).encode_hex())
+                        {
                             if let Some(part) = current.take() {
                                 part.cleanup();
                             }
-                            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                direction,
-                                error: ZmodemError::WriteFailed,
-                            });
+                            let outcome = io.send_stop_outcome(direction, stop);
+                            return io.finish_with_leftover(outcome);
                         }
                     }
                     Err(ReadStop::Cancelled | ReadStop::RemoteAbort) => {
@@ -806,14 +1236,12 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                             true,
                         );
                         let zrpos = ZHeader::with_pos(FrameType::Zrpos, 0).encode_hex();
-                        if !io.send_bytes(zrpos) {
+                        if let Err(stop) = io.send_bytes(zrpos) {
                             if let Some(part) = current.take() {
                                 part.cleanup();
                             }
-                            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                direction,
-                                error: ZmodemError::WriteFailed,
-                            });
+                            let outcome = io.send_stop_outcome(direction, stop);
+                            return io.finish_with_leftover(outcome);
                         }
                     }
                     Err(err) => {
@@ -915,20 +1343,14 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                                 speed_bps,
                             };
                             io.emit_progress(progress, false);
-                            if end.expects_ack()
-                                && !io.send_bytes(
+                            if end.expects_ack() {
+                                if let Err(stop) = io.send_bytes(
                                     ZHeader::with_pos(FrameType::Zack, part.pos as u32)
                                         .encode_hex(),
-                                )
-                            {
-                                stream_err = Some((
-                                    ZmodemOutcome::Failed {
-                                        direction,
-                                        error: ZmodemError::WriteFailed,
-                                    },
-                                    false,
-                                ));
-                                break;
+                                ) {
+                                    stream_err = Some((io.send_stop_outcome(direction, stop), false));
+                                    break;
+                                }
                             }
                             if !end.frame_continues() {
                                 break;
@@ -1084,11 +1506,9 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                     );
                 }
                 retries = 0;
-                if !io.send_bytes(zrinit.encode_hex()) {
-                    return io.finish_with_leftover(ZmodemOutcome::Failed {
-                        direction,
-                        error: ZmodemError::WriteFailed,
-                    });
+                if let Err(stop) = io.send_bytes(zrinit.encode_hex()) {
+                    let outcome = io.send_stop_outcome(direction, stop);
+                    return io.finish_with_leftover(outcome);
                 }
             }
             FrameType::Zfin => {
@@ -1270,11 +1690,9 @@ fn run_sender(
         let zfile_sub_pkt = encode_subpacket(&zfile_sub, SubpacketEnd::Zcrcw, use_crc32, esc_ctl);
         let mut zfile_packet = encode_header(&zfile_hdr, use_crc32, esc_ctl);
         zfile_packet.extend_from_slice(&zfile_sub_pkt);
-        if !io.send_bytes(zfile_packet) {
-            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                direction,
-                error: ZmodemError::WriteFailed,
-            });
+        if let Err(stop) = io.send_bytes(zfile_packet) {
+            let outcome = io.send_stop_outcome(direction, stop);
+            return io.finish_with_leftover(outcome);
         }
         let mut zfile_sent_at = Instant::now();
 
@@ -1305,11 +1723,9 @@ fn run_sender(
                         let crc_val = compute_file_crc32(&mut file, u64::from(hdr.pos()));
                         let zcrc = ZHeader::with_pos(FrameType::Zcrc, crc_val);
                         let pkt = encode_header(&zcrc, use_crc32, esc_ctl);
-                        if !io.send_bytes(pkt) {
-                            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                direction,
-                                error: ZmodemError::WriteFailed,
-                            });
+                        if let Err(stop) = io.send_bytes(pkt) {
+                            let outcome = io.send_stop_outcome(direction, stop);
+                            return io.finish_with_leftover(outcome);
                         }
                     }
                     FrameType::Zrinit => {
@@ -1333,11 +1749,9 @@ fn run_sender(
                             );
                             let mut resend = encode_header(&zfile_hdr, use_crc32, esc_ctl);
                             resend.extend_from_slice(&sub_pkt);
-                            if !io.send_bytes(resend) {
-                                return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                    direction,
-                                    error: ZmodemError::WriteFailed,
-                                });
+                            if let Err(stop) = io.send_bytes(resend) {
+                                let outcome = io.send_stop_outcome(direction, stop);
+                                return io.finish_with_leftover(outcome);
                             }
                             zfile_sent_at = Instant::now();
                         }
@@ -1355,11 +1769,9 @@ fn run_sender(
                             encode_subpacket(&zfile_sub, SubpacketEnd::Zcrcw, use_crc32, esc_ctl);
                         let mut resend = encode_header(&zfile_hdr, use_crc32, esc_ctl);
                         resend.extend_from_slice(&sub_pkt);
-                        if !io.send_bytes(resend) {
-                            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                direction,
-                                error: ZmodemError::WriteFailed,
-                            });
+                        if let Err(stop) = io.send_bytes(resend) {
+                            let outcome = io.send_stop_outcome(direction, stop);
+                            return io.finish_with_leftover(outcome);
                         }
                         zfile_sent_at = Instant::now();
                     }
@@ -1411,11 +1823,9 @@ fn run_sender(
                         encode_subpacket(&zfile_sub, SubpacketEnd::Zcrcw, use_crc32, esc_ctl);
                     let mut resend = encode_header(&zfile_hdr, use_crc32, esc_ctl);
                     resend.extend_from_slice(&sub_pkt);
-                    if !io.send_bytes(resend) {
-                        return io.finish_with_leftover(ZmodemOutcome::Failed {
-                            direction,
-                            error: ZmodemError::WriteFailed,
-                        });
+                    if let Err(stop) = io.send_bytes(resend) {
+                        let outcome = io.send_stop_outcome(direction, stop);
+                        return io.finish_with_leftover(outcome);
                     }
                     zfile_sent_at = Instant::now();
                 }
@@ -1483,15 +1893,13 @@ fn run_sender(
             }
 
             // 发 ZDATA(offset) 帧头。
-            if !io.send_bytes(encode_header(
+            if let Err(stop) = io.send_bytes(encode_header(
                 &ZHeader::with_pos(FrameType::Zdata, offset as u32),
                 use_crc32,
                 esc_ctl,
             )) {
-                return io.finish_with_leftover(ZmodemOutcome::Failed {
-                    direction,
-                    error: ZmodemError::WriteFailed,
-                });
+                let outcome = io.send_stop_outcome(direction, stop);
+                return io.finish_with_leftover(outcome);
             }
 
             let mut window_sent = 0usize;
@@ -1560,21 +1968,17 @@ fn run_sender(
                     if !sent_any_subpacket {
                         let empty_end =
                             encode_subpacket(&[], SubpacketEnd::Zcrce, use_crc32, esc_ctl);
-                        if !io.send_bytes(empty_end) {
-                            return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                direction,
-                                error: ZmodemError::WriteFailed,
-                            });
+                        if let Err(stop) = io.send_bytes(empty_end) {
+                            let outcome = io.send_stop_outcome(direction, stop);
+                            return io.finish_with_leftover(outcome);
                         }
                     }
                     // 文件已经发完，发 ZEOF。
                     let zeof = ZHeader::with_pos(FrameType::Zeof, offset as u32);
                     let pkt = encode_header(&zeof, use_crc32, esc_ctl);
-                    if !io.send_bytes(pkt) {
-                        return io.finish_with_leftover(ZmodemOutcome::Failed {
-                            direction,
-                            error: ZmodemError::WriteFailed,
-                        });
+                    if let Err(stop) = io.send_bytes(pkt) {
+                        let outcome = io.send_stop_outcome(direction, stop);
+                        return io.finish_with_leftover(outcome);
                     }
                     // 等远端 ZRINIT（或 ZRPOS 重传 / ZSKIP）。
                     match wait_after_eof(&mut io) {
@@ -1625,11 +2029,9 @@ fn run_sender(
                 };
 
                 let pkt = encode_subpacket(&buf[..read_n], end, use_crc32, esc_ctl);
-                if !io.send_bytes(pkt) {
-                    return io.finish_with_leftover(ZmodemOutcome::Failed {
-                        direction,
-                        error: ZmodemError::WriteFailed,
-                    });
+                if let Err(stop) = io.send_bytes(pkt) {
+                    let outcome = io.send_stop_outcome(direction, stop);
+                    return io.finish_with_leftover(outcome);
                 }
 
                 let speed_bps =
@@ -1708,11 +2110,9 @@ fn run_sender(
     }
 
     // 全部文件发完：ZFIN -> 等 ZFIN -> 发 "OO"。
-    if !io.send_bytes(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex()) {
-        return io.finish_with_leftover(ZmodemOutcome::Failed {
-            direction,
-            error: ZmodemError::WriteFailed,
-        });
+    if let Err(stop) = io.send_bytes(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex()) {
+        let outcome = io.send_stop_outcome(direction, stop);
+        return io.finish_with_leftover(outcome);
     }
     let deadline = Instant::now() + io.config.header_timeout;
     let mut zfin_retries = 0usize;
@@ -1878,12 +2278,16 @@ mod tests {
         std::fs::write(dst_dir.path().join("hello.txt"), b"existing").expect("seed existing");
 
         let (a_to_b_tx, mut a_to_b_rx) = tokio_mpsc::channel::<Vec<u8>>(64);
+        let (a_abort_tx, _a_abort_rx) = tokio_mpsc::unbounded_channel();
         let (b_to_a_tx, mut b_to_a_rx) = tokio_mpsc::channel::<Vec<u8>>(64);
+        let (b_abort_tx, _b_abort_rx) = tokio_mpsc::unbounded_channel();
         let (a_ev_tx, mut a_ev_rx) = tokio_mpsc::unbounded_channel();
         let (b_ev_tx, mut b_ev_rx) = tokio_mpsc::unbounded_channel();
 
-        let mut receiver_bridge = ZmodemBridge::new(ZmodemConfig::default(), a_to_b_tx, a_ev_tx);
-        let mut sender_bridge = ZmodemBridge::new(ZmodemConfig::default(), b_to_a_tx, b_ev_tx);
+        let mut receiver_bridge =
+            ZmodemBridge::new(ZmodemConfig::default(), a_to_b_tx, a_abort_tx, a_ev_tx);
+        let mut sender_bridge =
+            ZmodemBridge::new(ZmodemConfig::default(), b_to_a_tx, b_abort_tx, b_ev_tx);
 
         // 远端（sender）发出 ZRQINIT，接收端检测到 Offer(Receive)。
         let zrqinit = ZHeader::with_pos(FrameType::Zrqinit, 0).encode_hex();
@@ -1896,6 +2300,7 @@ mod tests {
         let recv_cmd = ZmodemCommand::AcceptReceive(dst_dir.path().to_path_buf());
         let mut recv_done = receiver_bridge
             .handle_command(recv_cmd)
+            .worker
             .expect("receiver worker");
 
         // 接收端会立刻发出 ZRINIT，用它触发发送端 Offer(Send)。
@@ -1907,6 +2312,7 @@ mod tests {
         let send_cmd = ZmodemCommand::AcceptSend(vec![file_a, file_b]);
         let mut send_done = sender_bridge
             .handle_command(send_cmd)
+            .worker
             .expect("sender worker");
 
         let mut recv_result = None;
@@ -1979,25 +2385,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_while_waiting_sends_can_abort_and_returns_idle() {
-        let (out_tx, mut out_rx) = tokio_mpsc::channel(8);
+    async fn cancelling_prompt_does_not_send_can_and_cancelling_picker_returns_buffer_and_sends_can(
+    ) {
+        let (out_tx, _out_rx) = tokio_mpsc::channel(8);
+        let (abort_tx, mut abort_rx) = tokio_mpsc::unbounded_channel();
         let (ev_tx, mut ev_rx) = tokio_mpsc::unbounded_channel();
-        let mut bridge = ZmodemBridge::new(ZmodemConfig::default(), out_tx, ev_tx);
+        let mut bridge = ZmodemBridge::new(
+            ZmodemConfig {
+                cooldown: Duration::ZERO,
+                ..Default::default()
+            },
+            out_tx,
+            abort_tx,
+            ev_tx,
+        );
 
+        // 1. 卡片展示期间（尚未点「选择…」）：不吞输出，忽略/取消不发 CAN。
         let zrinit = ZHeader::zrinit(CANFDX | CANFC32, 0).encode_hex();
-        let _ = bridge.feed_rx(zrinit);
+        let _ = bridge.feed_rx(zrinit.clone());
         assert!(bridge.is_active());
+        assert!(!bridge.is_capturing());
+        let FeedAction::Pass { bytes, .. } = bridge.feed_rx(b"normal output".to_vec()) else {
+            panic!("卡片期间不能吞终端输出");
+        };
+        assert_eq!(bytes, b"normal output");
 
-        bridge.cancel();
+        let returned = bridge.cancel();
+        assert!(returned.is_empty());
         assert!(!bridge.is_active());
-        assert_eq!(out_rx.recv().await.as_deref(), Some(CAN_ABORT.as_slice()));
+        assert!(
+            abort_rx.try_recv().is_err(),
+            "卡片未确认前取消绝不能往远端发 CAN"
+        );
         let mut events = Vec::new();
         while let Ok(ev) = ev_rx.try_recv() {
             events.push(ev);
         }
-        let cancelled = ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
+        assert!(events.contains(&ZmodemBridgeEvent::OfferDismissed {
             direction: ZmodemDirection::Send,
-        });
-        assert!(events.contains(&cancelled));
+        }));
+
+        // 2. 点击「选择…」进入选择框后取消：归还缓冲输出并经高优先级通道发 CAN_ABORT。
+        let _ = bridge.feed_rx(zrinit);
+        let _ = bridge.handle_command(ZmodemCommand::BeginPicker);
+        assert!(bridge.is_capturing());
+        assert_eq!(
+            bridge.feed_rx(b"buffered while picker open".to_vec()),
+            FeedAction::Consumed
+        );
+        let action = bridge.handle_command(ZmodemCommand::Cancel);
+        assert_eq!(action.pass_through, b"buffered while picker open");
+        assert_eq!(
+            abort_rx.recv().await.as_deref(),
+            Some(CAN_ABORT.as_slice())
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&ZmodemBridgeEvent::Finished(ZmodemOutcome::Cancelled {
+            direction: ZmodemDirection::Send,
+        })));
     }
 }

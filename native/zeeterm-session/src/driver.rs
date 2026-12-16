@@ -56,8 +56,13 @@ pub enum SessionEvent {
         generation: u64,
         marker: String,
     },
-    /// 检测到远端发起 ZMODEM（`sz` / `rz`），等界面选目录或文件。
+    /// 检测到远端发起 ZMODEM（`sz` / `rz`），等界面在窗格内显示提示卡片。
     ZmodemOffer {
+        generation: u64,
+        direction: ZmodemDirection,
+    },
+    /// ZMODEM 提示卡片已忽略、超时或本会话禁用，安静关闭卡片。
+    ZmodemOfferDismissed {
         generation: u64,
         direction: ZmodemDirection,
     },
@@ -126,11 +131,20 @@ pub trait SessionBackend: Send {
     /// 默认不处理：没有真实远端的写端（回环演示、占位）若把它回显出来，会在屏幕上冒出乱码。
     fn send_reply(&mut self, _generation: u64, _bytes: Vec<u8>) {}
 
+    /// 用户点击卡片上的「选择…」，开始接管远端输出等待原生选择框结果。
+    fn zmodem_begin_picker(&mut self, _generation: u64) {}
+
     /// 接受 ZMODEM 接收请求（`sz`），将文件保存到 `dir`。
     fn zmodem_accept_receive(&mut self, _generation: u64, _dir: PathBuf) {}
 
     /// 接受 ZMODEM 发送请求（`rz`），将 `files` 发往远端。
     fn zmodem_accept_send(&mut self, _generation: u64, _files: Vec<PathBuf>) {}
+
+    /// 忽略当前 ZMODEM 邀请（不发 CAN，进入冷却期）。
+    fn zmodem_dismiss(&mut self, _generation: u64) {}
+
+    /// 本会话内禁用 ZMODEM 检测。
+    fn zmodem_disable_session(&mut self, _generation: u64) {}
 
     /// 取消当前等待或进行中的 ZMODEM 传输。
     fn zmodem_cancel(&mut self, _generation: u64) {}
@@ -226,6 +240,7 @@ pub struct SessionDriver<F: ByteFilter> {
     /// 上一次 `poll` 是不是因为预算用完而停下的（通道里可能还有积压）。
     backlog: bool,
     zmodem_offer: Option<ZmodemDirection>,
+    zmodem_offer_dismissed: bool,
     zmodem_progress: Option<ZmodemProgress>,
     zmodem_finished: Option<ZmodemOutcome>,
 }
@@ -238,6 +253,7 @@ impl<F: ByteFilter> SessionDriver<F> {
             exited: None,
             backlog: false,
             zmodem_offer: None,
+            zmodem_offer_dismissed: false,
             zmodem_progress: None,
             zmodem_finished: None,
         }
@@ -318,8 +334,16 @@ impl<F: ByteFilter> SessionDriver<F> {
                 } => {
                     if generation == self.pump.generation() {
                         self.zmodem_offer = Some(direction);
+                        self.zmodem_offer_dismissed = false;
                         self.zmodem_progress = None;
                         self.zmodem_finished = None;
+                        changed = true;
+                    }
+                }
+                SessionEvent::ZmodemOfferDismissed { generation, .. } => {
+                    if generation == self.pump.generation() {
+                        self.zmodem_offer = None;
+                        self.zmodem_offer_dismissed = true;
                         changed = true;
                     }
                 }
@@ -338,6 +362,7 @@ impl<F: ByteFilter> SessionDriver<F> {
                 } => {
                     if generation == self.pump.generation() {
                         self.zmodem_offer = None;
+                        self.zmodem_offer_dismissed = false;
                         self.zmodem_progress = None;
                         self.zmodem_finished = Some(outcome);
                         changed = true;
@@ -387,6 +412,10 @@ impl<F: ByteFilter> SessionDriver<F> {
 
     pub fn take_zmodem_offer(&mut self) -> Option<ZmodemDirection> {
         self.zmodem_offer.take()
+    }
+
+    pub fn take_zmodem_offer_dismissed(&mut self) -> bool {
+        std::mem::take(&mut self.zmodem_offer_dismissed)
     }
 
     pub fn zmodem_progress(&self) -> Option<&ZmodemProgress> {

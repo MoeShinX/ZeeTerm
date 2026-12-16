@@ -77,6 +77,7 @@ pub(super) fn start(
     let closed = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = watch::channel(false);
     let (zmodem_out_tx, zmodem_out_rx) = tokio_mpsc::channel::<Vec<u8>>(32);
+    let (zmodem_abort_tx, zmodem_abort_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
     let (zmodem_ev_tx, zmodem_ev_rx) = tokio_mpsc::unbounded_channel();
     let zmodem = Arc::new(Mutex::new(ZmodemBridge::new(
         ZmodemConfig {
@@ -84,6 +85,7 @@ pub(super) fn start(
             ..Default::default()
         },
         zmodem_out_tx,
+        zmodem_abort_tx,
         zmodem_ev_tx,
     )));
 
@@ -125,6 +127,7 @@ pub(super) fn start(
                     done_rx,
                     &zmodem,
                     zmodem_out_rx,
+                    zmodem_abort_rx,
                     zmodem_ev_rx,
                 );
                 let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
@@ -187,6 +190,9 @@ fn read_loop(
 enum SerialWriteTurn {
     Stop,
     Command(BackendCommand),
+    ZmodemCancel,
+    ZmodemTick,
+    ZmodemAbort(Vec<u8>),
     ZmodemOut(Vec<u8>),
     ZmodemEvent(ZmodemBridgeEvent),
     ZmodemDone(Option<WorkerDone>),
@@ -211,12 +217,14 @@ fn write_loop(
     mut done: watch::Receiver<bool>,
     zmodem: &Arc<Mutex<ZmodemBridge>>,
     mut zmodem_out_rx: tokio_mpsc::Receiver<Vec<u8>>,
+    mut zmodem_abort_rx: tokio_mpsc::UnboundedReceiver<Vec<u8>>,
     mut zmodem_ev_rx: tokio_mpsc::UnboundedReceiver<ZmodemBridgeEvent>,
 ) {
     // 串口没有窗口大小这回事，最新尺寸那一路不用。
     let BackendEnds {
         mut commands,
         mut closing,
+        mut zmodem_cancel,
         ..
     } = ends;
     let Ok(event) = IoEvent::new() else {
@@ -231,11 +239,24 @@ fn write_loop(
     let mut warned_timeout = false;
     let mut zmodem_done: Option<oneshot::Receiver<WorkerDone>> = None;
     loop {
+        let wait_tick = {
+            let bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+            bridge.needs_timeout_tick()
+        };
         let turn = runtime.block_on(async {
             tokio::select! {
                 _ = closing.changed() => SerialWriteTurn::Stop,
                 _ = done.changed() => SerialWriteTurn::Stop,
+                changed = zmodem_cancel.changed() => {
+                    if changed.is_err() {
+                        SerialWriteTurn::Stop
+                    } else {
+                        let _ = zmodem_cancel.borrow_and_update();
+                        SerialWriteTurn::ZmodemCancel
+                    }
+                }
                 Some(ev) = zmodem_ev_rx.recv() => SerialWriteTurn::ZmodemEvent(ev),
+                Some(bytes) = zmodem_abort_rx.recv() => SerialWriteTurn::ZmodemAbort(bytes),
                 Some(bytes) = zmodem_out_rx.recv() => SerialWriteTurn::ZmodemOut(bytes),
                 done_res = wait_zmodem_done(&mut zmodem_done) => {
                     SerialWriteTurn::ZmodemDone(done_res)
@@ -244,21 +265,66 @@ fn write_loop(
                     Some(cmd) => SerialWriteTurn::Command(cmd),
                     None => SerialWriteTurn::Stop,
                 },
+                _ = tokio::time::sleep(Duration::from_secs(1)), if wait_tick => SerialWriteTurn::ZmodemTick,
             }
         });
         match turn {
             SerialWriteTurn::Stop => break,
             SerialWriteTurn::ZmodemEvent(ev) => out.zmodem_event(ev),
-            SerialWriteTurn::ZmodemOut(wire) => match comm.write_all(&event, &wire) {
-                Ok(WriteOutcome::Written | WriteOutcome::TimedOut) => {}
-                Ok(WriteOutcome::Stopped) => break,
-                Err(error) => {
-                    if !closed.load(Ordering::Acquire) {
-                        out.error(io_failure_message(label, &error, true));
-                    }
+            SerialWriteTurn::ZmodemCancel => {
+                while zmodem_out_rx.try_recv().is_ok() {}
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                let returned = bridge.cancel();
+                drop(bridge);
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    out.zmodem_event(ev);
+                }
+                if !returned.is_empty() && !out.data(leftover_decoder.decode(&returned)) {
                     break;
                 }
-            },
+            }
+            SerialWriteTurn::ZmodemTick => {
+                let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
+                let returned = bridge.check_timeout();
+                drop(bridge);
+                while let Ok(ev) = zmodem_ev_rx.try_recv() {
+                    out.zmodem_event(ev);
+                }
+                if !returned.is_empty() && !out.data(leftover_decoder.decode(&returned)) {
+                    break;
+                }
+            }
+            SerialWriteTurn::ZmodemAbort(wire) => {
+                while zmodem_out_rx.try_recv().is_ok() {}
+                match comm.write_all(&event, &wire) {
+                    Ok(WriteOutcome::Written | WriteOutcome::TimedOut) => {}
+                    Ok(WriteOutcome::Stopped) => break,
+                    Err(error) => {
+                        if !closed.load(Ordering::Acquire) {
+                            out.error(io_failure_message(label, &error, true));
+                        }
+                        break;
+                    }
+                }
+            }
+            SerialWriteTurn::ZmodemOut(wire) => {
+                let wire = if let Ok(abort_wire) = zmodem_abort_rx.try_recv() {
+                    while zmodem_out_rx.try_recv().is_ok() {}
+                    abort_wire
+                } else {
+                    wire
+                };
+                match comm.write_all(&event, &wire) {
+                    Ok(WriteOutcome::Written | WriteOutcome::TimedOut) => {}
+                    Ok(WriteOutcome::Stopped) => break,
+                    Err(error) => {
+                        if !closed.load(Ordering::Acquire) {
+                            out.error(io_failure_message(label, &error, true));
+                        }
+                        break;
+                    }
+                }
+            }
             SerialWriteTurn::ZmodemDone(done_res) => {
                 zmodem_done = None;
                 while let Ok(ev) = zmodem_ev_rx.try_recv() {
@@ -323,13 +389,18 @@ fn write_loop(
             }
             SerialWriteTurn::Command(BackendCommand::Zmodem(cmd)) => {
                 let mut bridge = zmodem.lock().unwrap_or_else(|p| p.into_inner());
-                let worker = bridge.handle_command(cmd);
+                let action = bridge.handle_command(cmd);
                 drop(bridge);
-                if let Some(rx) = worker {
+                if let Some(rx) = action.worker {
                     zmodem_done = Some(rx);
                 }
                 while let Ok(ev) = zmodem_ev_rx.try_recv() {
                     out.zmodem_event(ev);
+                }
+                if !action.pass_through.is_empty()
+                    && !out.data(leftover_decoder.decode(&action.pass_through))
+                {
+                    break;
                 }
             }
             // 串口没有窗口大小；Close 走关闭信号。

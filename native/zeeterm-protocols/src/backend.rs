@@ -78,6 +78,10 @@ impl EventOut {
                 generation: self.generation,
                 direction,
             },
+            ZmodemBridgeEvent::OfferDismissed { direction } => SessionEvent::ZmodemOfferDismissed {
+                generation: self.generation,
+                direction,
+            },
             ZmodemBridgeEvent::Progress(progress) => SessionEvent::ZmodemProgress {
                 generation: self.generation,
                 progress,
@@ -97,6 +101,8 @@ pub struct StreamBackend {
     /// 窗口大小是"最新状态"：只有最后一次有意义，不排进（可能已满的）命令队列，写进这个槽，
     /// 会话任务有空时取最新的一个。
     resizes: watch::Sender<Option<Size>>,
+    /// ZMODEM 取消信号：独立于命令队列，发送缓冲满时也能立刻通知会话取消传输。
+    zmodem_cancel: watch::Sender<u64>,
     notices: Sender<SessionEvent>,
     generation: u64,
     /// 已经提示过"输入被丢弃"，队列恢复之前不重复刷屏。
@@ -109,6 +115,8 @@ pub struct BackendEnds {
     pub closing: watch::Receiver<bool>,
     /// 最新的窗口大小（还没改过是 `None`）。
     pub resizes: watch::Receiver<Option<Size>>,
+    /// ZMODEM 取消信号（每次取消递增计数，不排在写缓冲后面）。
+    pub zmodem_cancel: watch::Receiver<u64>,
 }
 
 impl StreamBackend {
@@ -120,11 +128,13 @@ impl StreamBackend {
         let (commands, command_rx) = mpsc::channel(capacity);
         let (closing, closing_rx) = watch::channel(false);
         let (resizes, resizes_rx) = watch::channel(None);
+        let (zmodem_cancel, zmodem_cancel_rx) = watch::channel(0u64);
         (
             Self {
                 commands,
                 closing,
                 resizes,
+                zmodem_cancel,
                 notices,
                 generation,
                 warned: false,
@@ -133,6 +143,7 @@ impl StreamBackend {
                 commands: command_rx,
                 closing: closing_rx,
                 resizes: resizes_rx,
+                zmodem_cancel: zmodem_cancel_rx,
             },
         )
     }
@@ -193,6 +204,15 @@ impl SessionBackend for StreamBackend {
         let _ = self.commands.try_send(BackendCommand::Reply(bytes));
     }
 
+    fn zmodem_begin_picker(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let _ = self
+            .commands
+            .try_send(BackendCommand::Zmodem(ZmodemCommand::BeginPicker));
+    }
+
     fn zmodem_accept_receive(&mut self, generation: u64, dir: PathBuf) {
         if generation != self.generation {
             return;
@@ -209,12 +229,29 @@ impl SessionBackend for StreamBackend {
         let _ = self.commands.try_send(cmd);
     }
 
+    fn zmodem_dismiss(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let _ = self
+            .commands
+            .try_send(BackendCommand::Zmodem(ZmodemCommand::Dismiss));
+    }
+
+    fn zmodem_disable_session(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let _ = self
+            .commands
+            .try_send(BackendCommand::Zmodem(ZmodemCommand::DisableForSession));
+    }
+
     fn zmodem_cancel(&mut self, generation: u64) {
         if generation != self.generation {
             return;
         }
-        let cmd = BackendCommand::Zmodem(ZmodemCommand::Cancel);
-        let _ = self.commands.try_send(cmd);
+        self.zmodem_cancel.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 

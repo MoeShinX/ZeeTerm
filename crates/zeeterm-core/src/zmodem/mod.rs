@@ -16,7 +16,9 @@ pub mod session;
 
 pub use detector::{DetectOutcome, ZmodemDetector};
 pub use frame::{FrameType, ZHeader};
-pub use session::{FeedAction, WorkerDone, ZmodemBridge, ZmodemBridgeEvent, ZmodemCommand};
+pub use session::{
+    CommandAction, FeedAction, WorkerDone, ZmodemBridge, ZmodemBridgeEvent, ZmodemCommand,
+};
 
 pub use frame::CAN_ABORT;
 
