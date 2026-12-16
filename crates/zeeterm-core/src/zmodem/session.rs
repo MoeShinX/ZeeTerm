@@ -8,7 +8,7 @@
 //! - 传输结束（`ZFIN`+`OO`、取消或出错）后把残留的后续字节（比如紧跟在 `OO` 后面的 shell 提示符）
 //!   完整归还给会话循环，避免吞掉提示符。
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,14 +26,19 @@ use super::frame::{
 
 use super::frame::CAN_ABORT;
 use super::frame::{CANFC32, CANFDX, CANOVIO, ESCCTL};
-use super::sanitize::resolve_download_paths;
-use super::{ZmodemConfig, ZmodemDirection, ZmodemOutcome, ZmodemProgress};
+use super::sanitize::{available_disk_space, create_part_file, finalize_no_overwrite};
+use super::{
+    ZmodemConfig, ZmodemDirection, ZmodemError, ZmodemOutcome, ZmodemProgress,
+    MAX_PROTOCOL_FILE_SIZE,
+};
 
 const MAX_WAIT_BUFFER: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
 const RX_POLL_WAIT: Duration = Duration::from_millis(100);
 const OVER_AND_OUT_WAIT: Duration = Duration::from_millis(350);
+const STALE_ZRINIT_GRACE: Duration = Duration::from_secs(2);
+const DRAIN_BUF_CAP: usize = 256 * 1024;
 const CHUNK_SIZE_STREAM: usize = 8192;
 const CHUNK_SIZE_DEFAULT: usize = 4096;
 
@@ -295,6 +300,7 @@ impl ZmodemBridge {
                 cancel,
                 config,
                 reader: FrameReader::new(),
+                started_at: Instant::now(),
                 last_progress_at: Instant::now() - PROGRESS_INTERVAL,
                 last_progress_bytes: 0,
             };
@@ -316,7 +322,9 @@ impl ZmodemBridge {
             let _ = err_tx.send(WorkerDone {
                 outcome: ZmodemOutcome::Failed {
                     direction,
-                    message: format!("failed to start transfer worker: {err}"),
+                    error: ZmodemError::WorkerStartFailed {
+                        detail: err.to_string(),
+                    },
                 },
                 leftover: Vec::new(),
             });
@@ -345,6 +353,7 @@ struct WorkerIo {
     cancel: Arc<AtomicBool>,
     config: ZmodemConfig,
     reader: FrameReader,
+    started_at: Instant,
     last_progress_at: Instant,
     last_progress_bytes: u64,
 }
@@ -352,6 +361,15 @@ struct WorkerIo {
 impl WorkerIo {
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    fn remaining_total(&self) -> Option<Duration> {
+        let elapsed = self.started_at.elapsed();
+        if elapsed >= self.config.total_timeout {
+            None
+        } else {
+            Some(self.config.total_timeout - elapsed)
+        }
     }
 
     fn send_bytes(&self, bytes: Vec<u8>) -> bool {
@@ -366,16 +384,26 @@ impl WorkerIo {
     }
 
     fn drain_nonblocking(&mut self) {
-        while let Ok(chunk) = self.rx_rx.try_recv() {
-            self.reader.push(&chunk);
+        while self.reader.buf_len() < DRAIN_BUF_CAP {
+            match self.rx_rx.try_recv() {
+                Ok(chunk) => self.reader.push(&chunk),
+                Err(_) => break,
+            }
         }
     }
 
     fn read_header(&mut self, timeout: Duration) -> Result<(HeaderEncoding, ZHeader), ReadStop> {
-        let deadline = Instant::now() + timeout;
+        let Some(total_rem) = self.remaining_total() else {
+            return Err(ReadStop::TotalTimeout);
+        };
+        let effective = timeout.min(total_rem);
+        let deadline = Instant::now() + effective;
         loop {
             if self.is_cancelled() {
                 return Err(ReadStop::Cancelled);
+            }
+            if self.remaining_total().is_none() {
+                return Err(ReadStop::TotalTimeout);
             }
             self.drain_nonblocking();
             match self.reader.try_read_header() {
@@ -386,7 +414,11 @@ impl WorkerIo {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(ReadStop::Timeout);
+                return if self.remaining_total().is_none() {
+                    Err(ReadStop::TotalTimeout)
+                } else {
+                    Err(ReadStop::Timeout)
+                };
             }
             let wait = (deadline - now).min(RX_POLL_WAIT);
             match self.rx_rx.recv_timeout(wait) {
@@ -402,10 +434,17 @@ impl WorkerIo {
         use_crc32: bool,
         timeout: Duration,
     ) -> Result<(Vec<u8>, SubpacketEnd), ReadStop> {
-        let deadline = Instant::now() + timeout;
+        let Some(total_rem) = self.remaining_total() else {
+            return Err(ReadStop::TotalTimeout);
+        };
+        let effective = timeout.min(total_rem);
+        let deadline = Instant::now() + effective;
         loop {
             if self.is_cancelled() {
                 return Err(ReadStop::Cancelled);
+            }
+            if self.remaining_total().is_none() {
+                return Err(ReadStop::TotalTimeout);
             }
             self.drain_nonblocking();
             match self.reader.try_read_subpacket(use_crc32) {
@@ -416,7 +455,11 @@ impl WorkerIo {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(ReadStop::Timeout);
+                return if self.remaining_total().is_none() {
+                    Err(ReadStop::TotalTimeout)
+                } else {
+                    Err(ReadStop::Timeout)
+                };
             }
             let wait = (deadline - now).min(RX_POLL_WAIT);
             match self.rx_rx.recv_timeout(wait) {
@@ -444,7 +487,9 @@ impl WorkerIo {
     }
 
     fn finish_with_leftover(&mut self, outcome: ZmodemOutcome) -> WorkerDone {
-        self.drain_nonblocking();
+        while let Ok(chunk) = self.rx_rx.try_recv() {
+            self.reader.push(&chunk);
+        }
         WorkerDone {
             outcome,
             leftover: self.reader.take_remaining(),
@@ -458,12 +503,12 @@ enum ReadStop {
     RemoteAbort,
     BadCrc,
     Timeout,
+    TotalTimeout,
     Disconnected,
 }
 
 struct OpenPart {
     file: File,
-    final_path: PathBuf,
     part_path: PathBuf,
     name: String,
     expected_size: Option<u64>,
@@ -488,7 +533,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
     if !io.send_bytes(zrinit.encode_hex()) {
         return io.finish_with_leftover(ZmodemOutcome::Failed {
             direction,
-            message: "session write channel closed".to_owned(),
+            error: ZmodemError::WriteFailed,
         });
     }
 
@@ -507,6 +552,16 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
         }
+        if io.remaining_total().is_none() {
+            if let Some(part) = current.take() {
+                part.cleanup();
+            }
+            io.send_abort();
+            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                direction,
+                error: ZmodemError::TotalTimeout,
+            });
+        }
 
         let (enc, hdr) = match io.read_header(io.config.header_timeout) {
             Ok(pair) => pair,
@@ -523,6 +578,16 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 }
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
             }
+            Err(ReadStop::TotalTimeout) => {
+                if let Some(part) = current.take() {
+                    part.cleanup();
+                }
+                io.send_abort();
+                return io.finish_with_leftover(ZmodemOutcome::Failed {
+                    direction,
+                    error: ZmodemError::TotalTimeout,
+                });
+            }
             Err(ReadStop::BadCrc | ReadStop::Timeout) => {
                 retries += 1;
                 if retries > io.config.max_retries {
@@ -532,7 +597,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                     io.send_abort();
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "too many ZMODEM retries/timeouts".to_owned(),
+                        error: ZmodemError::TooManyRetries,
                     });
                 }
                 let reply = match &current {
@@ -545,7 +610,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                     }
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "failed to write ZMODEM reply".to_owned(),
+                        error: ZmodemError::WriteFailed,
                     });
                 }
                 continue;
@@ -556,7 +621,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 }
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: "session disconnected during ZMODEM transfer".to_owned(),
+                    error: ZmodemError::Disconnected,
                 });
             }
         };
@@ -564,30 +629,51 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
         let use_crc32 = enc == HeaderEncoding::Bin32;
         match hdr.kind {
             FrameType::Zrqinit => {
-                // 远端重试的 ZRQINIT，如果还没进文件接收，重发 ZRINIT。
+                // 远端重试的 ZRQINIT 计入重试上限，防止远端无限发 ZRQINIT 拖死会话。
+                retries += 1;
+                if retries > io.config.max_retries {
+                    if let Some(part) = current.take() {
+                        part.cleanup();
+                    }
+                    io.send_abort();
+                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                        direction,
+                        error: ZmodemError::TooManyRetries,
+                    });
+                }
                 if current.is_none() && !io.send_bytes(zrinit.encode_hex()) {
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "failed to send ZRINIT".to_owned(),
+                        error: ZmodemError::WriteFailed,
                     });
                 }
             }
             FrameType::Zsinit => {
-                // 读出 attention 字符串并应答 ZACK(0)。
+                // 读出 attention 字符串并应答 ZACK(0)；重复 ZSINIT 计入重试次数防死循环。
+                retries += 1;
+                if retries > io.config.max_retries {
+                    if let Some(part) = current.take() {
+                        part.cleanup();
+                    }
+                    io.send_abort();
+                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                        direction,
+                        error: ZmodemError::TooManyRetries,
+                    });
+                }
                 if (hdr.zrinit_flags() & ESCCTL) != 0 {
                     remote_esc_ctl = true;
                 }
                 let _ = remote_esc_ctl;
                 match io.read_subpacket(use_crc32, io.config.header_timeout) {
                     Ok(_) => {
-                        retries = 0;
                         if !io.send_bytes(ZHeader::with_pos(FrameType::Zack, 0).encode_hex()) {
                             if let Some(part) = current.take() {
                                 part.cleanup();
                             }
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                message: "failed to send ZACK".to_owned(),
+                                error: ZmodemError::WriteFailed,
                             });
                         }
                     }
@@ -598,94 +684,143 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                     }
-                    Err(_) => {
-                        let _ = io.send_bytes(ZHeader::with_pos(FrameType::Znak, 0).encode_hex());
-                    }
-                }
-            }
-            FrameType::Zfile => {
-                let Ok((payload, _end)) = io.read_subpacket(use_crc32, io.config.header_timeout)
-                else {
-                    retries += 1;
-                    if retries > io.config.max_retries {
-                        io.send_abort();
-                        return io.finish_with_leftover(ZmodemOutcome::Failed {
-                            direction,
-                            message: "failed to read ZFILE metadata".to_owned(),
-                        });
-                    }
-                    let _ = io.send_bytes(ZHeader::with_pos(FrameType::Znak, 0).encode_hex());
-                    continue;
-                };
-                retries = 0;
-                if let Some(old) = current.take() {
-                    old.cleanup();
-                }
-                let info = parse_zfile_info(&payload);
-                if let Some(rem) = info.files_remaining {
-                    total_files_hint = total_files_hint.max(files_done + rem);
-                } else {
-                    total_files_hint = total_files_hint.max(files_done + 1);
-                }
-                match resolve_download_paths(&dir, &info.name) {
-                    Ok((final_path, part_path)) => {
-                        let mut opts = OpenOptions::new();
-                        opts.create(true).truncate(true).write(true);
-                        match opts.open(&part_path) {
-                            Ok(file) => {
-                                let name = final_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(&info.name)
-                                    .to_owned();
-                                let total_bytes = info.size.unwrap_or(0);
-                                current = Some(OpenPart {
-                                    file,
-                                    final_path,
-                                    part_path,
-                                    name: name.clone(),
-                                    expected_size: info.size,
-                                    pos: 0,
-                                    started_at: Instant::now(),
-                                });
-                                io.emit_progress(
-                                    ZmodemProgress {
-                                        direction,
-                                        file_name: name,
-                                        file_index: files_done + 1,
-                                        total_files: total_files_hint,
-                                        transferred: 0,
-                                        total_bytes,
-                                        speed_bps: 0,
-                                    },
-                                    true,
-                                );
-                                let zrpos = ZHeader::with_pos(FrameType::Zrpos, 0).encode_hex();
-                                if !io.send_bytes(zrpos) {
-                                    if let Some(part) = current.take() {
-                                        part.cleanup();
-                                    }
-                                    return io.finish_with_leftover(ZmodemOutcome::Failed {
-                                        direction,
-                                        message: "failed to send ZRPOS".to_owned(),
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, "创建 ZMODEM 临时文件失败，跳过该文件");
-                                let zskip = ZHeader::with_pos(FrameType::Zskip, 0).encode_hex();
-                                let _ = io.send_bytes(zskip);
-                            }
-                        }
-                    }
-                    Err(err) => {
+                    Err(ReadStop::TotalTimeout) => {
                         if let Some(part) = current.take() {
                             part.cleanup();
                         }
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: err.to_string(),
+                            error: ZmodemError::TotalTimeout,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = io.send_bytes(ZHeader::with_pos(FrameType::Znak, 0).encode_hex());
+                    }
+                }
+            }
+            FrameType::Zfile => {
+                let payload = match io.read_subpacket(use_crc32, io.config.header_timeout) {
+                    Ok((payload, _end)) => payload,
+                    Err(ReadStop::Cancelled | ReadStop::RemoteAbort) => {
+                        if let Some(part) = current.take() {
+                            part.cleanup();
+                        }
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
+                    }
+                    Err(ReadStop::TotalTimeout) => {
+                        if let Some(part) = current.take() {
+                            part.cleanup();
+                        }
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::TotalTimeout,
+                        });
+                    }
+                    Err(ReadStop::Disconnected) => {
+                        if let Some(part) = current.take() {
+                            part.cleanup();
+                        }
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::Disconnected,
+                        });
+                    }
+                    Err(_) => {
+                        retries += 1;
+                        if retries > io.config.max_retries {
+                            if let Some(part) = current.take() {
+                                part.cleanup();
+                            }
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::TooManyRetries,
+                            });
+                        }
+                        let _ = io.send_bytes(ZHeader::with_pos(FrameType::Znak, 0).encode_hex());
+                        continue;
+                    }
+                };
+                retries = 0;
+                if let Some(old) = current.take() {
+                    old.cleanup();
+                }
+                let info = parse_zfile_info(&payload);
+                let safe_name = super::sanitize::safe_filename(&info.name);
+                // ZMODEM 协议位置字段只有 32 位，>= 4 GiB 的文件开头直接拒绝。
+                if let Some(size) = info.size {
+                    if size > MAX_PROTOCOL_FILE_SIZE {
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::FileTooLarge {
+                                name: safe_name,
+                                size,
+                            },
+                        });
+                    }
+                    // 有声明大小时先检查保存目录剩余磁盘空间；查不到就跳过检查、不报错。
+                    if let Some(available) = available_disk_space(&dir) {
+                        if available < size {
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::InsufficientDiskSpace {
+                                    name: safe_name,
+                                    required: size,
+                                    available,
+                                },
+                            });
+                        }
+                    }
+                }
+                if let Some(rem) = info.files_remaining {
+                    total_files_hint = total_files_hint.max(files_done + rem);
+                } else {
+                    total_files_hint = total_files_hint.max(files_done + 1);
+                }
+                match create_part_file(&dir, &info.name) {
+                    Ok((name, part_path, file)) => {
+                        let total_bytes = info.size.unwrap_or(0);
+                        current = Some(OpenPart {
+                            file,
+                            part_path,
+                            name: name.clone(),
+                            expected_size: info.size,
+                            pos: 0,
+                            started_at: Instant::now(),
+                        });
+                        io.emit_progress(
+                            ZmodemProgress {
+                                direction,
+                                file_name: name,
+                                file_index: files_done + 1,
+                                total_files: total_files_hint,
+                                transferred: 0,
+                                total_bytes,
+                                speed_bps: 0,
+                            },
+                            true,
+                        );
+                        let zrpos = ZHeader::with_pos(FrameType::Zrpos, 0).encode_hex();
+                        if !io.send_bytes(zrpos) {
+                            if let Some(part) = current.take() {
+                                part.cleanup();
+                            }
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::WriteFailed,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: err,
                         });
                     }
                 }
@@ -693,25 +828,78 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
             FrameType::Zdata => {
                 let offset = u64::from(hdr.pos());
                 let Some(part) = current.as_mut() else {
+                    retries += 1;
+                    if retries > io.config.max_retries {
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::TooManyRetries,
+                        });
+                    }
                     let _ = io.send_bytes(ZHeader::with_pos(FrameType::Zskip, 0).encode_hex());
                     continue;
                 };
                 if offset != part.pos {
+                    retries += 1;
+                    if retries > io.config.max_retries {
+                        if let Some(part) = current.take() {
+                            part.cleanup();
+                        }
+                        io.send_abort();
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::TooManyRetries,
+                        });
+                    }
                     let zrpos = ZHeader::with_pos(FrameType::Zrpos, part.pos as u32).encode_hex();
                     let _ = io.send_bytes(zrpos);
                     continue;
                 }
-                let mut stream_err: Option<ZmodemOutcome> = None;
+                let mut stream_err: Option<(ZmodemOutcome, bool)> = None;
                 let mut need_zrpos = false;
                 loop {
                     match io.read_subpacket(use_crc32, io.config.header_timeout) {
                         Ok((data, end)) => {
                             retries = 0;
+                            let next_pos = part.pos.checked_add(data.len() as u64);
+                            if let Some(declared) = part.expected_size {
+                                if next_pos.is_none_or(|p| p > declared) {
+                                    stream_err = Some((
+                                        ZmodemOutcome::Failed {
+                                            direction,
+                                            error: ZmodemError::ExceededDeclaredSize {
+                                                name: part.name.clone(),
+                                                declared,
+                                            },
+                                        },
+                                        true,
+                                    ));
+                                    break;
+                                }
+                            } else if next_pos.is_none_or(|p| p > io.config.unknown_size_limit) {
+                                stream_err = Some((
+                                    ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::ExceededUnknownSizeLimit {
+                                            name: part.name.clone(),
+                                            limit: io.config.unknown_size_limit,
+                                        },
+                                    },
+                                    true,
+                                ));
+                                break;
+                            }
                             if let Err(err) = part.file.write_all(&data) {
-                                stream_err = Some(ZmodemOutcome::Failed {
-                                    direction,
-                                    message: format!("disk write failed: {err}"),
-                                });
+                                stream_err = Some((
+                                    ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::LocalWriteFailed {
+                                            name: part.name.clone(),
+                                            detail: err.to_string(),
+                                        },
+                                    },
+                                    true,
+                                ));
                                 break;
                             }
                             part.pos = part.pos.saturating_add(data.len() as u64);
@@ -733,46 +921,69 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                                         .encode_hex(),
                                 )
                             {
-                                stream_err = Some(ZmodemOutcome::Failed {
-                                    direction,
-                                    message: "failed to send ZACK".to_owned(),
-                                });
+                                stream_err = Some((
+                                    ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::WriteFailed,
+                                    },
+                                    false,
+                                ));
                                 break;
                             }
                             if !end.frame_continues() {
                                 break;
                             }
                         }
-                        Err(ReadStop::Cancelled | ReadStop::RemoteAbort) => {
-                            stream_err = Some(ZmodemOutcome::Cancelled { direction });
+                        Err(ReadStop::Cancelled) => {
+                            stream_err = Some((ZmodemOutcome::Cancelled { direction }, true));
+                            break;
+                        }
+                        Err(ReadStop::RemoteAbort) => {
+                            stream_err = Some((ZmodemOutcome::Cancelled { direction }, false));
+                            break;
+                        }
+                        Err(ReadStop::TotalTimeout) => {
+                            stream_err = Some((
+                                ZmodemOutcome::Failed {
+                                    direction,
+                                    error: ZmodemError::TotalTimeout,
+                                },
+                                true,
+                            ));
                             break;
                         }
                         Err(ReadStop::BadCrc | ReadStop::Timeout) => {
                             retries += 1;
                             if retries > io.config.max_retries {
-                                stream_err = Some(ZmodemOutcome::Failed {
-                                    direction,
-                                    message: "data subpacket CRC/timeout limit exceeded".to_owned(),
-                                });
+                                stream_err = Some((
+                                    ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::TooManyRetries,
+                                    },
+                                    true,
+                                ));
                             } else {
                                 need_zrpos = true;
                             }
                             break;
                         }
                         Err(ReadStop::Disconnected) => {
-                            stream_err = Some(ZmodemOutcome::Failed {
-                                direction,
-                                message: "session disconnected during ZMODEM data".to_owned(),
-                            });
+                            stream_err = Some((
+                                ZmodemOutcome::Failed {
+                                    direction,
+                                    error: ZmodemError::Disconnected,
+                                },
+                                false,
+                            ));
                             break;
                         }
                     }
                 }
-                if let Some(outcome) = stream_err {
+                if let Some((outcome, should_abort)) = stream_err {
                     if let Some(part) = current.take() {
                         part.cleanup();
                     }
-                    if matches!(outcome, ZmodemOutcome::Cancelled { .. }) {
+                    if should_abort {
                         io.send_abort();
                     }
                     return io.finish_with_leftover(outcome);
@@ -789,14 +1000,38 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 let eof_pos = u64::from(hdr.pos());
                 if let Some(part) = current.take() {
                     if eof_pos != part.pos {
+                        retries += 1;
+                        if retries > io.config.max_retries {
+                            part.cleanup();
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::TooManyRetries,
+                            });
+                        }
                         let zrpos = ZHeader::with_pos(FrameType::Zrpos, part.pos as u32);
                         current = Some(part);
                         let _ = io.send_bytes(zrpos.encode_hex());
                         continue;
                     }
+                    if let Some(expected) = part.expected_size {
+                        if part.pos != expected {
+                            let name = part.name.clone();
+                            let actual = part.pos;
+                            part.cleanup();
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::SizeMismatch {
+                                    name,
+                                    expected,
+                                    actual,
+                                },
+                            });
+                        }
+                    }
                     let transferred = part.pos;
-                    let final_name = part.name.clone();
-                    let final_path = part.final_path.clone();
+                    let safe_name = part.name.clone();
                     let part_path = part.part_path.clone();
                     let speed_bps = (transferred as f64
                         / part.started_at.elapsed().as_secs_f64().max(0.001))
@@ -807,18 +1042,32 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: format!("failed to flush file: {err}"),
+                            error: ZmodemError::LocalWriteFailed {
+                                name: safe_name,
+                                detail: err.to_string(),
+                            },
                         });
                     }
                     drop(part.file);
-                    if let Err(err) = std::fs::rename(&part_path, &final_path) {
-                        let _ = std::fs::remove_file(&part_path);
-                        io.send_abort();
-                        return io.finish_with_leftover(ZmodemOutcome::Failed {
-                            direction,
-                            message: format!("failed to finalize file: {err}"),
-                        });
-                    }
+                    let final_path = match finalize_no_overwrite(&dir, &safe_name, &part_path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&part_path);
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::FinalizeFailed {
+                                    name: safe_name,
+                                    detail: err.to_string(),
+                                },
+                            });
+                        }
+                    };
+                    let final_name = final_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&safe_name)
+                        .to_owned();
                     files_done += 1;
                     total_transferred_all = total_transferred_all.saturating_add(transferred);
                     io.emit_progress(
@@ -838,7 +1087,7 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 if !io.send_bytes(zrinit.encode_hex()) {
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "failed to send ZRINIT for next file".to_owned(),
+                        error: ZmodemError::WriteFailed,
                     });
                 }
             }
@@ -884,11 +1133,21 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: "remote reported file error".to_owned(),
+                    error: ZmodemError::RemoteFileError,
                 });
             }
             _ => {
-                // 其他未预期帧忽略或保持同步。
+                retries += 1;
+                if retries > io.config.max_retries {
+                    if let Some(part) = current.take() {
+                        part.cleanup();
+                    }
+                    io.send_abort();
+                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                        direction,
+                        error: ZmodemError::TooManyRetries,
+                    });
+                }
             }
         }
     }
@@ -906,11 +1165,26 @@ fn run_sender(
     let mut zrinit = remote_header;
     let total_files = files.len();
 
-    // 预统计总字节数（用于 ZFILE 的 bytes_remaining 字段）。
+    // 预统计总字节数（用于 ZFILE 的 bytes_remaining 字段），同时提前拦截 >= 4 GiB 的文件。
     let mut file_sizes = Vec::with_capacity(files.len());
     let mut total_bytes_remaining = 0u64;
     for path in &files {
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_PROTOCOL_FILE_SIZE {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            io.send_abort();
+            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                direction,
+                error: ZmodemError::FileTooLarge {
+                    name: file_name,
+                    size: len,
+                },
+            });
+        }
         file_sizes.push(len);
         total_bytes_remaining = total_bytes_remaining.saturating_add(len);
     }
@@ -923,14 +1197,29 @@ fn run_sender(
             io.send_abort();
             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
         }
+        if io.remaining_total().is_none() {
+            io.send_abort();
+            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                direction,
+                error: ZmodemError::TotalTimeout,
+            });
+        }
 
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
         let mut file = match File::open(path) {
             Ok(f) => f,
             Err(err) => {
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: format!("failed to open selected file: {err}"),
+                    error: ZmodemError::LocalReadFailed {
+                        name: file_name,
+                        detail: err.to_string(),
+                    },
                 });
             }
         };
@@ -940,22 +1229,30 @@ fn run_sender(
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: format!("failed to read file metadata: {err}"),
+                    error: ZmodemError::LocalReadFailed {
+                        name: file_name,
+                        detail: err.to_string(),
+                    },
                 });
             }
         };
         let file_size = meta.len();
+        if file_size > MAX_PROTOCOL_FILE_SIZE {
+            io.send_abort();
+            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                direction,
+                error: ZmodemError::FileTooLarge {
+                    name: file_name,
+                    size: file_size,
+                },
+            });
+        }
         let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-            .to_owned();
 
         let use_crc32 = (zrinit.zrinit_flags() & CANFC32) != 0;
         let can_fdx = (zrinit.zrinit_flags() & CANFDX) != 0;
@@ -976,9 +1273,10 @@ fn run_sender(
         if !io.send_bytes(zfile_packet) {
             return io.finish_with_leftover(ZmodemOutcome::Failed {
                 direction,
-                message: "session write channel closed".to_owned(),
+                error: ZmodemError::WriteFailed,
             });
         }
+        let mut zfile_sent_at = Instant::now();
 
         // 等远端 ZRPOS / ZSKIP / ZCRC。
         let mut offset = 0u64;
@@ -996,13 +1294,21 @@ fn run_sender(
                         break;
                     }
                     FrameType::Zcrc => {
+                        retries += 1;
+                        if retries > io.config.max_retries {
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::TooManyRetries,
+                            });
+                        }
                         let crc_val = compute_file_crc32(&mut file, u64::from(hdr.pos()));
                         let zcrc = ZHeader::with_pos(FrameType::Zcrc, crc_val);
                         let pkt = encode_header(&zcrc, use_crc32, esc_ctl);
                         if !io.send_bytes(pkt) {
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                message: "failed to send ZCRC".to_owned(),
+                                error: ZmodemError::WriteFailed,
                             });
                         }
                     }
@@ -1013,7 +1319,36 @@ fn run_sender(
                             io.send_abort();
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                message: "remote did not accept ZFILE".to_owned(),
+                                error: ZmodemError::ProtocolRejected,
+                            });
+                        }
+                        // 等 ZFILE 回复期间，刚排在管道里的旧 ZRINIT 不能立刻当成拒绝并重发 ZFILE；
+                        // 只有超过宽限时间再收到 ZRINIT 才重发 ZFILE。
+                        if zfile_sent_at.elapsed() >= STALE_ZRINIT_GRACE {
+                            let sub_pkt = encode_subpacket(
+                                &zfile_sub,
+                                SubpacketEnd::Zcrcw,
+                                use_crc32,
+                                esc_ctl,
+                            );
+                            let mut resend = encode_header(&zfile_hdr, use_crc32, esc_ctl);
+                            resend.extend_from_slice(&sub_pkt);
+                            if !io.send_bytes(resend) {
+                                return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                    direction,
+                                    error: ZmodemError::WriteFailed,
+                                });
+                            }
+                            zfile_sent_at = Instant::now();
+                        }
+                    }
+                    FrameType::Znak => {
+                        retries += 1;
+                        if retries > io.config.max_retries {
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::ProtocolRejected,
                             });
                         }
                         let sub_pkt =
@@ -1023,9 +1358,10 @@ fn run_sender(
                         if !io.send_bytes(resend) {
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                message: "failed to resend ZFILE".to_owned(),
+                                error: ZmodemError::WriteFailed,
                             });
                         }
+                        zfile_sent_at = Instant::now();
                     }
                     FrameType::Zcan | FrameType::Zabort => {
                         return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
@@ -1034,10 +1370,19 @@ fn run_sender(
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: "remote reported file error".to_owned(),
+                            error: ZmodemError::RemoteFileError,
                         });
                     }
-                    _ => {}
+                    _ => {
+                        retries += 1;
+                        if retries > io.config.max_retries {
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::TooManyRetries,
+                            });
+                        }
+                    }
                 },
                 Err(ReadStop::Cancelled) => {
                     io.send_abort();
@@ -1046,20 +1391,38 @@ fn run_sender(
                 Err(ReadStop::RemoteAbort) => {
                     return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                 }
+                Err(ReadStop::TotalTimeout) => {
+                    io.send_abort();
+                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                        direction,
+                        error: ZmodemError::TotalTimeout,
+                    });
+                }
                 Err(ReadStop::BadCrc | ReadStop::Timeout) => {
                     retries += 1;
                     if retries > io.config.max_retries {
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: "timed out waiting for ZRPOS".to_owned(),
+                            error: ZmodemError::TooManyRetries,
                         });
                     }
+                    let sub_pkt =
+                        encode_subpacket(&zfile_sub, SubpacketEnd::Zcrcw, use_crc32, esc_ctl);
+                    let mut resend = encode_header(&zfile_hdr, use_crc32, esc_ctl);
+                    resend.extend_from_slice(&sub_pkt);
+                    if !io.send_bytes(resend) {
+                        return io.finish_with_leftover(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::WriteFailed,
+                        });
+                    }
+                    zfile_sent_at = Instant::now();
                 }
                 Err(ReadStop::Disconnected) => {
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "session disconnected during ZMODEM send".to_owned(),
+                        error: ZmodemError::Disconnected,
                     });
                 }
             }
@@ -1100,12 +1463,22 @@ fn run_sender(
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
             }
+            if io.remaining_total().is_none() {
+                io.send_abort();
+                return io.finish_with_leftover(ZmodemOutcome::Failed {
+                    direction,
+                    error: ZmodemError::TotalTimeout,
+                });
+            }
 
             if let Err(err) = file.seek(SeekFrom::Start(offset)) {
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: format!("failed to seek file: {err}"),
+                    error: ZmodemError::LocalReadFailed {
+                        name: file_name,
+                        detail: err.to_string(),
+                    },
                 });
             }
 
@@ -1117,15 +1490,23 @@ fn run_sender(
             )) {
                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                     direction,
-                    message: "failed to send ZDATA".to_owned(),
+                    error: ZmodemError::WriteFailed,
                 });
             }
 
             let mut window_sent = 0usize;
+            let mut sent_any_subpacket = false;
             loop {
                 if io.is_cancelled() {
                     io.send_abort();
                     return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
+                }
+                if io.remaining_total().is_none() {
+                    io.send_abort();
+                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                        direction,
+                        error: ZmodemError::TotalTimeout,
+                    });
                 }
 
                 // 非阻塞检查远端有没有发 ZRPOS 重传请求或 ZCAN 中止。
@@ -1142,7 +1523,7 @@ fn run_sender(
                                 io.send_abort();
                                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                                     direction,
-                                    message: "too many retransmission requests".to_owned(),
+                                    error: ZmodemError::TooManyRetries,
                                 });
                             }
                             break;
@@ -1166,18 +1547,33 @@ fn run_sender(
                         io.send_abort();
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: format!("failed to read file: {err}"),
+                            error: ZmodemError::LocalReadFailed {
+                                name: file_name,
+                                detail: err.to_string(),
+                            },
                         });
                     }
                 };
                 if read_n == 0 {
+                    // 0 字节文件（或断点已在文件末尾）：先发一个空的 ZCRCE 子包结束 ZDATA 帧，
+                    // 否则 lrzsz rz 会把后面的 ZEOF 当成子包正文并一直重发 ZRPOS(0)。
+                    if !sent_any_subpacket {
+                        let empty_end =
+                            encode_subpacket(&[], SubpacketEnd::Zcrce, use_crc32, esc_ctl);
+                        if !io.send_bytes(empty_end) {
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::WriteFailed,
+                            });
+                        }
+                    }
                     // 文件已经发完，发 ZEOF。
                     let zeof = ZHeader::with_pos(FrameType::Zeof, offset as u32);
                     let pkt = encode_header(&zeof, use_crc32, esc_ctl);
                     if !io.send_bytes(pkt) {
                         return io.finish_with_leftover(ZmodemOutcome::Failed {
                             direction,
-                            message: "failed to send ZEOF".to_owned(),
+                            error: ZmodemError::WriteFailed,
                         });
                     }
                     // 等远端 ZRINIT（或 ZRPOS 重传 / ZSKIP）。
@@ -1200,7 +1596,7 @@ fn run_sender(
                                 io.send_abort();
                                 return io.finish_with_leftover(ZmodemOutcome::Failed {
                                     direction,
-                                    message: "too many ZEOF retries".to_owned(),
+                                    error: ZmodemError::TooManyRetries,
                                 });
                             }
                             break;
@@ -1217,6 +1613,7 @@ fn run_sender(
 
                 offset = offset.saturating_add(read_n as u64);
                 window_sent = window_sent.saturating_add(read_n);
+                sent_any_subpacket = true;
                 let at_eof = offset >= file_size;
                 let window_full = remote_buf > 0 && window_sent >= remote_buf;
                 let end = if at_eof {
@@ -1231,7 +1628,7 @@ fn run_sender(
                 if !io.send_bytes(pkt) {
                     return io.finish_with_leftover(ZmodemOutcome::Failed {
                         direction,
-                        message: "session write channel closed".to_owned(),
+                        error: ZmodemError::WriteFailed,
                     });
                 }
 
@@ -1258,13 +1655,30 @@ fn run_sender(
                             FrameType::Zack => break, // 下一轮重发 ZDATA(offset)
                             FrameType::Zrpos => {
                                 offset = u64::from(hdr.pos());
+                                send_retries += 1;
+                                if send_retries > io.config.max_retries {
+                                    io.send_abort();
+                                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::TooManyRetries,
+                                    });
+                                }
                                 break;
                             }
                             FrameType::Zcan | FrameType::Zabort => {
                                 let outcome = ZmodemOutcome::Cancelled { direction };
                                 return io.finish_with_leftover(outcome);
                             }
-                            _ => {}
+                            _ => {
+                                send_retries += 1;
+                                if send_retries > io.config.max_retries {
+                                    io.send_abort();
+                                    return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                        direction,
+                                        error: ZmodemError::TooManyRetries,
+                                    });
+                                }
+                            }
                         },
                         Err(ReadStop::Cancelled) => {
                             io.send_abort();
@@ -1273,11 +1687,18 @@ fn run_sender(
                         Err(ReadStop::RemoteAbort) => {
                             return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
                         }
+                        Err(ReadStop::TotalTimeout) => {
+                            io.send_abort();
+                            return io.finish_with_leftover(ZmodemOutcome::Failed {
+                                direction,
+                                error: ZmodemError::TotalTimeout,
+                            });
+                        }
                         Err(_) => {
                             io.send_abort();
                             return io.finish_with_leftover(ZmodemOutcome::Failed {
                                 direction,
-                                message: "timed out waiting for ZACK".to_owned(),
+                                error: ZmodemError::TooManyRetries,
                             });
                         }
                     }
@@ -1290,10 +1711,11 @@ fn run_sender(
     if !io.send_bytes(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex()) {
         return io.finish_with_leftover(ZmodemOutcome::Failed {
             direction,
-            message: "failed to send ZFIN".to_owned(),
+            error: ZmodemError::WriteFailed,
         });
     }
     let deadline = Instant::now() + io.config.header_timeout;
+    let mut zfin_retries = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1307,7 +1729,12 @@ fn run_sender(
             Ok((_, hdr)) if matches!(hdr.kind, FrameType::Zcan | FrameType::Zabort) => {
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
             }
-            Ok(_) => {}
+            Ok(_) => {
+                zfin_retries += 1;
+                if zfin_retries > io.config.max_retries {
+                    break;
+                }
+            }
             Err(ReadStop::Cancelled) => {
                 io.send_abort();
                 return io.finish_with_leftover(ZmodemOutcome::Cancelled { direction });
@@ -1348,27 +1775,41 @@ fn wait_after_eof(io: &mut WorkerIo) -> EofReply {
                 FrameType::Zferr => {
                     return EofReply::Stop(ZmodemOutcome::Failed {
                         direction,
-                        message: "remote reported file error after ZEOF".to_owned(),
+                        error: ZmodemError::RemoteFileError,
                     });
                 }
-                _ => {}
+                _ => {
+                    retries += 1;
+                    if retries > io.config.max_retries {
+                        return EofReply::Stop(ZmodemOutcome::Failed {
+                            direction,
+                            error: ZmodemError::TooManyRetries,
+                        });
+                    }
+                }
             },
             Err(ReadStop::Cancelled | ReadStop::RemoteAbort) => {
                 return EofReply::Stop(ZmodemOutcome::Cancelled { direction });
+            }
+            Err(ReadStop::TotalTimeout) => {
+                return EofReply::Stop(ZmodemOutcome::Failed {
+                    direction,
+                    error: ZmodemError::TotalTimeout,
+                });
             }
             Err(ReadStop::BadCrc | ReadStop::Timeout) => {
                 retries += 1;
                 if retries > io.config.max_retries {
                     return EofReply::Stop(ZmodemOutcome::Failed {
                         direction,
-                        message: "timed out waiting for ZRINIT after ZEOF".to_owned(),
+                        error: ZmodemError::TooManyRetries,
                     });
                 }
             }
             Err(ReadStop::Disconnected) => {
                 return EofReply::Stop(ZmodemOutcome::Failed {
                     direction,
-                    message: "session disconnected after ZEOF".to_owned(),
+                    error: ZmodemError::Disconnected,
                 });
             }
         }

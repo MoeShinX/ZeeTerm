@@ -31,7 +31,8 @@ enum ZmodemMsg {
     DownloadDonePrefix,
     UploadDonePrefix,
     FilesCountPrefix,
-    FilesCountSuffix,
+    FilesCountMid,
+    FilesCountClose,
     Cancelled,
     FailedPrefix,
 }
@@ -49,7 +50,8 @@ impl Msg for ZmodemMsg {
             Self::DownloadDonePrefix => "ZMODEM 下载完成：",
             Self::UploadDonePrefix => "ZMODEM 上传完成：",
             Self::FilesCountPrefix => "",
-            Self::FilesCountSuffix => " 个文件（",
+            Self::FilesCountMid => " 个文件（",
+            Self::FilesCountClose => "）",
             Self::Cancelled => "ZMODEM 传输已取消",
             Self::FailedPrefix => "ZMODEM 传输失败：",
         }
@@ -67,7 +69,8 @@ impl Msg for ZmodemMsg {
             Self::DownloadDonePrefix => "ZMODEM download complete: ",
             Self::UploadDonePrefix => "ZMODEM upload complete: ",
             Self::FilesCountPrefix => "",
-            Self::FilesCountSuffix => " file(s) (",
+            Self::FilesCountMid => " file(s) (",
+            Self::FilesCountClose => ")",
             Self::Cancelled => "ZMODEM transfer cancelled",
             Self::FailedPrefix => "ZMODEM transfer failed: ",
         }
@@ -87,17 +90,21 @@ pub(super) fn format_outcome_notice(outcome: &ZmodemOutcome) -> (StatusLevel, St
             };
             let size_text = crate::format::size(*bytes);
             let text = format!(
-                "{prefix}{}{files}{}{size_text})",
+                "{prefix}{}{files}{}{size_text}{}",
                 t(ZmodemMsg::FilesCountPrefix),
-                t(ZmodemMsg::FilesCountSuffix),
+                t(ZmodemMsg::FilesCountMid),
+                t(ZmodemMsg::FilesCountClose),
             );
             (StatusLevel::Info, text)
         }
         ZmodemOutcome::Cancelled { .. } => (StatusLevel::Info, t(ZmodemMsg::Cancelled).to_owned()),
-        ZmodemOutcome::Failed { message, .. } => (
-            StatusLevel::Error,
-            format!("{}{}", t(ZmodemMsg::FailedPrefix), plain(message)),
-        ),
+        ZmodemOutcome::Failed { error, .. } => {
+            let detail = crate::error_text::error_text(error);
+            (
+                StatusLevel::Error,
+                format!("{}{}", t(ZmodemMsg::FailedPrefix), plain(&detail)),
+            )
+        }
     }
 }
 
@@ -381,7 +388,7 @@ mod tests {
     // 不能 `use super::*`：它会带进 gpui 的 `test` 宏，盖住内置的 `#[test]`。
     use super::{format_outcome_notice, progress_ratio};
     use crate::terminal_workspace::StatusLevel;
-    use zeeterm_core::zmodem::{ZmodemDirection, ZmodemOutcome};
+    use zeeterm_core::zmodem::{ZmodemDirection, ZmodemError, ZmodemOutcome};
 
     #[test]
     fn outcome_notices_sanitize_control_chars_and_format_counts() {
@@ -393,14 +400,18 @@ mod tests {
         assert_eq!(lvl, StatusLevel::Info);
         assert!(text.contains("2"));
         assert!(text.contains("2.0 KB"));
+        assert!(!text.contains("（2.0 KB)"), "全角左括号不应配半角右括号：{text}");
 
         let (lvl, text) = format_outcome_notice(&ZmodemOutcome::Failed {
             direction: ZmodemDirection::Send,
-            message: "bad\x1b[2Jerr".to_owned(),
+            error: ZmodemError::LocalReadFailed {
+                name: "bad\x1b[2Jfile".to_owned(),
+                detail: "err".to_owned(),
+            },
         });
         assert_eq!(lvl, StatusLevel::Error);
         assert!(!text.contains("\x1b"));
-        assert!(text.contains("bad[2Jerr"));
+        assert!(text.contains("bad[2Jfile"));
     }
 
     #[test]
