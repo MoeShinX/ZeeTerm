@@ -39,8 +39,13 @@ pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(10);
 /// 等待用户确认 / 选择文件的默认超时（60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 单次传输任务的默认总超时（60 分钟），防止远端用合法帧无限拖延。
-pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(3600);
+/// 连续无数据进展的默认中止超时（2 分钟）。
+///
+/// 按「无进展」而非整个会话的墙钟时间计时：串口 115200 波特（约 11 KB/s）传输大文件或
+/// 多文件可能持续数小时，只要持续有字节写盘或对端确认/推进发送偏移就会重新计时；同时
+/// 2 分钟足以容忍慢速链路抖动与磁盘刷盘，又能在链路卡死或远端只发重复/无效帧不推进
+/// 数据时及时中止（握手与协商阶段仍同时受 `max_retries` 和 `header_timeout` 约束）。
+pub const DEFAULT_IDLE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 传输方向（以本机客户端视角命名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +70,8 @@ pub struct ZmodemConfig {
     pub cooldown: Duration,
     /// 等待用户确认或选择文件的超时，默认 [`DEFAULT_WAIT_TIMEOUT`]（60 秒）。
     pub wait_timeout: Duration,
-    /// 单次传输任务的总超时，默认 [`DEFAULT_TOTAL_TIMEOUT`]。
-    pub total_timeout: Duration,
+    /// 连续无数据进展的超时时长，默认 [`DEFAULT_IDLE_PROGRESS_TIMEOUT`]（2 分钟）。
+    pub idle_progress_timeout: Duration,
 }
 
 impl Default for ZmodemConfig {
@@ -78,7 +83,7 @@ impl Default for ZmodemConfig {
             unknown_size_limit: UNKNOWN_SIZE_HARD_LIMIT,
             cooldown: DEFAULT_COOLDOWN,
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
-            total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            idle_progress_timeout: DEFAULT_IDLE_PROGRESS_TIMEOUT,
         }
     }
 }
@@ -144,8 +149,8 @@ pub enum ZmodemError {
     #[error("ZMODEM 重试或超时次数过多")]
     TooManyRetries,
 
-    #[error("ZMODEM 传输总耗时超过上限")]
-    TotalTimeout,
+    #[error("ZMODEM 传输长时间无数据进展，已中止")]
+    IdleTimeout,
 
     #[error("ZMODEM 传输期间会话已断开")]
     Disconnected,
@@ -182,7 +187,7 @@ impl ErrorWithCode for ZmodemError {
             Self::ExceededUnknownSizeLimit { .. } => "zmodem.exceeded_unknown_size_limit",
             Self::SizeMismatch { .. } => "zmodem.size_mismatch",
             Self::TooManyRetries => "zmodem.too_many_retries",
-            Self::TotalTimeout => "zmodem.total_timeout",
+            Self::IdleTimeout => "zmodem.idle_timeout",
             Self::Disconnected => "zmodem.disconnected",
             Self::WriteFailed => "zmodem.write_failed",
             Self::RemoteFileError => "zmodem.remote_file_error",
@@ -198,7 +203,7 @@ impl ErrorWithCode for ZmodemError {
         match self {
             Self::InvalidDirectory
             | Self::TooManyRetries
-            | Self::TotalTimeout
+            | Self::IdleTimeout
             | Self::Disconnected
             | Self::WriteFailed
             | Self::RemoteFileError

@@ -488,8 +488,8 @@ async fn post_worker_bytes_arriving_before_finish_worker_are_preserved() {
 
 /// 建议项：远端驱动的循环（反复 ZRQINIT / ZCRC）必须计入重试次数，且总超时生效。
 #[tokio::test]
-async fn remote_driven_loops_enforce_retry_limit_and_total_timeout() {
-    // 1. 接收端收到超过 max_retries 的反复 ZRQINIT -> TooManyRetries。
+async fn remote_driven_loops_enforce_retry_limit_and_idle_timeout() {
+    // 1. 接收端收到超过 max_retries 的反复 ZRQINIT -> TooManyRetries（握手阶段仍严格受重试限制）。
     let dst = tempfile::tempdir().expect("dst");
     let cfg = ZmodemConfig {
         max_retries: 2,
@@ -517,10 +517,10 @@ async fn remote_driven_loops_enforce_retry_limit_and_total_timeout() {
         }
     );
 
-    // 2. 总超时生效：远端一直静默，在 total_timeout 后中止。
+    // 2. 无进展超时生效：远端一直静默，在 idle_progress_timeout 后中止。
     let cfg = ZmodemConfig {
         header_timeout: Duration::from_secs(10),
-        total_timeout: Duration::from_millis(120),
+        idle_progress_timeout: Duration::from_millis(120),
         ..Default::default()
     };
     let (mut bridge, _out_rx, _abort_rx, _ev_rx) = test_bridge(cfg, 16);
@@ -531,15 +531,219 @@ async fn remote_driven_loops_enforce_retry_limit_and_total_timeout() {
         .expect("worker");
     let done = tokio::time::timeout(Duration::from_secs(2), done_rx)
         .await
-        .expect("total timeout exit")
+        .expect("idle timeout exit")
         .expect("oneshot");
     assert_eq!(
         done.outcome,
         ZmodemOutcome::Failed {
             direction: ZmodemDirection::Receive,
-            error: ZmodemError::TotalTimeout,
+            error: ZmodemError::IdleTimeout,
         }
     );
+}
+
+#[tokio::test]
+async fn receive_steady_progress_survives_past_idle_timeout_without_abort() {
+    // 持续有有效写盘进展时，即使总耗时远超 idle_progress_timeout（例如慢速串口长传输）也不中止。
+    let dst = tempfile::tempdir().expect("dst");
+    let idle = Duration::from_millis(120);
+    let cfg = ZmodemConfig {
+        header_timeout: Duration::from_secs(5),
+        idle_progress_timeout: idle,
+        ..Default::default()
+    };
+    let (mut bridge, mut out_rx, _abort_rx, _ev_rx) = test_bridge(cfg, 32);
+    let mut wire = FrameReader::new();
+
+    let _ = bridge.feed_rx(ZHeader::with_pos(FrameType::Zrqinit, 0).encode_hex());
+    let done_rx = bridge
+        .handle_command(ZmodemCommand::AcceptReceive(dst.path().to_path_buf()))
+        .worker
+        .expect("worker");
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zrinit);
+
+    let chunks = 6usize;
+    let chunk = vec![b'A'; 64];
+    let total_size = (chunks * chunk.len()) as u64;
+    bridge.feed_rx(build_zfile_wire("slow_serial.bin", Some(total_size), 1));
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zrpos);
+
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false));
+    let started = std::time::Instant::now();
+    for i in 0..chunks {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let end = if i + 1 == chunks {
+            SubpacketEnd::Zcrce
+        } else {
+            SubpacketEnd::Zcrcg
+        };
+        bridge.feed_rx(encode_subpacket(&chunk, end, true, false));
+    }
+    assert!(
+        started.elapsed() > idle * 2,
+        "测试总耗时应超过 2 倍 idle_progress_timeout，实际 {:?}",
+        started.elapsed()
+    );
+
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zeof, total_size as u32).encode_bin32(false));
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zrinit);
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex());
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zfin);
+    bridge.feed_rx(b"OO".to_vec());
+
+    let done = tokio::time::timeout(Duration::from_secs(2), done_rx)
+        .await
+        .expect("worker finished")
+        .expect("oneshot");
+    assert_eq!(
+        done.outcome,
+        ZmodemOutcome::Succeeded {
+            direction: ZmodemDirection::Receive,
+            files: 1,
+            bytes: total_size,
+        }
+    );
+    assert_eq!(
+        std::fs::read(dst.path().join("slow_serial.bin")).expect("saved"),
+        vec![b'A'; total_size as usize]
+    );
+}
+
+#[tokio::test]
+async fn send_windowed_steady_progress_survives_past_idle_timeout_without_abort() {
+    // 窗口发送模式下，对端持续用 ZACK 确认新偏移，即使总耗时超过 2 倍 idle_progress_timeout 也不中止。
+    let src = tempfile::tempdir().expect("src");
+    let file_path = src.path().join("windowed.bin");
+    let payload = vec![0x5Au8; 5 * 1024];
+    std::fs::write(&file_path, &payload).expect("write");
+
+    let idle = Duration::from_millis(120);
+    let cfg = ZmodemConfig {
+        header_timeout: Duration::from_secs(5),
+        idle_progress_timeout: idle,
+        ..Default::default()
+    };
+    let (mut bridge, mut out_rx, _abort_rx, _ev_rx) = test_bridge(cfg, 64);
+    let mut wire = FrameReader::new();
+
+    // 远端 ZRINIT 声明窗口大小为 1024 字节（小端 0x0400）。
+    let remote_zrinit = ZHeader::new(
+        FrameType::Zrinit,
+        [0x00, 0x04, 0, CANFDX | CANOVIO | CANFC32],
+    );
+    let _ = bridge.feed_rx(remote_zrinit.encode_hex());
+    let done_rx = bridge
+        .handle_command(ZmodemCommand::AcceptSend(vec![file_path]))
+        .worker
+        .expect("worker");
+
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zfile);
+    let _ = read_subpacket_from(&mut out_rx, &mut wire, true).await;
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zrpos, 0).encode_hex());
+
+    let mut received = Vec::new();
+    let started = std::time::Instant::now();
+    loop {
+        let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+        match hdr.kind {
+            FrameType::Zdata => {
+                let (data, end) = read_subpacket_from(&mut out_rx, &mut wire, true).await;
+                received.extend_from_slice(&data);
+                if end == SubpacketEnd::Zcrcw {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    bridge.feed_rx(
+                        ZHeader::with_pos(FrameType::Zack, received.len() as u32).encode_hex(),
+                    );
+                }
+            }
+            FrameType::Zeof => {
+                assert_eq!(u64::from(hdr.pos()), payload.len() as u64);
+                bridge.feed_rx(remote_zrinit.encode_hex());
+                break;
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+    assert!(
+        started.elapsed() > idle * 2,
+        "窗口发送测试总耗时应超过 2 倍 idle_progress_timeout，实际 {:?}",
+        started.elapsed()
+    );
+
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zfin);
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex());
+
+    let done = tokio::time::timeout(Duration::from_secs(2), done_rx)
+        .await
+        .expect("worker finished")
+        .expect("oneshot");
+    assert_eq!(
+        done.outcome,
+        ZmodemOutcome::Succeeded {
+            direction: ZmodemDirection::Send,
+            files: 1,
+            bytes: payload.len() as u64,
+        }
+    );
+    assert_eq!(received, payload);
+}
+
+#[tokio::test]
+async fn stalled_transfer_after_initial_progress_aborts_on_idle_timeout() {
+    // 先写入一段有效数据刷新计时，之后对端停滞不再推进字节，到达 idle_progress_timeout 即中止并清理临时文件。
+    let dst = tempfile::tempdir().expect("dst");
+    let cfg = ZmodemConfig {
+        header_timeout: Duration::from_secs(5),
+        idle_progress_timeout: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let (mut bridge, mut out_rx, mut abort_rx, _ev_rx) = test_bridge(cfg, 32);
+    let mut wire = FrameReader::new();
+
+    let _ = bridge.feed_rx(ZHeader::with_pos(FrameType::Zrqinit, 0).encode_hex());
+    let done_rx = bridge
+        .handle_command(ZmodemCommand::AcceptReceive(dst.path().to_path_buf()))
+        .worker
+        .expect("worker");
+    let _ = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    bridge.feed_rx(build_zfile_wire("stalled.bin", Some(1024), 1));
+    let _ = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+
+    // 写入前 16 字节（真实进展），之后静默不再发后续子包。
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false));
+    bridge.feed_rx(encode_subpacket(
+        &[b'x'; 16],
+        SubpacketEnd::Zcrcg,
+        true,
+        false,
+    ));
+
+    let done = tokio::time::timeout(Duration::from_secs(2), done_rx)
+        .await
+        .expect("stalled timeout exit")
+        .expect("oneshot");
+    assert_eq!(
+        done.outcome,
+        ZmodemOutcome::Failed {
+            direction: ZmodemDirection::Receive,
+            error: ZmodemError::IdleTimeout,
+        }
+    );
+    assert!(
+        abort_rx.try_recv().is_ok(),
+        "无进展超时中止时必须发送 CAN_ABORT"
+    );
+    let entries: Vec<_> = std::fs::read_dir(dst.path())
+        .expect("read_dir")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("entries");
+    assert!(entries.is_empty(), "临时文件应已清理：{entries:?}");
 }
 
 /// lrzsz 回放（接收方向 `sz` -> 本机）：普通文件 + 0 字节文件 + 特殊字节（含 `@\r`）+ 传输中途落盘不覆盖 + 提示符归还。
