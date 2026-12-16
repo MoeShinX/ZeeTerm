@@ -43,6 +43,7 @@ pub(super) fn paste_block_reason(side: Side, target_dir: &str) -> Option<String>
         },
         archive: None,
         connection: super::menu::ConnectionState::Connected,
+        terminal_unavailable_reason: None,
     })
 }
 

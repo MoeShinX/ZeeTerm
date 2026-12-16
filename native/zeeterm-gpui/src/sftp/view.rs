@@ -44,6 +44,7 @@ enum SftpViewMsg {
     Back,
     Forward,
     Up,
+    OpenInTerminalHere,
     Refresh,
     HideHidden,
     ShowHidden,
@@ -105,6 +106,7 @@ impl Msg for SftpViewMsg {
             Self::Back => "后退 (Alt+←)",
             Self::Forward => "前进 (Alt+→)",
             Self::Up => "返回上级 (Backspace)",
+            Self::OpenInTerminalHere => "在终端中打开此目录",
             Self::Refresh => "刷新 (F5)",
             Self::HideHidden => "隐藏隐藏文件",
             Self::ShowHidden => "显示隐藏文件",
@@ -170,6 +172,7 @@ impl Msg for SftpViewMsg {
             Self::Back => "Back (Alt+←)",
             Self::Forward => "Forward (Alt+→)",
             Self::Up => "Up (Backspace)",
+            Self::OpenInTerminalHere => "Open in Terminal",
             Self::Refresh => "Refresh (F5)",
             Self::HideHidden => "Hide Hidden Files",
             Self::ShowHidden => "Show Hidden Files",
@@ -289,9 +292,9 @@ pub(super) struct ToolbarPlan {
 }
 
 /// 工具栏里除了面包屑之外，固定要占的宽度（按钮、过滤那一格、间距、内边距）。
-fn toolbar_fixed_width(forward: bool, is_remote: bool, filter_slot: f32) -> f32 {
-    // 后退、上级、刷新、隐藏文件；本地栏多一个「关闭本地栏」。
-    let buttons = 4 + usize::from(forward) + usize::from(!is_remote);
+fn toolbar_fixed_width(forward: bool, _is_remote: bool, filter_slot: f32) -> f32 {
+    // 后退、上级、刷新、隐藏文件；远端栏多一个「在终端中打开此目录」，本地栏多一个「关闭本地栏」。
+    let buttons = 5 + usize::from(forward);
     // 控件个数 = 按钮 + 过滤那一格 + 面包屑，之间各有一个间距。
     let items = buttons + 2;
     TOOLBAR_PADDING
@@ -425,7 +428,7 @@ fn current_year(offset: i64) -> i64 {
 fn tool_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     disabled: bool,
 ) -> Button {
     Button::new(id)
@@ -755,8 +758,14 @@ impl SftpDemo {
             used,
             pane.filter_open || !pane.filter.text.is_empty(),
         );
+        let open_term_disabled = if is_remote {
+            self.toolbar_open_in_terminal_disabled_reason()
+        } else {
+            None
+        };
         let toolbar = {
-            let (e_back, e_fwd, e_up, e_refresh, e_hidden, e_close) = (
+            let (e_back, e_fwd, e_up, e_open_term, e_refresh, e_hidden, e_close) = (
+                entity.clone(),
                 entity.clone(),
                 entity.clone(),
                 entity.clone(),
@@ -809,6 +818,30 @@ impl SftpDemo {
                     }),
                 )
                 .child(self.render_path_bar(side, tokens, plan.crumbs, cx))
+                .when(is_remote, |bar| {
+                    let tip: SharedString = match &open_term_disabled {
+                        Some(reason) => SharedString::from(format!(
+                            "{}{}",
+                            t(SftpViewMsg::OpenInTerminalHere),
+                            crate::i18n::parens(reason)
+                        )),
+                        None => SharedString::from(t(SftpViewMsg::OpenInTerminalHere)),
+                    };
+                    bar.child(
+                        tool_button(
+                            "sftp-open-in-terminal-remote",
+                            Ico::Terminal,
+                            tip,
+                            open_term_disabled.is_some(),
+                        )
+                        .on_click(move |_, _, cx| {
+                            e_open_term.update(cx, |this, cx| {
+                                let path = this.remote.path.clone();
+                                this.request_open_in_terminal(path, cx);
+                            });
+                        }),
+                    )
+                })
                 .child(
                     tool_button(
                         SharedString::from(format!("sftp-refresh-{id_suffix}")),
@@ -2287,8 +2320,8 @@ mod list_size_tests {
             "过滤框先收成按钮"
         );
         assert!(local.crumbs >= 80.0 && remote.crumbs >= 80.0);
-        // 本地栏多一个关闭按钮，比远端栏窄，还得去掉「前进」才够。
-        assert!(!local.forward);
+        // 远端栏有「在终端中打开此目录」、本地栏有「关闭本地栏」，宽度 321 时两栏都要去掉「前进」来保面包屑。
+        assert!(!local.forward && !remote.forward);
         // 宽的时候什么都不收：停靠面板整栏（上下排）、独立窗口宽栏。
         let wide = toolbar_plan(true, false, 650.0, false);
         assert!(wide.forward && !wide.filter_collapsed);
@@ -2310,8 +2343,10 @@ mod list_size_tests {
             let plan = toolbar_plan(false, is_remote, 316.0, false);
             assert!(!plan.forward && plan.filter_collapsed);
         }
-        // 不到 400 的窄栏，点开过滤之后输入框仍是 120（再窄的才会缩到 72）。
-        assert_eq!(toolbar_plan(false, true, 390.0, true).filter_width, 120.0);
+        // 不到 400 的窄栏：正在过滤时输入框保底缩到 72 以保证面包屑不低于 80。
+        assert_eq!(toolbar_plan(false, true, 390.0, true).filter_width, 72.0);
+        // 宽度足够（420）时不缩过滤框。
+        assert_eq!(toolbar_plan(false, true, 420.0, true).filter_width, 96.0);
     }
 
     #[test]

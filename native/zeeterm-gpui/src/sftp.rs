@@ -274,6 +274,7 @@ enum SftpMsg {
     MenuNotConnected,
     MenuProperties,
     MenuOpen,
+    MenuOpenInTerminal,
     MenuEditBuiltin,
     MenuDownloadToLocal,
     MenuUploadToRemote,
@@ -613,6 +614,15 @@ enum SftpMsg {
     ArchiveSkippedSuffix,
     ArchiveConflictMorePrefix,
     ArchiveConflictMoreSuffix,
+    // ---- 在终端中打开（U75） ----
+    TermCdNoTerminal,
+    TermCdDisconnected,
+    TermCdAltScreen,
+    TermCdCommandRunning,
+    TermCdEmptyPath,
+    TermCdControlChars,
+    TermCdCmdUnsupportedQuote,
+    TermCdSentPrefix,
 }
 
 impl Msg for SftpMsg {
@@ -772,6 +782,7 @@ impl Msg for SftpMsg {
             Self::MenuNotConnected => "未连接，先重新连接",
             Self::MenuProperties => "属性",
             Self::MenuOpen => "打开",
+            Self::MenuOpenInTerminal => "在终端中打开",
             Self::MenuEditBuiltin => "用内置编辑器编辑",
             Self::MenuDownloadToLocal => "下载到本地",
             Self::MenuUploadToRemote => "上传到远端",
@@ -1106,6 +1117,14 @@ impl Msg for SftpMsg {
             Self::ArchiveSkippedSuffix => " 个已有文件",
             Self::ArchiveConflictMorePrefix => "等 ",
             Self::ArchiveConflictMoreSuffix => " 个",
+            Self::TermCdNoTerminal => "找不到对应的终端",
+            Self::TermCdDisconnected => "终端未连接",
+            Self::TermCdAltScreen => "终端正在运行全屏程序，先退出再试",
+            Self::TermCdCommandRunning => "终端里还有命令在运行，先等它结束再试",
+            Self::TermCdEmptyPath => "当前没有可切换的目录",
+            Self::TermCdControlChars => "路径包含不支持的控制字符，无法发送到终端",
+            Self::TermCdCmdUnsupportedQuote => "路径包含双引号，cmd.exe 不支持直接切换",
+            Self::TermCdSentPrefix => "已让终端切换到 ",
         }
     }
 
@@ -1287,6 +1306,7 @@ impl Msg for SftpMsg {
             Self::MenuNotConnected => "Not connected; reconnect first",
             Self::MenuProperties => "Properties",
             Self::MenuOpen => "Open",
+            Self::MenuOpenInTerminal => "Open in Terminal",
             Self::MenuEditBuiltin => "Edit with Built-in Editor",
             Self::MenuDownloadToLocal => "Download to Local",
             Self::MenuUploadToRemote => "Upload to Remote",
@@ -1687,9 +1707,35 @@ impl Msg for SftpMsg {
             Self::ArchiveSkippedSuffix => " existing files",
             Self::ArchiveConflictMorePrefix => "and ",
             Self::ArchiveConflictMoreSuffix => " more",
+            Self::TermCdNoTerminal => "No matching terminal found",
+            Self::TermCdDisconnected => "Terminal is not connected",
+            Self::TermCdAltScreen => "Terminal is running a full-screen program; exit it first",
+            Self::TermCdCommandRunning => {
+                "A command is still running in the terminal; wait for it to finish"
+            }
+            Self::TermCdEmptyPath => "No remote directory to open",
+            Self::TermCdControlChars => "Path contains unsupported control characters",
+            Self::TermCdCmdUnsupportedQuote => {
+                "Path contains double quotes, which cmd.exe cannot quote safely"
+            }
+            Self::TermCdSentPrefix => "Switched terminal to ",
         }
     }
 }
+
+/// 文件视图向外发出的同步界面事件（由 [`crate::main_window::MainWindow`] 订阅处理）。
+#[derive(Clone, Debug)]
+pub(crate) enum SftpUiEvent {
+    /// 点击「在终端中打开此目录」或目录行右键「在终端中打开」。
+    OpenInTerminal {
+        host_id: i64,
+        dock: bool,
+        path: String,
+        shell: zeeterm_core::ai::shell_kind::InteractiveShell,
+    },
+}
+
+impl ::gpui::EventEmitter<SftpUiEvent> for SftpDemo {}
 
 /// 新 SFTP 窗口的编号（每台主机可以有多个窗口）。
 static NEXT_SFTP: AtomicU64 = AtomicU64::new(1);
@@ -2115,6 +2161,11 @@ pub struct SftpDemo {
     provider: Option<Arc<SftpChannelProvider>>,
     /// 登录 shell 的类型缓存（粘贴时决定能不能用 cp）。
     shell_kind: Arc<std::sync::Mutex<Option<zeeterm_core::ai::shell_kind::ShellKind>>>,
+    /// 远端交互 shell 的细分缓存（U75：生成 POSIX / fish / PowerShell / cmd 各自的 cd 与清行前缀）。
+    interactive_shell:
+        Arc<std::sync::Mutex<Option<zeeterm_core::ai::shell_kind::InteractiveShell>>>,
+    /// 对应终端窗格的连接与可用状态（由主窗口节拍同步；独立文件窗口默认 `NoTerminal`）。
+    terminal_state: zeeterm_core::sftp::terminal_cd::TerminalTargetState,
     /// `cp` 失败后给的"改为经本机中转重试"。
     paste_retry: Option<copy::PasteRetry>,
     /// 跟随终端目录开着吗（停靠面板里的开关，默认关）。
@@ -2292,6 +2343,8 @@ impl SftpDemo {
             busy: None,
             provider: None,
             shell_kind: Arc::new(std::sync::Mutex::new(None)),
+            interactive_shell: Arc::new(std::sync::Mutex::new(None)),
+            terminal_state: zeeterm_core::sftp::terminal_cd::TerminalTargetState::NoTerminal,
             paste_retry: None,
             follow: false,
             last_paste: None,
@@ -2591,6 +2644,7 @@ impl SftpDemo {
                 self.channel = Some(channel);
                 self.set_remote_listing(cwd, entries, NavMode::Visit, None);
                 self.start_engine();
+                self.probe_interactive_shell_bg();
                 self.arm_pause_hook();
                 self.run_hooks(cx);
             }
@@ -2959,6 +3013,118 @@ impl SftpDemo {
         }
     }
 
+    /// 主窗口每个节拍同步过来：这个 SFTP 视图对应的终端窗格现在是否已连接。
+    pub(crate) fn set_terminal_state(
+        &mut self,
+        state: zeeterm_core::sftp::terminal_cd::TerminalTargetState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_state != state {
+            self.terminal_state = state;
+            cx.notify();
+        }
+    }
+
+    /// 远端连上后后台探测一次交互 shell 类型（POSIX / fish / PowerShell / cmd），结果缓存在本视图里。
+    fn probe_interactive_shell_bg(&self) {
+        let Some(factory) = self.factory.clone() else {
+            return;
+        };
+        let Ok(rt) = runtime() else {
+            return;
+        };
+        let slot = Arc::clone(&self.interactive_shell);
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+        rt.spawn(async move {
+            let shell = zeeterm_core::sftp::terminal_cd::probe_interactive_shell(
+                factory.connection().as_ref(),
+            )
+            .await;
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(shell);
+            }
+        });
+    }
+
+    /// 取已缓存的交互 shell 类型；后台探测还没回来时退回到已有的 `shell_kind` 或 `Unknown`（按 POSIX）。
+    pub(super) fn resolved_interactive_shell(
+        &self,
+    ) -> zeeterm_core::ai::shell_kind::InteractiveShell {
+        use zeeterm_core::ai::shell_kind::InteractiveShell;
+        if let Ok(guard) = self.interactive_shell.lock()
+            && let Some(shell) = *guard
+        {
+            return shell;
+        }
+        if let Ok(guard) = self.shell_kind.lock()
+            && let Some(kind) = *guard
+        {
+            return InteractiveShell::from_shell_kind(kind);
+        }
+        InteractiveShell::Unknown
+    }
+
+    /// 终端不可用原因（决定工具栏按钮与目录右键「在终端中打开」是否置灰）。
+    ///
+    /// 注意：`alt_screen` / `command_running` 不置灰按钮，点下去由状态栏给出具体提示。
+    pub(super) fn terminal_unavailable_reason(&self) -> Option<String> {
+        use zeeterm_core::sftp::terminal_cd::TerminalTargetState;
+        match self.terminal_state {
+            TerminalTargetState::NoTerminal => Some(t(SftpMsg::TermCdNoTerminal).to_owned()),
+            TerminalTargetState::Disconnected => Some(t(SftpMsg::TermCdDisconnected).to_owned()),
+            TerminalTargetState::Connected { .. } => None,
+        }
+    }
+
+    /// 远端工具栏「在终端中打开此目录」按钮置灰原因；`None` = 可点击。
+    pub(super) fn toolbar_open_in_terminal_disabled_reason(&self) -> Option<String> {
+        if self.remote.path.is_empty() || (!self.fixture && !self.is_ready()) {
+            return Some(t(SftpMsg::TermCdEmptyPath).to_owned());
+        }
+        self.terminal_unavailable_reason()
+    }
+
+    /// 请求主窗口让对应终端 `cd` 到指定远端路径。
+    pub(super) fn request_open_in_terminal(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(reason) = self.terminal_unavailable_reason() {
+            self.warn(reason);
+            cx.notify();
+            return;
+        }
+        let shell = self.resolved_interactive_shell();
+        cx.emit(SftpUiEvent::OpenInTerminal {
+            host_id: self.host_id,
+            dock: self.dock,
+            path,
+            shell,
+        });
+    }
+
+    /// 展示「在终端中打开」的执行结果（成功或被拒绝的原因）。
+    pub(crate) fn show_terminal_cd_result(
+        &mut self,
+        path: &str,
+        result: Result<(), zeeterm_core::sftp::terminal_cd::TerminalCdRefusal>,
+        cx: &mut Context<Self>,
+    ) {
+        use zeeterm_core::sftp::terminal_cd::TerminalCdRefusal;
+        match result {
+            Ok(()) => self.say(format!("{}{path}", t(SftpMsg::TermCdSentPrefix))),
+            Err(refusal) => self.warn(match refusal {
+                TerminalCdRefusal::NoTerminal => t(SftpMsg::TermCdNoTerminal),
+                TerminalCdRefusal::Disconnected => t(SftpMsg::TermCdDisconnected),
+                TerminalCdRefusal::AltScreen => t(SftpMsg::TermCdAltScreen),
+                TerminalCdRefusal::CommandRunning => t(SftpMsg::TermCdCommandRunning),
+                TerminalCdRefusal::EmptyPath => t(SftpMsg::TermCdEmptyPath),
+                TerminalCdRefusal::ControlChars => t(SftpMsg::TermCdControlChars),
+                TerminalCdRefusal::CmdUnsupportedQuote => t(SftpMsg::TermCdCmdUnsupportedQuote),
+            }),
+        }
+        cx.notify();
+    }
+
     /// 停靠面板 → 标签（或反过来）：同一个实体换个布局，连接和两栏目录原样带过去。
     pub fn set_dock_layout(&mut self, dock: bool, cx: &mut Context<Self>) {
         self.dock = dock;
@@ -3018,6 +3184,13 @@ impl SftpDemo {
     #[cfg(debug_assertions)]
     pub fn remote_cwd(&self) -> &str {
         &self.remote.path
+    }
+
+    /// 调试驱动用（U75）：触发当前远端目录的「在终端中打开此目录」动作（走真实事件路径）。
+    #[cfg(debug_assertions)]
+    pub fn dev_trigger_open_in_terminal(&mut self, cx: &mut Context<Self>) {
+        let path = self.remote.path.clone();
+        self.request_open_in_terminal(path, cx);
     }
 
     #[cfg(debug_assertions)]

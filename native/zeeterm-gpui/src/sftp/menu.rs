@@ -23,6 +23,7 @@ pub(super) const EDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuAction {
     Open,
+    OpenInTerminal,
     EditBuiltin,
     Transfer,
     DownloadTo,
@@ -58,6 +59,7 @@ impl MenuAction {
         use gpui_kit::component::IconName;
         match self {
             Self::Open => Ico::FolderOpen.into(),
+            Self::OpenInTerminal => Ico::Terminal.into(),
             Self::EditBuiltin => Ico::SquarePen.into(),
             Self::Transfer => match side {
                 Side::Remote => Ico::Download.into(),
@@ -182,6 +184,8 @@ pub(super) struct MenuContext {
     pub(super) archive: Option<ArchiveMenuState>,
     /// 远端栏的连接状态（本地栏恒为 `Connected`）。
     pub(super) connection: ConnectionState,
+    /// 对应终端不可用时的原因（仅远端有效：`None` = 已连接，可点「在终端中打开」）。
+    pub(super) terminal_unavailable_reason: Option<String>,
 }
 
 fn item(
@@ -519,8 +523,21 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
         )
     };
 
-    let mut nodes = vec![
-        open_or_edit,
+    let mut nodes = vec![open_or_edit];
+    if is_remote && entries.len() == 1 && entries[0].is_enterable() {
+        let open_term_reason = if !entries[0].name_is_utf8 {
+            Some(not_utf8_reason().to_owned())
+        } else {
+            context.terminal_unavailable_reason.clone()
+        };
+        nodes.push(item(
+            MenuAction::OpenInTerminal,
+            t(super::SftpMsg::MenuOpenInTerminal),
+            open_term_reason,
+            None,
+        ));
+    }
+    nodes.extend([
         MenuNode::Separator,
         item(
             MenuAction::Transfer,
@@ -532,7 +549,7 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
             transfer_reason.clone(),
             None,
         ),
-    ];
+    ]);
     if is_remote {
         nodes.push(item(
             MenuAction::DownloadTo,
@@ -697,6 +714,7 @@ mod tests {
             features: FEATURES,
             archive: None,
             connection: ConnectionState::Connected,
+            terminal_unavailable_reason: None,
         }
     }
 
@@ -1354,6 +1372,79 @@ mod tests {
             assert_eq!(have, want, "{state:?}");
         }
     }
+
+    #[test]
+    fn open_in_terminal_appears_only_on_single_remote_directory_and_reflects_terminal_state() {
+        // 远端单个目录：在「打开」紧后方，终端已连接时可用。
+        let dir = entry("subdir", EntryKind::Dir);
+        let remote_dir = build_menu(&context(Side::Remote, false, vec![dir.clone()]));
+        let names = labels(&remote_dir);
+        assert_eq!(names[0], "打开");
+        assert_eq!(names[1], "在终端中打开");
+        assert_eq!(reason(&remote_dir, MenuAction::OpenInTerminal), None);
+
+        // 终端未连接 / 找不到对应终端：菜单项置灰并写明原因。
+        let mut ctx_down = context(Side::Remote, false, vec![dir.clone()]);
+        ctx_down.terminal_unavailable_reason = Some("终端未连接".to_owned());
+        let remote_down = build_menu(&ctx_down);
+        assert_eq!(
+            reason(&remote_down, MenuAction::OpenInTerminal).as_deref(),
+            Some("终端未连接")
+        );
+
+        // 非 UTF-8 目录名：置灰并写明原因。
+        let mut bad_dir = dir.clone();
+        bad_dir.name_is_utf8 = false;
+        let remote_bad = build_menu(&context(Side::Remote, false, vec![bad_dir]));
+        assert_eq!(
+            reason(&remote_bad, MenuAction::OpenInTerminal).as_deref(),
+            Some(not_utf8_reason())
+        );
+
+        // 指向目录的远端符号链接同样可进入：显示该项。
+        let mut link_dir = entry("link", EntryKind::Symlink);
+        link_dir.target_kind = Some(TargetKind::Dir);
+        let remote_link = build_menu(&context(Side::Remote, false, vec![link_dir]));
+        assert!(find(&remote_link, MenuAction::OpenInTerminal).is_some());
+
+        // 远端文件、多选目录、本地目录、空白处：均不显示。
+        assert!(
+            find(
+                &build_menu(&context(
+                    Side::Remote,
+                    false,
+                    vec![entry("a.txt", EntryKind::File)]
+                )),
+                MenuAction::OpenInTerminal
+            )
+            .is_none()
+        );
+        assert!(
+            find(
+                &build_menu(&context(
+                    Side::Remote,
+                    false,
+                    vec![dir.clone(), entry("other", EntryKind::Dir)]
+                )),
+                MenuAction::OpenInTerminal
+            )
+            .is_none()
+        );
+        assert!(
+            find(
+                &build_menu(&context(Side::Local, false, vec![dir])),
+                MenuAction::OpenInTerminal
+            )
+            .is_none()
+        );
+        assert!(
+            find(
+                &build_menu(&context(Side::Remote, true, vec![])),
+                MenuAction::OpenInTerminal
+            )
+            .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1365,6 +1456,7 @@ mod icon_tests {
         use MenuAction::*;
         for action in [
             Open,
+            OpenInTerminal,
             EditBuiltin,
             Transfer,
             DownloadTo,

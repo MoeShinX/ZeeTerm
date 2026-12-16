@@ -126,6 +126,7 @@ pub fn validate(spec: &str) -> Result<(), String> {
         || super::dev_acts_u50::is_known(name)
         || super::dev_acts_u59::is_known(name)
         || super::dev_acts_u67::is_known(name)
+        || super::dev_acts_u75::is_known(name)
         || super::dev_acts_assist::is_known(name)
         || super::dev_acts_u29::is_known(name)
         || super::dev_acts_u21::is_known(name)
@@ -318,6 +319,10 @@ fn run_inner(
     }
     // V2-U67（快速连接对话框的「保存到主机库」）的动作在 `dev_acts_u67`。
     if let Some(result) = super::dev_acts_u67::run(this, spec, window, cx) {
+        return result;
+    }
+    // U75（文件面板「在终端中打开此目录」）演示与截图动作在 `dev_acts_u75`。
+    if let Some(result) = super::dev_acts_u75::run(this, spec, window, cx) {
         return result;
     }
     // V2-U34（属性面板：值可选中复制、密码行）的动作在 `dev_acts_u34`。

@@ -93,5 +93,10 @@ mod tests {
             follow_target(true, Some("/srv"), None),
             Some("/srv".to_owned())
         );
+        // 与 U75「在终端中打开此目录」同时开着：终端切到面板当前目录后，两者相同，不重复跳也不来回抖动。
+        assert_eq!(
+            follow_target(true, Some("/srv/项目 资料"), Some("/srv/项目 资料")),
+            None
+        );
     }
 }
