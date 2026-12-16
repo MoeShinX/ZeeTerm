@@ -67,7 +67,7 @@ impl crate::i18n::Msg for BuiltinMsg {
             Self::DefaultModelPrefix => "默认模型 ",
             Self::EndpointSection => "模型接口",
             Self::Intro => {
-                "填一个接口地址和 API Key 就能用，不用装别的工具。支持 OpenAI 兼容和 Anthropic 两种接口；配好后，AI 面板默认用它。"
+                "填一个接口地址和 API Key 就能用，不用装别的工具。支持 OpenAI 兼容、OpenAI Responses 和 Anthropic 三种接口；配好后，AI 面板默认用它。"
             }
             Self::AddEndpoint => "添加接口",
             Self::Empty => {
@@ -112,7 +112,7 @@ impl crate::i18n::Msg for BuiltinMsg {
             Self::DefaultModelPrefix => "default model ",
             Self::EndpointSection => "Model Endpoints",
             Self::Intro => {
-                "Add an endpoint address and an API key and you are ready — no extra tools. OpenAI-compatible and Anthropic APIs are supported; once configured, the AI panel uses it by default."
+                "Add an endpoint address and an API key and you are ready — no extra tools. OpenAI-compatible, OpenAI Responses, and Anthropic APIs are supported; once configured, the AI panel uses it by default."
             }
             Self::AddEndpoint => "Add Endpoint",
             Self::Empty => {
