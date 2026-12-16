@@ -72,6 +72,50 @@ pub enum LoginShell {
     Other,
 }
 
+/// 往终端输入交互命令（例如文件面板「在终端中打开」的 `cd`、清行前缀）时需要区分的远端 shell 类型。
+///
+/// 和 [`ShellKind`] 分开定义：AI 助手只关心能不能跑 POSIX 包装脚本，继续沿用 [`ShellKind`] 不变；
+/// 这里把 PowerShell 和 cmd 也区分出来，方便生成各自正确的路径引号和清行前缀。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveShell {
+    /// bash / zsh / sh / dash / ash / ksh / mksh。
+    Posix,
+    /// fish（单引号内 `\` 是转义符，与 POSIX 单引号规则不同）。
+    Fish,
+    /// Windows PowerShell / PowerShell 7（`pwsh`）。
+    PowerShell,
+    /// Windows `cmd.exe`。
+    Cmd,
+    /// 未知或未探测到的 shell（调用方按 POSIX 处理）。
+    Unknown,
+}
+
+impl InteractiveShell {
+    /// 从已有的 AI 侧 [`ShellKind`] 映射；`Other` 在那边把 PowerShell / cmd 和其它 shell
+    /// 合并了，无法直接细分，因此退回 [`Self::Unknown`]。
+    pub fn from_shell_kind(kind: ShellKind) -> Self {
+        match kind {
+            ShellKind::Posix => Self::Posix,
+            ShellKind::Fish => Self::Fish,
+            ShellKind::Unknown | ShellKind::Other => Self::Unknown,
+        }
+    }
+}
+
+/// 从 shell 可执行文件名 / 路径判断 [`InteractiveShell`]。
+pub fn classify_interactive_shell(name: &str) -> InteractiveShell {
+    let Some(stem) = shell_stem(name) else {
+        return InteractiveShell::Unknown;
+    };
+    match stem.as_str() {
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "mksh" => InteractiveShell::Posix,
+        "fish" => InteractiveShell::Fish,
+        "powershell" | "pwsh" => InteractiveShell::PowerShell,
+        "cmd" => InteractiveShell::Cmd,
+        _ => InteractiveShell::Unknown,
+    }
+}
+
 /// 登录 shell 的路径 -> 细分。只有名字明确是 `bash` / `zsh` 才算，`rbash`、`sh` 这类一律 `Other`。
 pub fn classify_login_shell(path: &str) -> LoginShell {
     match shell_stem(path).as_deref() {
@@ -90,6 +134,18 @@ pub fn build_shell_probe_command() -> String {
     )
 }
 
+/// Windows OpenSSH 默认 shell 探测（第一阶段）：查注册表 `HKLM\SOFTWARE\OpenSSH\DefaultShell`。
+/// 在 cmd 和 PowerShell 下都能直接执行；未配置（即使用默认 `cmd.exe`）或非 Windows 主机会返回失败。
+pub fn build_windows_default_shell_probe_command() -> &'static str {
+    r#"reg query "HKLM\SOFTWARE\OpenSSH" /v DefaultShell"#
+}
+
+/// Windows OpenSSH 兜底探测（第二阶段）：未配置 `DefaultShell` 时检查 `cmd.exe` 的 `%COMSPEC%`。
+/// 在 Windows 下会打印 `__ZEETERM_SHELL_KIND__:C:\Windows\system32\cmd.exe`；在 Unix 上 `cmd` 不存在。
+pub fn build_windows_comspec_probe_command() -> String {
+    format!("cmd /c echo {SHELL_PROBE_MARKER}%COMSPEC%")
+}
+
 /// 解析探测命令的输出；认不出来（空输出、乱码、路径都不认识）返回 `None`。
 pub fn parse_shell_probe_output(stdout: &str) -> Option<ShellKind> {
     for line in stdout.replace('\r', "").lines() {
@@ -98,6 +154,52 @@ pub fn parse_shell_probe_output(stdout: &str) -> Option<ShellKind> {
         };
         if let Some(kind) = classify_shell_name(path) {
             return Some(kind);
+        }
+    }
+    None
+}
+
+/// 解析探测命令（POSIX 探针或 Windows `%COMSPEC%` 探针）的输出为 [`InteractiveShell`]。
+/// 认不出或路径仍是未展开的 `%COMSPEC%` 时返回 `None`。
+pub fn parse_interactive_shell_probe_output(stdout: &str) -> Option<InteractiveShell> {
+    for line in stdout.replace('\r', "").lines() {
+        let Some(path) = line.trim().strip_prefix(SHELL_PROBE_MARKER) else {
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() || path.contains('%') {
+            continue;
+        }
+        let kind = classify_interactive_shell(path);
+        if kind != InteractiveShell::Unknown {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// 解析 `reg query "HKLM\SOFTWARE\OpenSSH" /v DefaultShell` 的输出。
+///
+/// 典型行格式：`    DefaultShell    REG_SZ    C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+pub fn parse_windows_default_shell_output(stdout: &str) -> Option<InteractiveShell> {
+    for raw_line in stdout.replace('\r', "").lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("DefaultShell") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let value = rest
+            .strip_prefix("REG_SZ")
+            .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))
+            .map(str::trim);
+        if let Some(path) = value {
+            let kind = classify_interactive_shell(path);
+            if kind != InteractiveShell::Unknown {
+                return Some(kind);
+            }
         }
     }
     None
@@ -260,6 +362,78 @@ mod tests {
         // 认不出的路径。
         assert_eq!(
             parse_shell_probe_output(&format!("{}\n", line("/usr/bin/nu"))),
+            None
+        );
+    }
+
+    #[test]
+    fn interactive_shell_distinguishes_posix_fish_powershell_and_cmd() {
+        assert_eq!(
+            classify_interactive_shell("/bin/bash"),
+            InteractiveShell::Posix
+        );
+        assert_eq!(
+            classify_interactive_shell("/bin/zsh"),
+            InteractiveShell::Posix
+        );
+        assert_eq!(
+            classify_interactive_shell("/usr/bin/fish"),
+            InteractiveShell::Fish
+        );
+        assert_eq!(
+            classify_interactive_shell(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            ),
+            InteractiveShell::PowerShell
+        );
+        assert_eq!(
+            classify_interactive_shell(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            InteractiveShell::PowerShell
+        );
+        assert_eq!(
+            classify_interactive_shell(r"C:\Windows\System32\cmd.exe"),
+            InteractiveShell::Cmd
+        );
+        assert_eq!(
+            classify_interactive_shell("/usr/bin/nu"),
+            InteractiveShell::Unknown
+        );
+        assert_eq!(classify_interactive_shell(""), InteractiveShell::Unknown);
+    }
+
+    #[test]
+    fn parses_windows_default_shell_registry_and_comspec_probes() {
+        let reg_ps = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\OpenSSH\r\n    DefaultShell    REG_SZ    C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\r\n";
+        assert_eq!(
+            parse_windows_default_shell_output(reg_ps),
+            Some(InteractiveShell::PowerShell)
+        );
+        let reg_pwsh =
+            "    DefaultShell    REG_EXPAND_SZ    C:\\Program Files\\PowerShell\\7\\pwsh.exe\n";
+        assert_eq!(
+            parse_windows_default_shell_output(reg_pwsh),
+            Some(InteractiveShell::PowerShell)
+        );
+        let reg_cmd = "    DefaultShell    REG_SZ    C:\\Windows\\System32\\cmd.exe\n";
+        assert_eq!(
+            parse_windows_default_shell_output(reg_cmd),
+            Some(InteractiveShell::Cmd)
+        );
+        assert_eq!(
+            parse_windows_default_shell_output(
+                "ERROR: The system was unable to find the specified registry key or value."
+            ),
+            None
+        );
+        // COMSPEC 展开成功 -> Cmd；未展开（原样 %COMSPEC%）-> None。
+        assert_eq!(
+            parse_interactive_shell_probe_output(&format!(
+                "{SHELL_PROBE_MARKER}C:\\Windows\\system32\\cmd.exe\r\n"
+            )),
+            Some(InteractiveShell::Cmd)
+        );
+        assert_eq!(
+            parse_interactive_shell_probe_output(&format!("{SHELL_PROBE_MARKER}%COMSPEC%\n")),
             None
         );
     }

@@ -21,6 +21,7 @@ pub mod replace;
 pub mod server_copy;
 pub mod session;
 pub mod size;
+pub mod terminal_cd;
 pub mod transfer;
 
 pub use error::SftpError;
