@@ -3119,6 +3119,39 @@ impl TerminalWorkspace {
         cx.notify();
     }
 
+    /// 调试驱动用（U75）：开一个绑定到 `host_id` 的离线已连接终端标签，方便验证和截图。
+    #[cfg(debug_assertions)]
+    pub(crate) fn dev_u75_host_tab(
+        &mut self,
+        host_id: i64,
+        title: &str,
+        initial_output: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        let size = self.default_size;
+        let idx = self.push_offline_tab(title, size);
+        if let Some(tab) = self.tabs.items_mut().get_mut(idx)
+            && let Some(pane) = tab.panes.first_mut()
+        {
+            pane.host_id = Some(host_id);
+            pane.state = PaneState::Live;
+            pane.pump_mut().feed_local(initial_output);
+            pane.refresh();
+        }
+        self.select_tab(idx, cx);
+        cx.notify();
+    }
+
+    /// 调试驱动用（U75）：往当前活动窗格灌入模拟输出（会触发真实的 `alt_screen` 状态机）。
+    #[cfg(debug_assertions)]
+    pub(crate) fn dev_feed_active(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane_mut() {
+            pane.pump_mut().feed_local(bytes);
+            pane.refresh();
+        }
+        cx.notify();
+    }
+
     /// 调试驱动用：直接设选区（可见区坐标）。
     #[cfg(debug_assertions)]
     pub(crate) fn dev_select(
@@ -3430,6 +3463,117 @@ impl TerminalWorkspace {
             }
             None => false,
         }
+    }
+
+    /// 查找某个 SFTP 视图对应的目标终端 `(tab_idx, pane_idx)`（U75）。
+    ///
+    /// - 停靠面板（`dock = true`）：优先当前标签的聚焦窗格（归属这台主机时）；
+    /// - 独立 SFTP 标签（`dock = false`）或兜底：优先活动标签中已连上的窗格，
+    ///   其次任意标签中已连上的窗格，最后退到任意该主机的窗格（用于区分「未连接」和「找不到终端」）。
+    fn find_terminal_for_sftp(&self, host_id: i64, dock: bool) -> Option<(usize, usize)> {
+        let items = self.tabs.items();
+        if dock
+            && let Some(tab_idx) = self.tabs.active_index()
+            && let Some(tab) = items.get(tab_idx)
+        {
+            let active_pane = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+            if let Some(pane) = tab.panes.get(active_pane)
+                && pane.host_id == Some(host_id)
+            {
+                return Some((tab_idx, active_pane));
+            }
+        }
+        // 活动标签里先找聚焦窗格（若已连上），再找同标签任一已连上窗格。
+        if let Some(tab_idx) = self.tabs.active_index()
+            && let Some(tab) = items.get(tab_idx)
+        {
+            let active_pane = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+            if let Some(pane) = tab.panes.get(active_pane)
+                && pane.host_id == Some(host_id)
+                && pane.state == PaneState::Live
+            {
+                return Some((tab_idx, active_pane));
+            }
+            if let Some(pane_idx) = tab
+                .panes
+                .iter()
+                .position(|p| p.host_id == Some(host_id) && p.state == PaneState::Live)
+            {
+                return Some((tab_idx, pane_idx));
+            }
+        }
+        // 其余标签里找已连上的窗格。
+        if let Some(found) = items.iter().enumerate().find_map(|(tab_idx, tab)| {
+            tab.panes
+                .iter()
+                .position(|p| p.host_id == Some(host_id) && p.state == PaneState::Live)
+                .map(|pane_idx| (tab_idx, pane_idx))
+        }) {
+            return Some(found);
+        }
+        // 没有任何已连上窗格时，再看是否存在未连接的同主机窗格（区分 Disconnected vs NoTerminal）。
+        items.iter().enumerate().find_map(|(tab_idx, tab)| {
+            tab.panes
+                .iter()
+                .position(|p| p.host_id == Some(host_id))
+                .map(|pane_idx| (tab_idx, pane_idx))
+        })
+    }
+
+    /// 对应终端窗格此刻的可用状态（供文件面板判断按钮置灰与能否发送 `cd`）。
+    pub(crate) fn terminal_cd_state(
+        &self,
+        host_id: i64,
+        dock: bool,
+    ) -> zeeterm_core::sftp::terminal_cd::TerminalTargetState {
+        use zeeterm_core::sftp::terminal_cd::TerminalTargetState;
+        let Some((tab_idx, pane_idx)) = self.find_terminal_for_sftp(host_id, dock) else {
+            return TerminalTargetState::NoTerminal;
+        };
+        let pane = &self.tabs.items()[tab_idx].panes[pane_idx];
+        if pane.state != PaneState::Live {
+            return TerminalTargetState::Disconnected;
+        }
+        TerminalTargetState::Connected {
+            alt_screen: pane.pump().alt_screen(),
+            command_running: pane.pump().command_running(),
+        }
+    }
+
+    /// 让对应终端窗格 `cd` 到指定远端路径，并把焦点切到那个标签与窗格（U75）。
+    pub(crate) fn send_cd_to_host(
+        &mut self,
+        host_id: i64,
+        dock: bool,
+        path: &str,
+        shell: zeeterm_core::ai::shell_kind::InteractiveShell,
+        cx: &mut Context<Self>,
+    ) -> Result<(), zeeterm_core::sftp::terminal_cd::TerminalCdRefusal> {
+        use zeeterm_core::sftp::terminal_cd::{build_cd_command, check_can_send};
+        let state = self.terminal_cd_state(host_id, dock);
+        check_can_send(state)?;
+        let cmd = build_cd_command(path, shell)?;
+        let Some((tab_idx, pane_idx)) = self.find_terminal_for_sftp(host_id, dock) else {
+            return Err(zeeterm_core::sftp::terminal_cd::TerminalCdRefusal::NoTerminal);
+        };
+        self.selection = None;
+        self.select_tab(tab_idx, cx);
+        self.focus_pane(pane_idx);
+        let Some(tab) = self.tabs.items_mut().get_mut(tab_idx) else {
+            return Err(zeeterm_core::sftp::terminal_cd::TerminalCdRefusal::NoTerminal);
+        };
+        let Some(pane) = tab.panes.get_mut(pane_idx) else {
+            return Err(zeeterm_core::sftp::terminal_cd::TerminalCdRefusal::NoTerminal);
+        };
+        if pane.pump().display_offset() != 0 {
+            pane.pump_mut().scroll_to_bottom();
+        }
+        let _ = pane.write_as(
+            cmd.as_bytes(),
+            WriteOrigin::Foreign(WriteSource::QuickCommand),
+        );
+        cx.notify();
+        Ok(())
     }
 
     /// 活动标签每个窗格的屏幕文字（核对「发到了哪几个窗格」用）。

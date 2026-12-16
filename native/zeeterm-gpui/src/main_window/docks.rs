@@ -307,6 +307,8 @@ pub struct DockState {
     pub(super) side_page: SidePage,
     /// 上一个节拍看到的「停靠位置」设置：和现在的比，变了就做切换收尾（`None` = 还没看过，启动时不触发）。
     pub(super) dock_side_seen: Option<SftpDockSide>,
+    /// 已订阅 `SftpUiEvent` 的文件视图（按实体 id 去重，视图回收或移走时自动清理）。
+    sftp_subs: HashMap<::gpui::EntityId, Subscription>,
 }
 
 impl Default for DockState {
@@ -337,6 +339,7 @@ impl Default for DockState {
             follow_last: None,
             side_page: SidePage::Hosts,
             dock_side_seen: None,
+            sftp_subs: HashMap::new(),
         }
     }
 }
@@ -884,6 +887,35 @@ impl MainWindow {
         for view in self.docks.sftp_tabs.iter().map(|tab| tab.view.clone()) {
             view.update(cx, |view, cx| view.set_local_hidden(local_hidden, cx));
         }
+        // 同步各 SFTP 视图对应终端的可用状态，并确保都已订阅「在终端中打开」事件（U75）。
+        let mut live_sftp_ids: HashSet<::gpui::EntityId> = HashSet::new();
+        let dock_views: Vec<(i64, Entity<SftpDemo>)> = self
+            .docks
+            .sftp
+            .iter()
+            .map(|(&host_id, view)| (host_id, view.clone()))
+            .collect();
+        for (host_id, view) in dock_views {
+            live_sftp_ids.insert(view.entity_id());
+            self.ensure_sftp_subscribed(&view, window, cx);
+            let state = self.workspace.read(cx).terminal_cd_state(host_id, true);
+            view.update(cx, |view, cx| view.set_terminal_state(state, cx));
+        }
+        let tab_views: Vec<(i64, Entity<SftpDemo>)> = self
+            .docks
+            .sftp_tabs
+            .iter()
+            .map(|tab| (tab.host_id, tab.view.clone()))
+            .collect();
+        for (host_id, view) in tab_views {
+            live_sftp_ids.insert(view.entity_id());
+            self.ensure_sftp_subscribed(&view, window, cx);
+            let state = self.workspace.read(cx).terminal_cd_state(host_id, false);
+            view.update(cx, |view, cx| view.set_terminal_state(state, cx));
+        }
+        self.docks
+            .sftp_subs
+            .retain(|id, _| live_sftp_ids.contains(id));
         let hosts_in_tabs: HashSet<i64> =
             self.docks.sftp_tabs.iter().map(|tab| tab.host_id).collect();
         let stale: Vec<i64> = self
@@ -905,6 +937,71 @@ impl MainWindow {
         // 切到一个开着文件面板的标签、窗口又窄：和手动打开时一样收起 AI 面板。
         self.enforce_dock_layout(window, cx);
         self.poll_follow(cx);
+    }
+
+    /// 确保 `view` 已挂上 `SftpUiEvent` 订阅（按 `EntityId` 去重，视图移进移出都不重复订阅）。
+    fn ensure_sftp_subscribed(
+        &mut self,
+        view: &Entity<SftpDemo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = view.entity_id();
+        if self.docks.sftp_subs.contains_key(&id) {
+            return;
+        }
+        let sub = cx.subscribe_in(
+            view,
+            window,
+            |this, view, event: &crate::sftp::SftpUiEvent, window, cx| match event {
+                crate::sftp::SftpUiEvent::OpenInTerminal {
+                    host_id,
+                    dock,
+                    path,
+                    shell,
+                } => {
+                    this.handle_open_in_terminal(
+                        view.clone(),
+                        *host_id,
+                        *dock,
+                        path.clone(),
+                        *shell,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        self.docks.sftp_subs.insert(id, sub);
+    }
+
+    /// 响应文件面板「在终端中打开」：检查目标终端状态后发 `cd` 并切焦点；被拒绝时在文件面板状态栏提示。
+    #[allow(clippy::too_many_arguments)]
+    fn handle_open_in_terminal(
+        &mut self,
+        view: Entity<SftpDemo>,
+        host_id: i64,
+        dock: bool,
+        path: String,
+        shell: zeeterm_core::ai::shell_kind::InteractiveShell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.workspace.update(cx, |ws, cx| {
+            ws.send_cd_to_host(host_id, dock, &path, shell, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.show_terminal_cd_result(&path, result, cx);
+        });
+        if result.is_ok() {
+            // 给远端 shell 留出一个轮询周期执行 cd，避免「跟随终端目录」立刻读到旧目录把面板拉回去。
+            self.docks.follow_last = Some(std::time::Instant::now());
+            self.docks.active_sftp = None;
+            self.docks.active_editor = None;
+            self.show_view(MainView::Terminal, window, cx);
+            self.focus_content(window, cx);
+            cx.notify();
+        }
     }
 
     /// AI 面板要切到「全部放行」：先弹确认框，确认才真的写设置。

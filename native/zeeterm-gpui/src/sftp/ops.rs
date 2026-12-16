@@ -155,6 +155,11 @@ impl SftpDemo {
             } else {
                 super::menu::ConnectionState::Connected
             },
+            terminal_unavailable_reason: if side == Side::Remote {
+                self.terminal_unavailable_reason()
+            } else {
+                None
+            },
         }
     }
 
@@ -188,6 +193,11 @@ impl SftpDemo {
             MenuAction::Open => {
                 if let [entry] = entries.as_slice() {
                     self.activate(side, entry, window, cx);
+                }
+            }
+            MenuAction::OpenInTerminal => {
+                if let ([entry], Side::Remote) = (entries.as_slice(), side) {
+                    self.request_open_in_terminal(entry.path.clone(), cx);
                 }
             }
             MenuAction::EditBuiltin => {
