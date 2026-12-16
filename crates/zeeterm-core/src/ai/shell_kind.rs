@@ -82,8 +82,9 @@ pub enum InteractiveShell {
     Posix,
     /// fish（单引号内 `\` 是转义符，与 POSIX 单引号规则不同）。
     Fish,
-    /// Windows PowerShell / PowerShell 7（`pwsh`）。
-    PowerShell,
+    /// PowerShell（`windows = true` 表示确认是 Windows 远端的 Windows PowerShell / pwsh，
+    /// `windows = false` 表示 Linux / macOS 上通过 POSIX 探针识别到的 `pwsh`）。
+    PowerShell { windows: bool },
     /// Windows `cmd.exe`。
     Cmd,
     /// 未知或未探测到的 shell（调用方按 POSIX 处理）。
@@ -102,18 +103,30 @@ impl InteractiveShell {
     }
 }
 
-/// 从 shell 可执行文件名 / 路径判断 [`InteractiveShell`]。
-pub fn classify_interactive_shell(name: &str) -> InteractiveShell {
+/// 从 shell 可执行文件名 / 路径判断 [`InteractiveShell`]，并显式指定是否为 Windows 远端。
+pub fn classify_interactive_shell_on(name: &str, windows: bool) -> InteractiveShell {
     let Some(stem) = shell_stem(name) else {
         return InteractiveShell::Unknown;
     };
     match stem.as_str() {
         "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "mksh" => InteractiveShell::Posix,
         "fish" => InteractiveShell::Fish,
-        "powershell" | "pwsh" => InteractiveShell::PowerShell,
+        "powershell" | "pwsh" => InteractiveShell::PowerShell { windows },
         "cmd" => InteractiveShell::Cmd,
         _ => InteractiveShell::Unknown,
     }
+}
+
+/// 从 shell 可执行文件名 / 路径判断 [`InteractiveShell`]（按路径特征推断是否 Windows 远端）。
+pub fn classify_interactive_shell(name: &str) -> InteractiveShell {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_windows = trimmed.contains('\\')
+        || lower.ends_with(".exe")
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':');
+    classify_interactive_shell_on(trimmed, looks_windows)
 }
 
 /// 登录 shell 的路径 -> 细分。只有名字明确是 `bash` / `zsh` 才算，`rbash`、`sh` 这类一律 `Other`。
@@ -159,9 +172,20 @@ pub fn parse_shell_probe_output(stdout: &str) -> Option<ShellKind> {
     None
 }
 
-/// 解析探测命令（POSIX 探针或 Windows `%COMSPEC%` 探针）的输出为 [`InteractiveShell`]。
-/// 认不出或路径仍是未展开的 `%COMSPEC%` 时返回 `None`。
+/// 解析 POSIX 探针（`exec sh -c ...`）的输出为 [`InteractiveShell`]。
+///
+/// 通过 POSIX 探针识别到的 `pwsh` 属于非 Windows（Linux / macOS）远端（`windows: false`），
+/// 清行发 `Ctrl+K Ctrl+U` 而非 `Esc`（PSReadLine 在非 Windows 默认 Emacs 模式下 `Esc` 是 Meta 前缀）。
 pub fn parse_interactive_shell_probe_output(stdout: &str) -> Option<InteractiveShell> {
+    parse_marker_probe_output(stdout, false)
+}
+
+/// 解析 Windows `%COMSPEC%` 探针的输出为 [`InteractiveShell`]（确认是 Windows 远端）。
+pub fn parse_windows_comspec_probe_output(stdout: &str) -> Option<InteractiveShell> {
+    parse_marker_probe_output(stdout, true)
+}
+
+fn parse_marker_probe_output(stdout: &str, windows: bool) -> Option<InteractiveShell> {
     for line in stdout.replace('\r', "").lines() {
         let Some(path) = line.trim().strip_prefix(SHELL_PROBE_MARKER) else {
             continue;
@@ -170,7 +194,7 @@ pub fn parse_interactive_shell_probe_output(stdout: &str) -> Option<InteractiveS
         if path.is_empty() || path.contains('%') {
             continue;
         }
-        let kind = classify_interactive_shell(path);
+        let kind = classify_interactive_shell_on(path, windows);
         if kind != InteractiveShell::Unknown {
             return Some(kind);
         }
@@ -178,7 +202,7 @@ pub fn parse_interactive_shell_probe_output(stdout: &str) -> Option<InteractiveS
     None
 }
 
-/// 解析 `reg query "HKLM\SOFTWARE\OpenSSH" /v DefaultShell` 的输出。
+/// 解析 `reg query "HKLM\SOFTWARE\OpenSSH" /v DefaultShell` 的输出（确认是 Windows 远端）。
 ///
 /// 典型行格式：`    DefaultShell    REG_SZ    C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
 pub fn parse_windows_default_shell_output(stdout: &str) -> Option<InteractiveShell> {
@@ -196,7 +220,7 @@ pub fn parse_windows_default_shell_output(stdout: &str) -> Option<InteractiveShe
             .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))
             .map(str::trim);
         if let Some(path) = value {
-            let kind = classify_interactive_shell(path);
+            let kind = classify_interactive_shell_on(path, true);
             if kind != InteractiveShell::Unknown {
                 return Some(kind);
             }
@@ -381,14 +405,18 @@ mod tests {
             InteractiveShell::Fish
         );
         assert_eq!(
+            classify_interactive_shell("/usr/bin/pwsh"),
+            InteractiveShell::PowerShell { windows: false }
+        );
+        assert_eq!(
             classify_interactive_shell(
                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
             ),
-            InteractiveShell::PowerShell
+            InteractiveShell::PowerShell { windows: true }
         );
         assert_eq!(
             classify_interactive_shell(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-            InteractiveShell::PowerShell
+            InteractiveShell::PowerShell { windows: true }
         );
         assert_eq!(
             classify_interactive_shell(r"C:\Windows\System32\cmd.exe"),
@@ -406,13 +434,18 @@ mod tests {
         let reg_ps = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\OpenSSH\r\n    DefaultShell    REG_SZ    C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\r\n";
         assert_eq!(
             parse_windows_default_shell_output(reg_ps),
-            Some(InteractiveShell::PowerShell)
+            Some(InteractiveShell::PowerShell { windows: true })
         );
         let reg_pwsh =
             "    DefaultShell    REG_EXPAND_SZ    C:\\Program Files\\PowerShell\\7\\pwsh.exe\n";
         assert_eq!(
             parse_windows_default_shell_output(reg_pwsh),
-            Some(InteractiveShell::PowerShell)
+            Some(InteractiveShell::PowerShell { windows: true })
+        );
+        // POSIX 探针探到的 Linux / macOS pwsh 标记为非 Windows。
+        assert_eq!(
+            parse_interactive_shell_probe_output(&format!("{SHELL_PROBE_MARKER}/usr/bin/pwsh\n")),
+            Some(InteractiveShell::PowerShell { windows: false })
         );
         let reg_cmd = "    DefaultShell    REG_SZ    C:\\Windows\\System32\\cmd.exe\n";
         assert_eq!(
@@ -427,13 +460,13 @@ mod tests {
         );
         // COMSPEC 展开成功 -> Cmd；未展开（原样 %COMSPEC%）-> None。
         assert_eq!(
-            parse_interactive_shell_probe_output(&format!(
+            parse_windows_comspec_probe_output(&format!(
                 "{SHELL_PROBE_MARKER}C:\\Windows\\system32\\cmd.exe\r\n"
             )),
             Some(InteractiveShell::Cmd)
         );
         assert_eq!(
-            parse_interactive_shell_probe_output(&format!("{SHELL_PROBE_MARKER}%COMSPEC%\n")),
+            parse_windows_comspec_probe_output(&format!("{SHELL_PROBE_MARKER}%COMSPEC%\n")),
             None
         );
     }

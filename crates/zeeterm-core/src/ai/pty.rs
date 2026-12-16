@@ -54,16 +54,20 @@ pub fn new_marker() -> String {
 
 /// 写命令前先清掉输了一半的输入（按远端 shell 区分，AI 助手和文件面板「在终端中打开」共用）。
 ///
-/// - POSIX / fish / 未知 shell：Ctrl+K 删到行尾、Ctrl+U 删到行首（`\x0b\x15`），bash/zsh 下可用 Ctrl+Y 找回；
-/// - PowerShell / cmd：Esc（`\x1b`），PSReadLine 和 cmd 都会清空当前输入行。
+/// - POSIX / fish / 非 Windows 上的 `pwsh` / 未知 shell：Ctrl+K 删到行尾、Ctrl+U 删到行首（`\x0b\x15`），
+///   bash / zsh 与非 Windows PSReadLine（默认 Emacs 模式）下均清空当前行，避免 `Esc` 被 Emacs 模式当作 Meta 前缀吞掉首字符；
+/// - 确认是 Windows 远端的 PowerShell / cmd：Esc（`\x1b`），Windows PSReadLine 与 cmd 都会清空当前输入行。
 ///
 /// AI 助手只在已确认的 POSIX shell 上就地执行，调 [`build_clear_prefix`]（即传
 /// [`InteractiveShell::Posix`](crate::ai::shell_kind::InteractiveShell::Posix)）时行为不变。
 pub fn clear_input_prefix(shell: crate::ai::shell_kind::InteractiveShell) -> &'static str {
     use crate::ai::shell_kind::InteractiveShell;
     match shell {
-        InteractiveShell::Posix | InteractiveShell::Fish | InteractiveShell::Unknown => "\x0b\x15",
-        InteractiveShell::PowerShell | InteractiveShell::Cmd => "\x1b",
+        InteractiveShell::Posix
+        | InteractiveShell::Fish
+        | InteractiveShell::PowerShell { windows: false }
+        | InteractiveShell::Unknown => "\x0b\x15",
+        InteractiveShell::PowerShell { windows: true } | InteractiveShell::Cmd => "\x1b",
     }
 }
 
@@ -801,8 +805,16 @@ mod tests {
         use crate::ai::shell_kind::InteractiveShell;
         assert_eq!(clear_input_prefix(InteractiveShell::Posix), "\x0b\x15");
         assert_eq!(clear_input_prefix(InteractiveShell::Fish), "\x0b\x15");
+        assert_eq!(
+            clear_input_prefix(InteractiveShell::PowerShell { windows: false }),
+            "\x0b\x15",
+            "非 Windows 上的 pwsh（PSReadLine Emacs 模式）不能发 Esc"
+        );
         assert_eq!(clear_input_prefix(InteractiveShell::Unknown), "\x0b\x15");
-        assert_eq!(clear_input_prefix(InteractiveShell::PowerShell), "\x1b");
+        assert_eq!(
+            clear_input_prefix(InteractiveShell::PowerShell { windows: true }),
+            "\x1b"
+        );
         assert_eq!(clear_input_prefix(InteractiveShell::Cmd), "\x1b");
         assert_eq!(
             build_clear_prefix(),

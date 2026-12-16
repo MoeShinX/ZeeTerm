@@ -10,7 +10,8 @@ use crate::ai::pty::clear_input_prefix;
 use crate::ai::shell_kind::{
     build_shell_probe_command, build_windows_comspec_probe_command,
     build_windows_default_shell_probe_command, parse_interactive_shell_probe_output,
-    parse_windows_default_shell_output, InteractiveShell, SHELL_PROBE_TIMEOUT,
+    parse_windows_comspec_probe_output, parse_windows_default_shell_output, InteractiveShell,
+    SHELL_PROBE_TIMEOUT,
 };
 use crate::ssh::Connection;
 
@@ -56,7 +57,7 @@ pub async fn probe_interactive_shell(connection: &Connection) -> InteractiveShel
         .await
     {
         if !result.timed_out && !result.cancelled {
-            if let Some(kind) = parse_interactive_shell_probe_output(&result.stdout) {
+            if let Some(kind) = parse_windows_comspec_probe_output(&result.stdout) {
                 return kind;
             }
         }
@@ -101,6 +102,8 @@ pub enum TerminalCdRefusal {
     ControlChars,
     /// `cmd.exe` 目标路径包含双引号（无法安全放进 `"..."`）。
     CmdUnsupportedQuote,
+    /// `cmd.exe` 目标路径包含 `%`（交互输入里双引号内的 `%VAR%` 仍会被展开为环境变量）。
+    CmdUnsupportedPercent,
 }
 
 /// 判断目标终端此刻能否发送 `cd` 命令。
@@ -162,6 +165,23 @@ fn normalize_windows_path(path: &str, force_backslash: bool) -> String {
     }
 }
 
+/// PowerShell 单引号字符串把 ASCII `'` 和四个弯单引号（U+2018 / U+2019 / U+201A / U+201B）
+/// 都视为定界符；每个都必须成对重复（写成自己两次），防止目录名里的弯引号提前结束字符串导致注入。
+fn is_powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn escape_powershell_single_quoted(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        out.push(ch);
+        if is_powershell_single_quote(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// 生成要发给终端的完整 `cd` 字节串：清行前缀 + 按 shell 正确转义的 `cd` 命令 + 回车（`\r`）。
 ///
 /// - **POSIX（bash / zsh / sh / dash / ash / ksh）与未知 shell**：
@@ -170,10 +190,11 @@ fn normalize_windows_path(path: &str, force_backslash: bool) -> String {
 ///   `Ctrl+K Ctrl+U` + `cd -- '<路径>'\r`；fish 单引号内 `\` 是转义符，因此把 `\` 转成 `\\`、
 ///   `'` 转成 `\'`（若用 POSIX 的 `'\''`，以 `\` 结尾的路径会破坏引号闭合）。
 /// - **PowerShell**：
-///   `Esc` + `Set-Location -LiteralPath '<路径>'\r`，路径中的 `'` 写成两个 `''`；
-///   Windows SFTP 的 `/C:/...` 盘符路径自动规范成 `C:\...`。
+///   Windows 远端发 `Esc`、非 Windows（Linux / macOS）`pwsh` 发 `Ctrl+K Ctrl+U` +
+///   `Set-Location -LiteralPath '<路径>'\r`；ASCII `'` 及弯单引号（`‘` `’` `‚` `‛`）全部成对重复；
+///   Windows 远端自动把 `/C:/...` 规范成 `C:\...`。
 /// - **cmd**：
-///   `Esc` + `cd /d "<路径>"\r`；自动规范盘符路径和反斜杠，路径里带 `"` 时拒绝。
+///   `Esc` + `cd /d "<路径>"\r`；自动规范盘符路径和反斜杠，路径里带 `"` 或 `%` 时拒绝。
 pub fn build_cd_command(path: &str, shell: InteractiveShell) -> Result<String, TerminalCdRefusal> {
     if path.is_empty() {
         return Err(TerminalCdRefusal::EmptyPath);
@@ -192,14 +213,21 @@ pub fn build_cd_command(path: &str, shell: InteractiveShell) -> Result<String, T
             let escaped = path.replace('\\', "\\\\").replace('\'', "\\'");
             Ok(format!("{prefix}cd -- '{escaped}'\r"))
         }
-        InteractiveShell::PowerShell => {
-            let normalized = normalize_windows_path(path, false);
-            let escaped = normalized.replace('\'', "''");
+        InteractiveShell::PowerShell { windows } => {
+            let normalized = if windows {
+                normalize_windows_path(path, false)
+            } else {
+                path.to_owned()
+            };
+            let escaped = escape_powershell_single_quoted(&normalized);
             Ok(format!("{prefix}Set-Location -LiteralPath '{escaped}'\r"))
         }
         InteractiveShell::Cmd => {
             if path.contains('"') {
                 return Err(TerminalCdRefusal::CmdUnsupportedQuote);
+            }
+            if path.contains('%') {
+                return Err(TerminalCdRefusal::CmdUnsupportedPercent);
             }
             let normalized = normalize_windows_path(path, true);
             Ok(format!("{prefix}cd /d \"{normalized}\"\r"))
@@ -244,12 +272,12 @@ mod tests {
     }
 
     #[test]
-    fn powershell_cd_uses_esc_literal_path_and_doubles_single_quotes() {
+    fn powershell_cd_uses_esc_literal_path_and_doubles_all_single_quotes() {
+        let win_ps = InteractiveShell::PowerShell { windows: true };
+        let unix_pwsh = InteractiveShell::PowerShell { windows: false };
+
         // Windows OpenSSH SFTP 路径 `/C:/...` 规范成 `C:\...`，单引号写成 `''`，前缀 Esc。
-        let cmd = build_cd_command(
-            "/C:/Users/O'Brien/My Docs 中文/$env:PATH/[1]",
-            InteractiveShell::PowerShell,
-        );
+        let cmd = build_cd_command("/C:/Users/O'Brien/My Docs 中文/$env:PATH/[1]", win_ps);
         assert_eq!(
             cmd,
             Ok(
@@ -260,23 +288,90 @@ mod tests {
 
         // 已是反斜杠的 Windows 路径和盘符根目录。
         assert_eq!(
-            build_cd_command("D:\\Work Space", InteractiveShell::PowerShell),
+            build_cd_command("D:\\Work Space", win_ps),
             Ok("\x1bSet-Location -LiteralPath 'D:\\Work Space'\r".to_owned())
         );
         assert_eq!(
-            build_cd_command("/C:", InteractiveShell::PowerShell),
+            build_cd_command("/C:", win_ps),
             Ok("\x1bSet-Location -LiteralPath 'C:\\'\r".to_owned())
         );
 
-        // Linux 上的 pwsh 保留正斜杠。
+        // 非 Windows（Linux / macOS）上的 pwsh：发 Ctrl+K Ctrl+U（避免 Esc 被 Emacs 模式当 Meta 前缀）且保留正斜杠。
         assert_eq!(
-            build_cd_command("/home/alice/my dir", InteractiveShell::PowerShell),
-            Ok("\x1bSet-Location -LiteralPath '/home/alice/my dir'\r".to_owned())
+            build_cd_command("/home/alice/my dir", unix_pwsh),
+            Ok("\x0b\x15Set-Location -LiteralPath '/home/alice/my dir'\r".to_owned())
         );
     }
 
+    /// 模拟 PowerShell 单引号词法器：把 ASCII `'` 与四个弯单引号都当作定界符，连续两个同种或任意
+    /// 单引号定界符视为转义字面量；返回从首引号开始闭合后的剩余尾部字符串。
+    fn parse_ps_single_quoted_literal(input: &str) -> Option<(String, &str)> {
+        let mut chars = input.char_indices();
+        let (_, open) = chars.next()?;
+        if !is_powershell_single_quote(open) {
+            return None;
+        }
+        let mut literal = String::new();
+        let mut iter = chars.peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if is_powershell_single_quote(ch) {
+                if let Some(&(_, next_ch)) = iter.peek() {
+                    if is_powershell_single_quote(next_ch) {
+                        // 成对重复：字面量，字符串继续。
+                        iter.next();
+                        literal.push(ch);
+                        continue;
+                    }
+                }
+                // 单个定界符：字符串在此闭合。
+                let rest = &input[idx + ch.len_utf8()..];
+                return Some((literal, rest));
+            }
+            literal.push(ch);
+        }
+        None
+    }
+
     #[test]
-    fn cmd_cd_uses_esc_switches_drive_and_rejects_double_quotes() {
+    fn powershell_cd_doubles_curly_single_quotes_and_prevents_injection() {
+        let win_ps = InteractiveShell::PowerShell { windows: true };
+        // 含 U+2018 ‘、U+2019 ’、U+201A ‚、U+201B ‛ 的路径全部成对重复。
+        let curly_path = "/C:/Users/Bob\u{2019}s \u{2018}files\u{201A}\u{201B}";
+        let cmd = build_cd_command(curly_path, win_ps).expect("valid path");
+        assert_eq!(
+            cmd,
+            "\x1bSet-Location -LiteralPath 'C:\\Users\\Bob\u{2019}\u{2019}s \u{2018}\u{2018}files\u{201A}\u{201A}\u{201B}\u{201B}'\r"
+        );
+
+        // 构造注入样例：用弯单引号试图提前闭合字符串并拼接 `; calc.exe; #`。
+        let evil = "/C:/Users/Bob\u{2019}; calc.exe; #";
+        let evil_cmd = build_cd_command(evil, win_ps).expect("escaped safely");
+        let after_flag = evil_cmd
+            .strip_prefix("\x1bSet-Location -LiteralPath ")
+            .expect("prefix");
+        let (decoded, rest) =
+            parse_ps_single_quoted_literal(after_flag).expect("properly closed literal");
+        assert_eq!(
+            decoded, "C:\\Users\\Bob\u{2019}; calc.exe; #",
+            "注入片段必须完整留在单引号字面量内部"
+        );
+        assert_eq!(rest, "\r", "闭合引号之后只能紧跟回车，绝不能漏出注入命令");
+
+        // 非 Windows pwsh 同样转义弯引号。
+        let unix_evil = "/tmp/a\u{2018}; id; #";
+        let unix_cmd = build_cd_command(unix_evil, InteractiveShell::PowerShell { windows: false })
+            .expect("escaped");
+        let unix_after = unix_cmd
+            .strip_prefix("\x0b\x15Set-Location -LiteralPath ")
+            .expect("unix pwsh prefix");
+        let (unix_decoded, unix_rest) =
+            parse_ps_single_quoted_literal(unix_after).expect("properly closed");
+        assert_eq!(unix_decoded, unix_evil);
+        assert_eq!(unix_rest, "\r");
+    }
+
+    #[test]
+    fn cmd_cd_uses_esc_switches_drive_and_rejects_double_quotes_and_percent() {
         let cmd = build_cd_command("/C:/Program Files/中文 目录", InteractiveShell::Cmd);
         assert_eq!(
             cmd,
@@ -298,6 +393,16 @@ mod tests {
             build_cd_command("C:\\bad\"path", InteractiveShell::Cmd),
             Err(TerminalCdRefusal::CmdUnsupportedQuote)
         );
+
+        // `%` 在 cmd 交互输入的双引号内仍会展开环境变量（如 `%PATH%`），必须拒绝。
+        assert_eq!(
+            build_cd_command("/C:/Users/%PATH%/dir", InteractiveShell::Cmd),
+            Err(TerminalCdRefusal::CmdUnsupportedPercent)
+        );
+        assert_eq!(
+            build_cd_command("D:\\100%\\work", InteractiveShell::Cmd),
+            Err(TerminalCdRefusal::CmdUnsupportedPercent)
+        );
     }
 
     #[test]
@@ -305,7 +410,8 @@ mod tests {
         let shells = [
             InteractiveShell::Posix,
             InteractiveShell::Fish,
-            InteractiveShell::PowerShell,
+            InteractiveShell::PowerShell { windows: true },
+            InteractiveShell::PowerShell { windows: false },
             InteractiveShell::Cmd,
             InteractiveShell::Unknown,
         ];

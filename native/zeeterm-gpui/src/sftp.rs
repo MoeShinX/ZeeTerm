@@ -622,6 +622,7 @@ enum SftpMsg {
     TermCdEmptyPath,
     TermCdControlChars,
     TermCdCmdUnsupportedQuote,
+    TermCdCmdUnsupportedPercent,
     TermCdSentPrefix,
 }
 
@@ -1124,6 +1125,9 @@ impl Msg for SftpMsg {
             Self::TermCdEmptyPath => "当前没有可切换的目录",
             Self::TermCdControlChars => "路径包含不支持的控制字符，无法发送到终端",
             Self::TermCdCmdUnsupportedQuote => "路径包含双引号，cmd.exe 不支持直接切换",
+            Self::TermCdCmdUnsupportedPercent => {
+                "路径包含 %，cmd.exe 会将其展开为环境变量，无法安全切换"
+            }
             Self::TermCdSentPrefix => "已让终端切换到 ",
         }
     }
@@ -1717,6 +1721,9 @@ impl Msg for SftpMsg {
             Self::TermCdControlChars => "Path contains unsupported control characters",
             Self::TermCdCmdUnsupportedQuote => {
                 "Path contains double quotes, which cmd.exe cannot quote safely"
+            }
+            Self::TermCdCmdUnsupportedPercent => {
+                "Path contains %, which cmd.exe expands as an environment variable"
             }
             Self::TermCdSentPrefix => "Switched terminal to ",
         }
@@ -3120,6 +3127,7 @@ impl SftpDemo {
                 TerminalCdRefusal::EmptyPath => t(SftpMsg::TermCdEmptyPath),
                 TerminalCdRefusal::ControlChars => t(SftpMsg::TermCdControlChars),
                 TerminalCdRefusal::CmdUnsupportedQuote => t(SftpMsg::TermCdCmdUnsupportedQuote),
+                TerminalCdRefusal::CmdUnsupportedPercent => t(SftpMsg::TermCdCmdUnsupportedPercent),
             }),
         }
         cx.notify();
