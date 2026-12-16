@@ -20,6 +20,8 @@ use crate::error::{reason_keys as rk, Reason, ZeetermError};
 pub enum EndpointKind {
     /// OpenAI 兼容 Chat Completions。
     OpenAiChat,
+    /// OpenAI Responses API。
+    OpenAiResponses,
     /// Anthropic Messages。
     Anthropic,
 }
@@ -28,6 +30,7 @@ impl EndpointKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChat => "openai_chat",
+            Self::OpenAiResponses => "openai_responses",
             Self::Anthropic => "anthropic",
         }
     }
@@ -35,6 +38,7 @@ impl EndpointKind {
     pub fn parse(raw: &str) -> Result<Self, ZeetermError> {
         match raw {
             "openai_chat" => Ok(Self::OpenAiChat),
+            "openai_responses" => Ok(Self::OpenAiResponses),
             "anthropic" => Ok(Self::Anthropic),
             other => Err(ZeetermError::InvalidInput(
                 Reason::new(
@@ -49,6 +53,7 @@ impl EndpointKind {
     pub fn provider_kind(self) -> ProviderKind {
         match self {
             Self::OpenAiChat => ProviderKind::OpenAiChat,
+            Self::OpenAiResponses => ProviderKind::OpenAiResponses,
             Self::Anthropic => ProviderKind::Anthropic,
         }
     }
@@ -143,9 +148,12 @@ pub struct AiEndpoint {
 }
 
 impl AiEndpoint {
-    /// 明确设为"不需要 Key"（只有 OpenAI 兼容接口可以）。
+    /// 明确设为"不需要 Key"（OpenAI Chat 和 OpenAI Responses 允许；Anthropic 仍必填）。
     pub fn key_not_needed(&self) -> bool {
-        self.kind == EndpointKind::OpenAiChat && self.openai_options.no_key
+        matches!(
+            self.kind,
+            EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+        ) && self.openai_options.no_key
     }
 
     /// 配好了、能用来对话：有 Base URL，并且（有 Key，或 Key 被明确设为不需要）。
@@ -333,7 +341,10 @@ pub fn normalize_draft(draft: &AiEndpointDraft) -> Result<AiEndpointDraft, Zeete
         ));
     }
     if out.openai_options.no_key {
-        if out.kind != EndpointKind::OpenAiChat {
+        if !matches!(
+            out.kind,
+            EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+        ) {
             return Err(invalid(
                 rk::NO_KEY_ONLY_OPENAI,
                 "只有 OpenAI 兼容接口可以不填 API Key",

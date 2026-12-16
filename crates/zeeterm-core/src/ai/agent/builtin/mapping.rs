@@ -99,6 +99,11 @@ pub fn reasoning_param(
     choice: &ThinkingChoice,
 ) -> ReasoningParam {
     if *choice == ThinkingChoice::Default {
+        // OpenAI Responses 在模型支持思考时发 `summary: "auto"` 与 `reasoning.encrypted_content`
+        // （不强行指定 `effort`）；不支持思考的模型返回 `Unspecified`，什么推理参数都不发，避免 400。
+        if kind == EndpointKind::OpenAiResponses && caps.reasoning != ReasoningSupport::None {
+            return ReasoningParam::Auto;
+        }
         return ReasoningParam::Unspecified;
     }
     match &caps.reasoning {
@@ -108,11 +113,16 @@ pub fn reasoning_param(
         },
         ReasoningSupport::Toggle => match choice {
             ThinkingChoice::Off => ReasoningParam::Off,
+            _ if kind == EndpointKind::OpenAiResponses => ReasoningParam::Auto,
             _ => ReasoningParam::Effort("high".to_owned()),
         },
         ReasoningSupport::Levels(levels) => match choice {
             ThinkingChoice::Off => {
-                if kind == EndpointKind::OpenAiChat && levels.iter().any(|l| l == "none") {
+                if matches!(
+                    kind,
+                    EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+                ) && levels.iter().any(|l| l == "none")
+                {
                     ReasoningParam::Effort("none".to_owned())
                 } else if kind == EndpointKind::Anthropic {
                     ReasoningParam::Unspecified
@@ -430,5 +440,61 @@ mod tests {
             "预算见底也给个下限"
         );
         assert_eq!(max_output_tokens(&c, u64::MAX), 32_000);
+    }
+
+    #[test]
+    fn openai_responses_reasoning_param_follows_capabilities_and_choice() {
+        let reasoning_caps = caps(levels(&["none", "low", "medium", "high"]));
+        let no_reasoning_caps = caps(ReasoningSupport::None);
+        let toggle_caps = caps(ReasoningSupport::Toggle);
+
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &reasoning_caps,
+                &ThinkingChoice::Default
+            ),
+            ReasoningParam::Auto
+        );
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &no_reasoning_caps,
+                &ThinkingChoice::Default
+            ),
+            ReasoningParam::Unspecified
+        );
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &reasoning_caps,
+                &ThinkingChoice::Level("high".into())
+            ),
+            ReasoningParam::Effort("high".into())
+        );
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &reasoning_caps,
+                &ThinkingChoice::Off
+            ),
+            ReasoningParam::Effort("none".into())
+        );
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &toggle_caps,
+                &ThinkingChoice::On
+            ),
+            ReasoningParam::Auto
+        );
+        assert_eq!(
+            reasoning_param(
+                EndpointKind::OpenAiResponses,
+                &toggle_caps,
+                &ThinkingChoice::Off
+            ),
+            ReasoningParam::Off
+        );
     }
 }
