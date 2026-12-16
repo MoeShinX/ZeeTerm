@@ -113,9 +113,10 @@ mod real {
 
     fn kind_of(raw: &str) -> Result<EndpointKind, String> {
         match raw {
-            "openai" => Ok(EndpointKind::OpenAiChat),
+            "openai" | "openai_chat" => Ok(EndpointKind::OpenAiChat),
+            "openai_responses" | "responses" => Ok(EndpointKind::OpenAiResponses),
             "anthropic" => Ok(EndpointKind::Anthropic),
-            _ => fail("类型只能是 openai / anthropic"),
+            _ => fail("类型只能是 openai / openai_responses / anthropic"),
         }
     }
 

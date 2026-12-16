@@ -86,6 +86,7 @@ enum EndpointMsg {
     NameLabel,
     TypeLabel,
     KindOpenAiNote,
+    KindOpenAiResponsesNote,
     KindAnthropicNote,
     HideKey,
     ShowKey,
@@ -216,6 +217,9 @@ impl crate::i18n::Msg for EndpointMsg {
             Self::TypeLabel => "类型",
             Self::KindOpenAiNote => {
                 "通常带 /v1 这样的版本段；网关、DeepSeek、OpenRouter、Ollama 等都选这一种。"
+            }
+            Self::KindOpenAiResponsesNote => {
+                "通常带 /v1 这样的版本段；仅提供 /responses 接口的服务选这一种。"
             }
             Self::KindAnthropicNote => "官方或兼容 Anthropic Messages 的网关。",
             Self::HideKey => "隐藏 Key",
@@ -370,6 +374,9 @@ impl crate::i18n::Msg for EndpointMsg {
             Self::KindOpenAiNote => {
                 "Usually includes a version segment such as /v1; use this for gateways, DeepSeek, OpenRouter, Ollama and similar."
             }
+            Self::KindOpenAiResponsesNote => {
+                "Usually includes a version segment such as /v1; use this for services exposing the /responses API."
+            }
             Self::KindAnthropicNote => {
                 "The official API, or a gateway compatible with Anthropic Messages."
             }
@@ -490,7 +497,7 @@ pub const ANTHROPIC_EXAMPLE_URL: &str = "https://api.anthropic.com";
 
 pub fn example_url(kind: EndpointKind) -> &'static str {
     match kind {
-        EndpointKind::OpenAiChat => OPENAI_EXAMPLE_URL,
+        EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses => OPENAI_EXAMPLE_URL,
         EndpointKind::Anthropic => ANTHROPIC_EXAMPLE_URL,
     }
 }
@@ -515,6 +522,7 @@ pub fn normalize_base_url(kind: EndpointKind, url: &str) -> &str {
 pub fn kind_label(kind: EndpointKind) -> &'static str {
     match kind {
         EndpointKind::OpenAiChat => crate::i18n::t(EndpointMsg::KindOpenAi),
+        EndpointKind::OpenAiResponses => "OpenAI Responses",
         EndpointKind::Anthropic => "Anthropic",
     }
 }
@@ -618,15 +626,20 @@ pub fn build_draft(values: &FormValues<'_>) -> Result<AiEndpointDraft, FormError
             crate::i18n::t(EndpointMsg::BaseUrlScheme),
         ));
     }
-    // 「不需要 Key」只有 OpenAI 兼容接口能选（Ollama、vLLM、本机网关）；Anthropic 一律要 Key。
-    let no_key = values.kind == EndpointKind::OpenAiChat && values.options.no_key;
+    // 「不需要 Key」只有 OpenAI 系接口能选（Ollama、vLLM、本机网关）；Anthropic 一律要 Key。
+    let no_key = matches!(
+        values.kind,
+        EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+    ) && values.options.no_key;
     let typed_key = if no_key { "" } else { values.api_key.trim() };
     let needs_key = !no_key && (values.id.is_none() || !values.has_stored_key);
     if typed_key.is_empty() && needs_key {
         return Err(FormError::new(
             Field::ApiKey,
             match values.kind {
-                EndpointKind::OpenAiChat => crate::i18n::t(EndpointMsg::KeyRequiredWithHint),
+                EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses => {
+                    crate::i18n::t(EndpointMsg::KeyRequiredWithHint)
+                }
                 EndpointKind::Anthropic => crate::i18n::t(EndpointMsg::KeyRequired),
             },
         ));
@@ -1274,9 +1287,12 @@ impl AiEndpointDialog {
         Some((model, caps))
     }
 
-    /// 勾了「不需要 Key」（只有 OpenAI 兼容接口算数）。
+    /// 勾了「不需要 Key」（OpenAI Chat / Responses 算数）。
     pub fn key_not_needed(&self) -> bool {
-        self.kind == EndpointKind::OpenAiChat && self.options.no_key
+        matches!(
+            self.kind,
+            EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+        ) && self.options.no_key
     }
 
     /// 测试用的连接配置：表单里新填的 Key 优先，没填用库里已存的。
@@ -1419,7 +1435,11 @@ impl MainWindow {
         if let Some(prefill) = prefill.filter(|_| endpoint.is_none()) {
             dialog.preset_id = prefill.preset_id;
             dialog.kind = prefill.kind;
-            dialog.options.no_key = prefill.no_key && prefill.kind == EndpointKind::OpenAiChat;
+            dialog.options.no_key = prefill.no_key
+                && matches!(
+                    prefill.kind,
+                    EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+                );
             let kind = dialog.kind;
             dialog
                 .name
@@ -1915,7 +1935,11 @@ impl MainWindow {
         ));
         // 类型
         {
-            let kinds = [EndpointKind::OpenAiChat, EndpointKind::Anthropic];
+            let kinds = [
+                EndpointKind::OpenAiChat,
+                EndpointKind::OpenAiResponses,
+                EndpointKind::Anthropic,
+            ];
             let pick = entity.clone();
             rows.push(
                 field(
@@ -1963,8 +1987,12 @@ impl MainWindow {
                         crate::i18n::t(EndpointMsg::ExampleDot),
                         match dialog.kind {
                             EndpointKind::OpenAiChat => crate::i18n::t(EndpointMsg::KindOpenAiNote),
-                            EndpointKind::Anthropic =>
-                                crate::i18n::t(EndpointMsg::KindAnthropicNote),
+                            EndpointKind::OpenAiResponses => {
+                                crate::i18n::t(EndpointMsg::KindOpenAiResponsesNote)
+                            }
+                            EndpointKind::Anthropic => {
+                                crate::i18n::t(EndpointMsg::KindAnthropicNote)
+                            }
                         }
                     ),
                     tokens,
@@ -1999,8 +2027,11 @@ impl MainWindow {
             };
             let no_key = dialog.key_not_needed();
             let mut key_rows = v_flex().gap_1p5();
-            // 只有 OpenAI 兼容接口能不要 Key（Ollama、vLLM、本机网关）。
-            if dialog.kind == EndpointKind::OpenAiChat {
+            // OpenAI Chat / Responses 能不要 Key（Ollama、vLLM、本机网关）；Anthropic 必填。
+            if matches!(
+                dialog.kind,
+                EndpointKind::OpenAiChat | EndpointKind::OpenAiResponses
+            ) {
                 let toggle = entity.clone();
                 key_rows = key_rows.child(check_card(
                     "ai-endpoint-no-key",
@@ -3273,9 +3304,35 @@ mod tests {
             "https://api.example.com/v1"
         );
         assert_eq!(
+            example_url(EndpointKind::OpenAiResponses),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
             example_url(EndpointKind::Anthropic),
             "https://api.anthropic.com"
         );
         assert_eq!(kind_label(EndpointKind::OpenAiChat), "OpenAI 兼容");
+        assert_eq!(
+            kind_label(EndpointKind::OpenAiResponses),
+            "OpenAI Responses"
+        );
+        assert_eq!(
+            super::normalize_base_url(EndpointKind::OpenAiResponses, "https://api.example.com/v1/"),
+            "https://api.example.com/v1"
+        );
+
+        // OpenAI Responses 允许勾选「不需要 Key」通过表单校验，且其它 4 个 OpenAI Chat 开关保持默认。
+        let mut v = values();
+        v.kind = EndpointKind::OpenAiResponses;
+        v.api_key = "";
+        v.options.no_key = true;
+        let draft = build_draft(&v).expect("Responses 勾选不需要 Key 合法");
+        assert_eq!(draft.kind, EndpointKind::OpenAiResponses);
+        assert!(draft.openai_options.no_key);
+        use zeeterm_core::ai::agent::builtin::config::Tri;
+        assert_eq!(draft.openai_options.max_completion_tokens, Tri::Auto);
+        assert_eq!(draft.openai_options.echo_reasoning_content, Tri::Auto);
+        assert_eq!(draft.openai_options.thinking_toggle, Tri::Auto);
+        assert!(draft.openai_options.include_usage);
     }
 }
