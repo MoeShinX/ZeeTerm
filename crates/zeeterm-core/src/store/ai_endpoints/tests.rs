@@ -374,9 +374,105 @@ fn upgrading_from_version_twelve_adds_the_table_without_touching_other_data() {
         .unwrap();
     }
     let db = Database::open(&path).expect("升级");
-    assert_eq!(db.schema_version().unwrap(), 13);
+    assert_eq!(
+        db.schema_version().unwrap(),
+        crate::store::db::MIGRATIONS.last().map(|m| m.0).unwrap()
+    );
     assert_eq!(db.identity_list().unwrap().len(), 1);
     assert!(db.ai_endpoint_list().unwrap().is_empty());
+}
+
+#[test]
+fn upgrading_from_version_thirteen_keeps_existing_endpoints_and_allows_openai_responses() {
+    let dir = crate::test_util::TestDir::new("test-ai-endpoint-v13-to-v14");
+    let path = dir.join("v13.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("建库");
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for (version, sql) in crate::store::db::MIGRATIONS.iter().take(13) {
+            conn.execute_batch(sql).expect("跑 1-13 号迁移");
+            conn.execute(
+                "INSERT INTO schema_version (version) VALUES (?1)",
+                [version],
+            )
+            .expect("记版本号");
+        }
+        conn.execute(
+            "INSERT INTO identities (uid, name, kind, updated_at) VALUES ('id-1', 'old-key', 'password', 1)",
+            [],
+        )
+        .unwrap();
+        let identity_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ai_endpoints (uid, name, kind, base_url, key_identity_id, default_model, created_at, updated_at) \
+             VALUES ('ep-chat', 'Old Chat', 'openai_chat', 'https://api.example.com/v1', ?1, 'gpt-5', 10, 10)",
+            [identity_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_endpoints (uid, name, kind, base_url, created_at, updated_at) \
+             VALUES ('ep-anth', 'Old Anthropic', 'anthropic', 'https://api.anthropic.com', 11, 11)",
+            [],
+        )
+        .unwrap();
+        // v13 时期 openai_responses 应被 CHECK 拦住。
+        assert!(conn
+            .execute(
+                "INSERT INTO ai_endpoints (uid, name, kind, base_url, created_at, updated_at) \
+                 VALUES ('ep-bad', 'Bad', 'openai_responses', 'https://api.example.com/v1', 12, 12)",
+                [],
+            )
+            .is_err());
+    }
+
+    let db = Database::open(&path).expect("升级到 v14");
+    assert_eq!(db.schema_version().unwrap(), 14);
+
+    // 老数据原样保留，含外键 key_identity_id。
+    let list = db.ai_endpoint_list().unwrap();
+    assert_eq!(list.len(), 2);
+    let old_chat = list.iter().find(|e| e.uid == "ep-chat").expect("老 chat");
+    assert_eq!(old_chat.kind, EndpointKind::OpenAiChat);
+    assert!(old_chat.key_identity_id.is_some());
+    let old_anth = list
+        .iter()
+        .find(|e| e.uid == "ep-anth")
+        .expect("老 anthropic");
+    assert_eq!(old_anth.kind, EndpointKind::Anthropic);
+
+    // 索引和外键约束（ON DELETE SET NULL）在重建后都还在。
+    let indexes: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ai_endpoints'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert!(indexes.iter().any(|n| n == "idx_ai_endpoints_uid"));
+    assert!(indexes.iter().any(|n| n == "idx_ai_endpoints_key_identity"));
+
+    db.identity_delete(old_chat.key_identity_id.unwrap())
+        .unwrap();
+    assert_eq!(
+        db.ai_endpoint_get(old_chat.id).unwrap().key_identity_id,
+        None,
+        "外键 ON DELETE SET NULL 仍生效"
+    );
+
+    // 升级后可以正常保存 openai_responses。
+    let mut resp = draft("Responses 网关", Some("sk-resp-0001"));
+    resp.kind = EndpointKind::OpenAiResponses;
+    let saved = db.ai_endpoint_save(&resp).unwrap();
+    assert_eq!(saved.kind, EndpointKind::OpenAiResponses);
+    assert!(saved.has_key);
+    assert_eq!(
+        db.ai_endpoint_get(saved.id).unwrap().kind,
+        EndpointKind::OpenAiResponses
+    );
 }
 
 fn host_draft_with(

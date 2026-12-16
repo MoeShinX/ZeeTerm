@@ -348,12 +348,42 @@ fn applying_rejects_unknown_kinds_and_bad_options_without_writing_anything() {
         .ai_endpoints
         .push(record("e1", "好的", 10, "dev-a"));
     let mut future = record("e2", "未来类型", 10, "dev-a");
-    future.kind = "openai_responses".to_owned();
+    future.kind = "future_protocol".to_owned();
     snapshot.ai_endpoints.push(future);
     let err = apply_snapshot(&db, &snapshot, &DpapiSealer, None, &[], NOW).unwrap_err();
     assert!(err.to_string().contains("不认识的类型"), "{err}");
     assert!(db.ai_endpoint_list().unwrap().is_empty(), "整次导入回滚");
 
+    // openai_responses 已受支持：导出、导入和合并都能原样保真。
+    snapshot.ai_endpoints.pop();
+    let mut responses = record("e-resp", "Responses 网关", 10, "dev-a");
+    responses.kind = "openai_responses".to_owned();
+    snapshot.ai_endpoints.push(responses);
+    apply_snapshot(&db, &snapshot, &DpapiSealer, None, &[], NOW).unwrap();
+    let exported = super::snapshot::snapshot_local(&db, &DpapiSealer, "dev-a", None, NOW).unwrap();
+    assert!(exported
+        .ai_endpoints
+        .iter()
+        .any(|e| e.uid == "e-resp" && e.kind == "openai_responses"));
+    assert_eq!(exported.required_version(), 3);
+    db.ai_endpoint_delete(
+        db.ai_endpoint_list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uid == "e-resp")
+            .unwrap()
+            .id,
+    )
+    .unwrap();
+    db.ai_endpoint_delete(
+        db.ai_endpoint_list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uid == "e1")
+            .unwrap()
+            .id,
+    )
+    .unwrap();
     snapshot.ai_endpoints.pop();
     snapshot.ai_endpoints[0].overrides = json!([1]);
     let err = apply_snapshot(&db, &snapshot, &DpapiSealer, None, &[], NOW).unwrap_err();
