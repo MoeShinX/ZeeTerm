@@ -201,7 +201,12 @@ async fn blocking2_receiver_aborts_and_cleans_up_when_exceeding_declared_size() 
     assert_eq!(hdr.kind, FrameType::Zrpos);
 
     let mut data_pkt = ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false);
-    data_pkt.extend_from_slice(&encode_subpacket(&[0xAB; 32], SubpacketEnd::Zcrce, true, false));
+    data_pkt.extend_from_slice(&encode_subpacket(
+        &[0xAB; 32],
+        SubpacketEnd::Zcrce,
+        true,
+        false,
+    ));
     bridge.feed_rx(data_pkt);
 
     let done = tokio::time::timeout(Duration::from_secs(3), done_rx)
@@ -248,7 +253,12 @@ async fn blocking2_receiver_aborts_when_unknown_size_exceeds_hard_limit() {
     let _ = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
 
     let mut data_pkt = ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false);
-    data_pkt.extend_from_slice(&encode_subpacket(&[0x55; 300], SubpacketEnd::Zcrce, true, false));
+    data_pkt.extend_from_slice(&encode_subpacket(
+        &[0x55; 300],
+        SubpacketEnd::Zcrce,
+        true,
+        false,
+    ));
     bridge.feed_rx(data_pkt);
 
     let done = tokio::time::timeout(Duration::from_secs(3), done_rx)
@@ -287,7 +297,12 @@ async fn blocking2_receiver_aborts_on_zeof_size_mismatch() {
     let _ = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
 
     let mut pkt = ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false);
-    pkt.extend_from_slice(&encode_subpacket(&[0x11; 40], SubpacketEnd::Zcrce, true, false));
+    pkt.extend_from_slice(&encode_subpacket(
+        &[0x11; 40],
+        SubpacketEnd::Zcrce,
+        true,
+        false,
+    ));
     pkt.extend_from_slice(&ZHeader::with_pos(FrameType::Zeof, 40).encode_bin32(false));
     bridge.feed_rx(pkt);
 
@@ -372,7 +387,10 @@ async fn blocking4_mismatched_and_duplicate_accept_never_clobbers_state() {
     assert!(dup.worker.is_none());
     let wrong = bridge.handle_command(ZmodemCommand::AcceptSend(vec![PathBuf::from("nope")]));
     assert!(wrong.worker.is_none());
-    assert!(bridge.is_capturing(), "重复/错向 Accept 不能把 Transferring 抹成 Idle");
+    assert!(
+        bridge.is_capturing(),
+        "重复/错向 Accept 不能把 Transferring 抹成 Idle"
+    );
 
     // 验证原本的传输仍能顺利走完 ZFIN。
     let _ = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
@@ -563,7 +581,9 @@ async fn lrzsz_sz_replay_receive_normal_empty_multifile_and_midtransfer_no_overw
 
     let mut f1 = ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false);
     f1.extend_from_slice(&encode_subpacket(&body1, SubpacketEnd::Zcrce, true, false));
-    f1.extend_from_slice(&ZHeader::with_pos(FrameType::Zeof, body1.len() as u32).encode_bin32(false));
+    f1.extend_from_slice(
+        &ZHeader::with_pos(FrameType::Zeof, body1.len() as u32).encode_bin32(false),
+    );
     bridge.feed_rx(f1);
     let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
     assert_eq!(hdr.kind, FrameType::Zrinit);
@@ -592,7 +612,9 @@ async fn lrzsz_sz_replay_receive_normal_empty_multifile_and_midtransfer_no_overw
     assert_eq!(hdr.kind, FrameType::Zrpos);
     let mut f3 = ZHeader::with_pos(FrameType::Zdata, 0).encode_bin32(false);
     f3.extend_from_slice(&encode_subpacket(&body3, SubpacketEnd::Zcrce, true, false));
-    f3.extend_from_slice(&ZHeader::with_pos(FrameType::Zeof, body3.len() as u32).encode_bin32(false));
+    f3.extend_from_slice(
+        &ZHeader::with_pos(FrameType::Zeof, body3.len() as u32).encode_bin32(false),
+    );
     bridge.feed_rx(f3);
     let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
     assert_eq!(hdr.kind, FrameType::Zrinit);
@@ -611,10 +633,22 @@ async fn lrzsz_sz_replay_receive_normal_empty_multifile_and_midtransfer_no_overw
     assert_eq!(leftover, b"user@server:~$ ");
 
     // 验证全部文件内容与不覆盖行为。
-    assert_eq!(std::fs::read(dst.path().join("notes.txt")).expect("orig"), b"keep-me");
-    assert_eq!(std::fs::read(dst.path().join("notes (1).txt")).expect("f1"), body1);
-    assert_eq!(std::fs::read(dst.path().join("empty.dat")).expect("f2"), b"");
-    assert_eq!(std::fs::read(dst.path().join("photogpj.exe")).expect("f3"), body3);
+    assert_eq!(
+        std::fs::read(dst.path().join("notes.txt")).expect("orig"),
+        b"keep-me"
+    );
+    assert_eq!(
+        std::fs::read(dst.path().join("notes (1).txt")).expect("f1"),
+        body1
+    );
+    assert_eq!(
+        std::fs::read(dst.path().join("empty.dat")).expect("f2"),
+        b""
+    );
+    assert_eq!(
+        std::fs::read(dst.path().join("photogpj.exe")).expect("f3"),
+        body3
+    );
 }
 
 /// lrzsz 回放（发送方向 本机 -> `rz`）：普通文件 + 忽略排队旧 ZRINIT + ZSKIP 跳过 + 0 字节文件发空 ZCRCE + ZFIN/OO。

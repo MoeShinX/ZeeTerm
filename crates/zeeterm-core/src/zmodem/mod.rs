@@ -119,7 +119,9 @@ pub enum ZmodemError {
     #[error("文件 {name} 大小（{size} 字节）达到或超过 4 GiB，ZMODEM 协议不支持")]
     FileTooLarge { name: String, size: u64 },
 
-    #[error("保存目录所在磁盘剩余空间不足（{name} 需要 {required} 字节，当前可用 {available} 字节）")]
+    #[error(
+        "保存目录所在磁盘剩余空间不足（{name} 需要 {required} 字节，当前可用 {available} 字节）"
+    )]
     InsufficientDiskSpace {
         name: String,
         required: u64,
@@ -216,10 +218,9 @@ impl ErrorWithCode for ZmodemError {
             Self::ExceededDeclaredSize { name, declared } => {
                 vec![("name", name.clone()), ("declared", declared.to_string())]
             }
-            Self::ExceededUnknownSizeLimit { name, limit } => vec![
-                ("name", name.clone()),
-                ("limit", format_byte_limit(*limit)),
-            ],
+            Self::ExceededUnknownSizeLimit { name, limit } => {
+                vec![("name", name.clone()), ("limit", format_byte_limit(*limit))]
+            }
             Self::SizeMismatch {
                 name,
                 expected,

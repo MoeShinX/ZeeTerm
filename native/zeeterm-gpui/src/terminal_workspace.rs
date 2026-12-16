@@ -1269,7 +1269,10 @@ impl Pane {
         }
         if self.driver.take_zmodem_offer_dismissed() {
             self.zmodem_pending_offer = None;
-            if matches!(self.zmodem_phase, Some(zmodem_ops::PaneZmodem::Prompting { .. })) {
+            if matches!(
+                self.zmodem_phase,
+                Some(zmodem_ops::PaneZmodem::Prompting { .. })
+            ) {
                 self.zmodem_phase = None;
             }
             changed = true;
