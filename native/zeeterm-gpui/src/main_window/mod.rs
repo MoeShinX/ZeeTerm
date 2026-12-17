@@ -103,6 +103,8 @@ mod dev_acts_u7;
 mod dev_acts_u74;
 #[cfg(debug_assertions)]
 mod dev_acts_u75;
+#[cfg(debug_assertions)]
+mod dev_acts_u76;
 // U12 / U18 / U21 是双模式：MainWindow 上挂着 `DevFake` 假数据槽，生产 UI（connections_ui /
 // processes_ui）在 release 里调它的 always-None 查询，所以这三个模块无门禁（假数据逻辑和
 // 其余动作实现只在 debug 编译，release 里只剩空槽和 always-None 查询）。

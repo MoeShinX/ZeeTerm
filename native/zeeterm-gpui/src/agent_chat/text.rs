@@ -198,6 +198,8 @@ pub(super) enum ChatMsg {
     ModelPrefix,
     /// 模型循环里第一项的显示文字：选它时 `send` 的模型 id 传 `None`。
     DefaultModel,
+    /// 「回到底部」悬浮按钮提示文字（嵌入面板与独立窗口共用）。
+    BackToBottom,
 }
 
 impl Msg for ChatMsg {
@@ -381,6 +383,7 @@ impl Msg for ChatMsg {
             Self::GroupFailedSuffix => " 条失败）",
             Self::ModelPrefix => "模型：",
             Self::DefaultModel => "默认",
+            Self::BackToBottom => "回到底部",
         }
     }
 
@@ -580,6 +583,7 @@ impl Msg for ChatMsg {
             Self::GroupFailedSuffix => " failed)",
             Self::ModelPrefix => "Model: ",
             Self::DefaultModel => "Default",
+            Self::BackToBottom => "Back to Bottom",
         }
     }
 }

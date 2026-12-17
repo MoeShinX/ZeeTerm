@@ -2241,4 +2241,364 @@ mod input_overflow_tests {
         let scroll = vcx.read(|cx| input.read(cx).scroll_offset());
         assert!(scroll.y < px(0.0), "超过 4 行后队列编辑框应在框内滚动");
     }
+
+    fn u76_sample_chunks() -> [&'static str; 6] {
+        [
+            "下面按步骤分析当前主机的运行状况：\n\n",
+            "### 1. CPU 与负载\n\n- 最近 1 分钟负载偏高，需要检查后台任务和磁盘 IO。\n- 可以通过 `vmstat 1 5` 观察 `wa` 与 `r` 列变化。\n\n",
+            "### 2. 排查脚本\n\n```bash\n#!/usr/bin/env bash\nset -euo pipefail\nuptime\ndf -h\nfree -m\nps aux --sort=-%cpu | head -n 15\nss -tlnp\n```\n\n",
+            "### 3. 内存与交换区\n\n- 如果 `available` 持续低于 10%，检查缓存与常驻进程。\n- 查看 `dmesg -T | grep -i oom` 确认是否触发过 OOM Killer。\n\n",
+            "### 4. 网络连接\n\n- 统计各状态连接数，排查 `TIME_WAIT` 或 `CLOSE_WAIT` 堆积。\n- 必要时抓包确认上游响应耗时。\n\n",
+            "### 5. 结论\n\n以上命令均为只读检查，确认定位后再决定是否重启服务。\n",
+        ]
+    }
+
+    fn u76_stream_chunk(
+        vcx: &mut VisualTestContext,
+        chat: &::gpui::Entity<crate::agent_chat::AgentChatDemo>,
+        chunk: &str,
+    ) {
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                this.chat
+                    .apply_agent_event(zeeterm_core::ai::agent::AgentEvent::TextDelta {
+                        text: chunk.to_owned(),
+                    });
+                this.scroll_if_following();
+                cx.notify();
+            });
+        });
+        // Frame A（异步 Markdown 仍在后台解析）+ 等待解析完成后 Frame B。
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+    }
+
+    fn u76_wheel(
+        vcx: &mut VisualTestContext,
+        chat: &::gpui::Entity<crate::agent_chat::AgentChatDemo>,
+        delta_y: f32,
+    ) {
+        let center = vcx.read(|cx| chat.read(cx).scroll.bounds().center());
+        vcx.simulate_event(::gpui::ScrollEvent {
+            position: center,
+            delta: ::gpui::ScrollDelta::Pixels(::gpui::point(px(0.0), px(delta_y))),
+            modifiers: ::gpui::Modifiers::default(),
+            touch_phase: ::gpui::TouchPhase::Moved,
+            source: ::gpui::ScrollSource::Pointer,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+    }
+
+    #[::gpui::test]
+    fn u76_embedded_streaming_markdown_stays_pinned_at_bottom(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let mut chat_entity = None;
+        let window = cx.open_window(size(px(360.0), px(320.0)), |window, cx| {
+            let mut demo = crate::agent_chat::AgentChatDemo::new_embedded(window, cx, 75.0);
+            demo.real = false;
+            chat_entity = Some(cx.entity());
+            demo
+        });
+        let chat = chat_entity.expect("chat");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                this.chat.start_real_turn("请分析系统状态并给出排查脚本");
+                this.jump_to_bottom();
+                cx.notify();
+            });
+        });
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        for (step, chunk) in u76_sample_chunks().iter().enumerate() {
+            u76_stream_chunk(&mut vcx, &chat, chunk);
+            let (following, show_btn, off, max) = vcx.read(|cx| {
+                let d = chat.read(cx);
+                (
+                    d.is_following_bottom(),
+                    d.show_back_to_bottom(),
+                    f32::from(d.scroll.offset().y),
+                    f32::from(d.scroll.max_offset().y),
+                )
+            });
+            let gap = (off + max).abs();
+            assert!(following, "step {step} 流式异步长高不能取消自动跟随");
+            assert!(!show_btn, "step {step} 跟随在底部时不应显示回到底部按钮");
+            assert!(
+                gap <= 1.0,
+                "step {step} 异步 Markdown 解析完成后应贴在最底（off={off:.1}, max={max:.1}, gap={gap:.1}）"
+            );
+        }
+
+        let max_after_stream = vcx.read(|cx| f32::from(chat.read(cx).scroll.max_offset().y));
+        assert!(max_after_stream > 200.0, "应有明显溢出滚动量");
+
+        // 拉高输入框（视口变矮、max_y 增大）也不得取消跟随，且仍贴底。
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                if let Some(embed) = this.embed.as_mut() {
+                    embed.input_height = 140.0;
+                }
+                cx.notify();
+            });
+        });
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        let (following, off, max) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(following, "拉高输入框不应打断自动跟底");
+        assert!(
+            (off + max).abs() <= 1.0,
+            "拉高输入框后仍应贴在最底（off={off:.1}, max={max:.1}）"
+        );
+    }
+
+    #[::gpui::test]
+    fn u76_embedded_scroll_up_detaches_without_snap_back_and_resumes_on_actions(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let mut chat_entity = None;
+        let window = cx.open_window(size(px(360.0), px(320.0)), |window, cx| {
+            let mut demo = crate::agent_chat::AgentChatDemo::new_embedded(window, cx, 75.0);
+            demo.real = false;
+            chat_entity = Some(cx.entity());
+            demo
+        });
+        let chat = chat_entity.expect("chat");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                this.chat.start_real_turn("先流式输出前面几段");
+                this.jump_to_bottom();
+                cx.notify();
+            });
+        });
+        let _ = vcx.refresh();
+        for chunk in &u76_sample_chunks()[..4] {
+            u76_stream_chunk(&mut vcx, &chat, chunk);
+        }
+
+        // 用户向上滚轮 140px：立即退出跟随，出现「回到底部」。
+        u76_wheel(&mut vcx, &chat, 140.0);
+        let (following, show_btn, detached_off, max_before) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                d.show_back_to_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(!following, "用户主动上滚后必须停止自动跟随");
+        assert!(show_btn, "上滚离开底部后应显示回到底部按钮");
+        assert!(
+            (detached_off + max_before).abs() >= 24.0,
+            "滚动位置应真正离开底部（off={detached_off:.1}, max={max_before:.1}）"
+        );
+
+        // AI 继续流式输出后面两段：绝不把用户拉回底部。
+        for chunk in &u76_sample_chunks()[4..] {
+            u76_stream_chunk(&mut vcx, &chat, chunk);
+        }
+        let (following_after, show_btn_after, off_after, max_after) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                d.show_back_to_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(max_after > max_before + 50.0, "后续流式输出确实撑高了内容");
+        assert!(!following_after, "后续流式输出不能重新打开跟随");
+        assert!(show_btn_after, "回到底部按钮应继续可见");
+        assert!(
+            (off_after - detached_off).abs() <= 1.0,
+            "后续输出不得把用户拉回底部（expected={detached_off:.1}, got={off_after:.1}）"
+        );
+
+        // 点击「回到底部」同等操作（jump_to_bottom）：立刻回底并恢复跟随。
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                this.jump_to_bottom();
+                cx.notify();
+            });
+        });
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        let (following_jump, show_btn_jump, off_jump, max_jump) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                d.show_back_to_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(following_jump, "回到底部后应恢复跟随");
+        assert!(!show_btn_jump, "回到底部后按钮应消失");
+        assert!((off_jump + max_jump).abs() <= 1.0, "应贴在最底");
+
+        // 再次上滚脱离，然后向下滚回底部附近：自动恢复跟随。
+        u76_wheel(&mut vcx, &chat, 120.0);
+        assert!(!vcx.read(|cx| chat.read(cx).is_following_bottom()));
+        u76_wheel(&mut vcx, &chat, -160.0);
+        let (following_back, show_btn_back) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (d.is_following_bottom(), d.show_back_to_bottom())
+        });
+        assert!(following_back, "滚回底部附近应自动恢复跟随");
+        assert!(!show_btn_back, "滚回底部附近后按钮应消失");
+
+        // 再次上滚脱离，然后用户发一条新消息：应恢复跟随并贴底。
+        u76_wheel(&mut vcx, &chat, 120.0);
+        assert!(!vcx.read(|cx| chat.read(cx).is_following_bottom()));
+        vcx.update(|window, cx| {
+            chat.update(cx, |this, cx| {
+                this.chat.finish_real_turn();
+                this.input
+                    .update(cx, |s, cx| s.set_value("再查一下磁盘", window, cx));
+                this.send(window, cx);
+            });
+        });
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        let (following_send, off_send, max_send) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(following_send, "发送新消息必须恢复跟随");
+        assert!((off_send + max_send).abs() <= 1.0, "发送新消息后应贴在最底");
+    }
+
+    #[::gpui::test]
+    fn u76_standalone_window_shares_follow_scroll_and_back_to_bottom(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let mut chat_entity = None;
+        let window = cx.open_window(size(px(460.0), px(340.0)), |window, cx| {
+            let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+            demo.real = false;
+            chat_entity = Some(cx.entity());
+            demo
+        });
+        let chat = chat_entity.expect("chat");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        vcx.update(|_window, cx| {
+            chat.update(cx, |this, cx| {
+                this.chat.start_real_turn("独立窗口流式测试");
+                this.jump_to_bottom();
+                cx.notify();
+            });
+        });
+        let _ = vcx.refresh();
+        for chunk in &u76_sample_chunks()[..4] {
+            u76_stream_chunk(&mut vcx, &chat, chunk);
+        }
+        let (following, off, max) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (
+                d.is_following_bottom(),
+                f32::from(d.scroll.offset().y),
+                f32::from(d.scroll.max_offset().y),
+            )
+        });
+        assert!(following && (off + max).abs() <= 1.0, "独立窗口流式应贴底");
+
+        // 独立窗口向上滚动同样停止跟随并显示回到底部，后续输出不再强拉回底。
+        u76_wheel(&mut vcx, &chat, 140.0);
+        let detached_off = vcx.read(|cx| f32::from(chat.read(cx).scroll.offset().y));
+        assert!(!vcx.read(|cx| chat.read(cx).is_following_bottom()));
+        assert!(vcx.read(|cx| chat.read(cx).show_back_to_bottom()));
+
+        for chunk in &u76_sample_chunks()[4..] {
+            u76_stream_chunk(&mut vcx, &chat, chunk);
+        }
+        let (still_detached, off_after) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (!d.is_following_bottom(), f32::from(d.scroll.offset().y))
+        });
+        assert!(still_detached, "独立窗口上滚后不能被新输出强拉回底");
+        assert!((off_after - detached_off).abs() <= 1.0);
+    }
+
+    #[::gpui::test]
+    fn u76_input_resize_grip_is_visible_and_does_not_overlap_conversation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let mut chat_entity = None;
+        let window = cx.open_window(size(px(360.0), px(420.0)), |window, cx| {
+            let mut demo = crate::agent_chat::AgentChatDemo::new_embedded(window, cx, 75.0);
+            demo.real = false;
+            chat_entity = Some(cx.entity());
+            demo
+        });
+        let chat = chat_entity.expect("chat");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        let (msg_bounds, grip_bounds) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (d.scroll.bounds(), d.dev_resize_grip_bounds())
+        });
+        let grip = grip_bounds.expect("应渲染可见的输入框拖动把手");
+        assert!(
+            f32::from(grip.size.height) >= 8.0,
+            "拖动把手竖向命中高度应充足（got {:?}）",
+            grip.size.height
+        );
+        assert!(
+            f32::from(grip.size.width) >= 120.0,
+            "拖动把手应覆盖输入区顶边（got {:?}）",
+            grip.size.width
+        );
+        assert!(
+            grip.top() >= msg_bounds.bottom() - px(0.5),
+            "拖动把手顶边 {:?} 不得压住上方对话区底边 {:?}",
+            grip.top(),
+            msg_bounds.bottom()
+        );
+    }
 }

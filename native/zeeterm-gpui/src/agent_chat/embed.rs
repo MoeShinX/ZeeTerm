@@ -117,7 +117,7 @@ enum ChatEmbedMsg {
     // ---- 输入 / 发送 ----
     Stop,
     SendEnter,
-    BackToBottom,
+    ResizeInputTooltip,
     // ---- 调试 / 内部状态（界面上的提示） ----
     #[cfg(debug_assertions)]
     NotEmbedded,
@@ -226,7 +226,7 @@ impl Msg for ChatEmbedMsg {
             Self::AlreadyPinnedSuffix => "已经在这次对话的目标里了",
             Self::Stop => "停止",
             Self::SendEnter => "发送（Enter）",
-            Self::BackToBottom => "回到底部",
+            Self::ResizeInputTooltip => "拖动调整高度，双击恢复",
             #[cfg(debug_assertions)]
             Self::NotEmbedded => "不是面板形态",
             #[cfg(debug_assertions)]
@@ -339,7 +339,7 @@ impl Msg for ChatEmbedMsg {
             Self::AlreadyPinnedSuffix => " is already one of this conversation's targets",
             Self::Stop => "Stop",
             Self::SendEnter => "Send (Enter)",
-            Self::BackToBottom => "Back to Bottom",
+            Self::ResizeInputTooltip => "Drag to resize, double-click to reset",
             #[cfg(debug_assertions)]
             Self::NotEmbedded => "Not in panel form",
             #[cfg(debug_assertions)]
@@ -417,11 +417,12 @@ pub(super) struct Embed {
     /// 平铺的模型 id（`模型` 或 `模型/强度`）。
     selection: String,
     wanted_effort: Option<String>,
-    input_height: f32,
+    pub(super) input_height: f32,
     input_drag: Option<(f32, f32)>,
-    /// 上一帧量到的面板整体和发送按钮的位置（核对按钮没被挤出面板用，见 `dev_send_inside_panel`）。
+    /// 上一帧量到的面板整体、发送按钮和输入框拖动把手的位置。
     panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     send_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    resize_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Embed {
@@ -440,6 +441,7 @@ impl Embed {
             input_drag: None,
             panel_bounds: Rc::new(Cell::new(None)),
             send_bounds: Rc::new(Cell::new(None)),
+            resize_bounds: Rc::new(Cell::new(None)),
         }
     }
 
@@ -1336,15 +1338,57 @@ impl AgentChatDemo {
     #[cfg(debug_assertions)]
     pub fn dev_push_notice(&mut self, text: &str, error: bool, cx: &mut Context<Self>) {
         self.chat.push_notice(text, error);
-        self.scroll.scroll_to_bottom();
+        self.scroll_if_following();
         cx.notify();
     }
 
     /// 消息区滚到最新（截图前用）。
     #[cfg(debug_assertions)]
     pub fn dev_scroll_bottom(&mut self, cx: &mut Context<Self>) {
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
+    }
+
+    /// 调试 / 测试用：输入框拖动把手上一帧量到的屏幕矩形。
+    #[cfg(any(test, debug_assertions))]
+    pub fn dev_resize_grip_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.embed.as_ref().and_then(|e| e.resize_bounds.get())
+    }
+
+    /// 调试 / 截图用：消息滚动区上一帧量到的屏幕矩形。
+    #[cfg(debug_assertions)]
+    pub fn dev_scroll_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    /// 调试 / 截图用：启动一条不拉外部进程的流式助手回复。
+    #[cfg(debug_assertions)]
+    pub fn dev_stream_start(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        self.chat.start_real_turn(prompt);
+        self.jump_to_bottom();
+        cx.notify();
+    }
+
+    /// 调试 / 截图用：往当前流式助手回复追加一段文本，按真实跟底逻辑更新滚动。
+    #[cfg(debug_assertions)]
+    pub fn dev_stream_delta(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.chat
+            .apply_agent_event(zeeterm_core::ai::agent::AgentEvent::TextDelta {
+                text: text.to_owned(),
+            });
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    /// 调试 / 截图用：读取当前自动跟底状态（following, show_back_to_bottom, offset_y, max_y）。
+    #[cfg(debug_assertions)]
+    pub fn dev_follow_state(&self) -> (bool, bool, f32, f32) {
+        (
+            self.is_following_bottom(),
+            self.show_back_to_bottom(),
+            f32::from(self.scroll.offset().y),
+            f32::from(self.scroll.max_offset().y),
+        )
     }
 
     /// 往对话里放一张带指定"确认原因"的确认卡（只给截图 / 原因文案验证用：不经过工具桥，
@@ -1399,7 +1443,7 @@ impl AgentChatDemo {
             file: None,
         };
         self.chat.approval_prompt(id, &request);
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
         Ok(())
     }
@@ -1469,7 +1513,7 @@ impl AgentChatDemo {
             .ok_or_else(|| t(ChatEmbedMsg::NoSuchGroup).to_owned())?;
         self.chat.toggle_group(message_index, first);
         // 调试断言 / 截图用：展开后看最新的一屏。
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
         Ok(())
     }
@@ -1660,12 +1704,6 @@ impl AgentChatDemo {
         cx.notify();
     }
 
-    pub(super) fn at_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let offset = self.scroll.offset().y;
-        f32::from(max) <= 1.0 || (f32::from(offset) + f32::from(max)).abs() < 24.0
-    }
-
     fn commit_input_height(&mut self) {
         let Some(embed) = self.embed.as_mut() else {
             return;
@@ -1700,7 +1738,6 @@ impl AgentChatDemo {
             Vec::new()
         };
         let body_area = self.conversation_body(cx);
-        let at_bottom = self.at_bottom();
         let hover = tokens.hover;
         let text = tokens.text;
         let muted = tokens.text_muted;
@@ -2204,16 +2241,67 @@ impl AgentChatDemo {
 
         // ---- 输入区 ----
         let input_height = embed.map_or(bar_height::AI_INPUT_DEFAULT, |e| e.input_height);
+        let dragging_input = embed.is_some_and(|e| e.input_drag.is_some());
+        let (panel_cell, send_cell, resize_cell) = embed.map_or_else(
+            || {
+                (
+                    Rc::new(Cell::new(None)),
+                    Rc::new(Cell::new(None)),
+                    Rc::new(Cell::new(None)),
+                )
+            },
+            |e| {
+                (
+                    Rc::clone(&e.panel_bounds),
+                    Rc::clone(&e.send_bounds),
+                    Rc::clone(&e.resize_bounds),
+                )
+            },
+        );
+        // 顶部居中可见拖动把手（正常文档流、位于分隔线下方，不压住上方对话区）：
+        // 平时低饱和度细横条，悬停加深并提示「拖动调整高度，双击恢复」，拖动中用强调色。
+        let grip_idle = tokens.text_muted.opacity(0.35);
+        let grip_hover = tokens.text_muted;
+        let grip_active = tokens.accent;
         let handle = {
             let entity = entity.clone();
             div()
                 .id("ai-input-resize")
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-3.0))
-                .h(px(6.0))
+                .group("ai-input-resize-grip")
+                .relative()
+                .w_full()
+                .h(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_row_resize()
+                .tooltip(|window, cx| {
+                    Tooltip::new(t(ChatEmbedMsg::ResizeInputTooltip)).build(window, cx)
+                })
+                .child(
+                    canvas(
+                        move |bounds, _, _| resize_cell.set(Some(bounds)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(if dragging_input {
+                            grip_active
+                        } else {
+                            grip_idle
+                        })
+                        .when(!dragging_input, |bar| {
+                            bar.group_hover("ai-input-resize-grip", move |style| {
+                                style.bg(grip_hover)
+                            })
+                        }),
+                )
                 .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                     cx.stop_propagation();
                     let y = f32::from(event.position.y);
@@ -2232,10 +2320,6 @@ impl AgentChatDemo {
                     });
                 })
         };
-        let (panel_cell, send_cell) = embed.map_or_else(
-            || (Rc::new(Cell::new(None)), Rc::new(Cell::new(None))),
-            |e| (Rc::clone(&e.panel_bounds), Rc::clone(&e.send_bounds)),
-        );
         let send_button = {
             let entity = entity.clone();
             let action = items.iter().find_map(|item| match item {
@@ -2346,7 +2430,8 @@ impl AgentChatDemo {
             .w_full()
             .min_w_0()
             .px_2()
-            .py_2()
+            .pt_0()
+            .pb_2()
             .border_t_1()
             .border_color(tokens.border)
             .on_mouse_move({
@@ -2438,32 +2523,8 @@ impl AgentChatDemo {
             })
         };
 
-        // 回到底部：用户往上翻了、又有消息时出现。
-        let back_to_bottom = (!at_bottom && !self.chat.messages.is_empty()).then(|| {
-            let entity = entity.clone();
-            div()
-                .id("ai-to-bottom")
-                .absolute()
-                .right(px(16.0))
-                .bottom(px(10.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.0))
-                .rounded_full()
-                .border_1()
-                .border_color(tokens.border)
-                .bg(tokens.surface)
-                .cursor_pointer()
-                .tooltip(|window, cx| Tooltip::new(t(ChatEmbedMsg::BackToBottom)).build(window, cx))
-                .child(Icon::new(IconName::ArrowDown).size_4())
-                .on_click(move |_, _window, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.scroll.scroll_to_bottom();
-                        cx.notify();
-                    });
-                })
-        });
+        // 回到底部：仅在不跟随、有消息且确实不在底部时显示（与独立窗口共用同一份）。
+        let back_to_bottom = self.back_to_bottom_button(&tokens, cx);
 
         // 「上下文」明细卡片：点标题栏的指示器打开，点卡片外面关上。只展示，没有任何操作。
         let shown_usage = self.display_usage();
@@ -2542,6 +2603,9 @@ impl AgentChatDemo {
             .size_full()
             .min_h_0()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_scroll_key(event, window, cx);
+            }))
             .bg(tokens.background)
             .child(
                 canvas(

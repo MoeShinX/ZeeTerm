@@ -2,8 +2,10 @@
 //!
 //! 独立窗口和嵌在主窗口里的面板共用这一份；历史面板的只读视图在 `history_view`。
 
+use super::follow_scroll::FollowScrollFrame;
 use super::*;
 use crate::typography::UiTextXs as _;
+use gpui_kit::component::tooltip::Tooltip;
 
 /// 点链接之后底部的提示。所有链接 handler 都过 [`link_action`]（core 的 `validate_external_url`）：
 /// 和 0.2.14 一致，**不打开浏览器，只复制网址**，并把完整网址显示出来让用户自己看清。
@@ -1214,6 +1216,7 @@ impl AgentChatDemo {
         } else {
             None
         };
+        let wheel_entity = entity.clone();
         let message_area = v_flex()
             .id("agent-chat-messages")
             .flex_1()
@@ -1222,6 +1225,22 @@ impl AgentChatDemo {
             .p_2()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_scroll(move |event, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                // 仅把竖向滚动视为改变自动跟底意图（代码块内纯横向滚轮不打断跟底）。
+                if dy.abs() <= 0.5 || dy.abs() < dx.abs() {
+                    return;
+                }
+                wheel_entity.update(cx, |this, cx| {
+                    let off = f32::from(this.scroll.offset().y);
+                    let max = f32::from(this.scroll.max_offset().y);
+                    if this.follow.borrow_mut().on_user_wheel(dy, off, max) {
+                        cx.notify();
+                    }
+                });
+            })
             .border_1()
             .border_color(cx.theme().border)
             .when(empty && unavailable.is_none(), |area| {
@@ -1277,11 +1296,55 @@ impl AgentChatDemo {
 
         // 历史面板和消息区二选一：面板打开时替代消息区，输入框和底部提示照旧。
         let body_area: AnyElement = if self.history == HistoryPanel::Closed {
-            message_area.into_any_element()
+            FollowScrollFrame::new(
+                message_area,
+                self.scroll.clone(),
+                Rc::clone(&self.follow),
+                cx.entity().downgrade(),
+            )
+            .into_any_element()
         } else {
             self.history_panel(cx)
         };
         body_area
+    }
+
+    /// 「回到底部」悬浮按钮（嵌入面板与独立窗口共用）：仅在不跟随且确实不在底部时显示，
+    /// 点击后恢复自动跟随并立即滚到底部。
+    pub(super) fn back_to_bottom_button(
+        &self,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.show_back_to_bottom() {
+            return None;
+        }
+        let entity = cx.entity();
+        Some(
+            div()
+                .id("ai-to-bottom")
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.0))
+                .rounded_full()
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.surface)
+                .cursor_pointer()
+                .tooltip(|window, cx| Tooltip::new(t(ChatMsg::BackToBottom)).build(window, cx))
+                .child(Icon::new(IconName::ArrowDown).size_4())
+                .on_click(move |_, _window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.jump_to_bottom();
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+        )
     }
 
     /// 对话里的一条消息：用户气泡、系统提示行或助手消息块。

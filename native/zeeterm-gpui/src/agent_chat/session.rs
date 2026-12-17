@@ -373,7 +373,7 @@ impl AgentChatDemo {
             return;
         }
         self.input.update(cx, |state, cx| state.clean(window, cx));
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
     }
 
@@ -411,7 +411,13 @@ impl AgentChatDemo {
         self.resume_notice = None;
         self.link_notice = None;
         self.show_anchor_notice();
-        self.scroll.scroll_to_bottom();
+        if clear_input {
+            // 用户主动从输入框发送：恢复自动跟随并贴底。
+            self.jump_to_bottom();
+        } else {
+            // 排队消息在回合结束后自动发出：若用户正在上翻阅读，不强拉回底。
+            self.scroll_if_following();
+        }
         cx.notify();
 
         if let Some(session) = self.session.as_ref() {
@@ -591,7 +597,7 @@ impl AgentChatDemo {
         self.footer_error = Some(message);
         self.sync_ai_turn_count();
         self.sync_host_activity();
-        self.scroll.scroll_to_bottom();
+        self.scroll_if_following();
         cx.notify();
     }
 
@@ -846,7 +852,7 @@ impl AgentChatDemo {
         self.sync_ai_turn_count();
         self.sync_host_activity();
         self.footer_error = Some(message);
-        self.scroll.scroll_to_bottom();
+        self.scroll_if_following();
         cx.notify();
     }
 
@@ -1056,7 +1062,7 @@ impl AgentChatDemo {
         if had_turn {
             // 真实对话停了也要留一份：这轮的消息不能因为点了停止就丢掉。
             self.save_history();
-            self.scroll.scroll_to_bottom();
+            self.scroll_if_following();
             cx.notify();
         }
         had_turn

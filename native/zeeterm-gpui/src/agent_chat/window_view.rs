@@ -91,20 +91,33 @@ impl AgentChatDemo {
         } else {
             Vec::new()
         };
+        let tokens = Tokens::current(cx);
         let body_area = self.conversation_body(cx);
+        let back_to_bottom = self.back_to_bottom_button(&tokens, cx);
 
         v_flex()
             .size_full()
             .p_3()
             .gap_2()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_scroll_key(event, window, cx);
+            }))
             .bg(cx.theme().background)
             .child(self.window_toolbar(running, cx))
             .when(self.real, |column| {
                 column.child(self.host_selection_row(cx))
             })
             .children(banners)
-            .child(body_area)
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(body_area)
+                    .children(back_to_bottom),
+            )
             .child(self.input_row(running, blocked, cx))
             .child(self.footer_hints(cx))
     }
