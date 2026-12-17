@@ -1022,3 +1022,42 @@ async fn lrzsz_sz_replay_mid_transfer_cancel_cleans_up_part_file_and_sends_can()
         "接收中途取消必须删干净 .zeeterm-part 临时文件"
     );
 }
+
+/// 远距离链路上 sz 的 "OO" 可能在接收线程等完之后才到：收尾时也不能把它印到终端上。
+#[tokio::test]
+async fn late_over_and_out_after_worker_exit_is_not_shown_on_terminal() {
+    let dst = tempfile::tempdir().expect("dst");
+    let (mut bridge, mut out_rx, _abort_rx, _ev_rx) = test_bridge(ZmodemConfig::default(), 32);
+    let mut wire = FrameReader::new();
+
+    let FeedAction::Pass { offer, .. } =
+        bridge.feed_rx(b"rz\r**\x18B00000000000000\r\n\x11".to_vec())
+    else {
+        panic!("应触发 Receive");
+    };
+    assert_eq!(offer, Some(ZmodemDirection::Receive));
+    let _ = bridge.handle_command(ZmodemCommand::BeginPicker);
+    let done_rx = bridge
+        .handle_command(ZmodemCommand::AcceptReceive(dst.path().to_path_buf()))
+        .worker
+        .expect("worker");
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zrinit);
+
+    // 远端直接结束会话，但 "OO" 迟迟不到：接收线程等满后自行结束。
+    bridge.feed_rx(ZHeader::with_pos(FrameType::Zfin, 0).encode_hex());
+    let hdr = recv_header(&mut out_rx, &mut wire, Duration::from_secs(2)).await;
+    assert_eq!(hdr.kind, FrameType::Zfin);
+    let done = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("done")
+        .expect("oneshot");
+
+    // 工作线程已退出、finish_worker 之前，"OO" 和提示符才到。
+    assert_eq!(
+        bridge.feed_rx(b"OOuser@server:~$ ".to_vec()),
+        FeedAction::Consumed
+    );
+    let leftover = bridge.finish_worker(done);
+    assert_eq!(leftover, b"user@server:~$ ");
+}

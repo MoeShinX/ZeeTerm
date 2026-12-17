@@ -37,7 +37,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
 const RX_POLL_WAIT: Duration = Duration::from_millis(100);
 const SEND_POLL_WAIT: Duration = Duration::from_millis(20);
-const OVER_AND_OUT_WAIT: Duration = Duration::from_millis(350);
+/// 收完 ZFIN 后等远端 sz 的 "OO"。收到就立即结束；按远距离链路的往返时间留足余量（350 毫秒在跨洋链路上实测不够）。
+const OVER_AND_OUT_WAIT: Duration = Duration::from_secs(2);
 const STALE_ZRINIT_GRACE: Duration = Duration::from_secs(2);
 const DRAIN_BUF_CAP: usize = 256 * 1024;
 const CHUNK_SIZE_STREAM: usize = 8192;
@@ -620,6 +621,18 @@ impl ZmodemBridge {
             std::mem::replace(&mut self.state, State::Idle)
         {
             leftover.extend_from_slice(&post_worker_rx);
+        }
+        // 接收成功时远端 sz 最后会发 "OO"；链路往返慢（远距离、串口）时它可能在工作线程等完之后才到，
+        // 这里还在剩余字节开头就去掉，别把它印到终端上。
+        if matches!(
+            done.outcome,
+            ZmodemOutcome::Succeeded {
+                direction: ZmodemDirection::Receive,
+                ..
+            }
+        ) && leftover.starts_with(b"OO")
+        {
+            leftover.drain(..2);
         }
         self.detector.reset();
         if matches!(done.outcome, ZmodemOutcome::Cancelled { .. }) {
@@ -1541,10 +1554,11 @@ fn run_receiver(mut io: WorkerIo, dir: PathBuf, buffered_rx: Vec<u8>) -> WorkerD
                         break;
                     }
                     let wait = (deadline - now).min(Duration::from_millis(40));
-                    if let Ok(chunk) = io.rx_rx.recv_timeout(wait) {
-                        io.reader.push(&chunk);
-                    } else {
-                        break;
+                    // 一小段时间没收到不代表 "OO" 不会来：只在会话断开时提前结束，否则等到 deadline。
+                    match io.rx_rx.recv_timeout(wait) {
+                        Ok(chunk) => io.reader.push(&chunk),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 return io.finish_with_leftover(ZmodemOutcome::Succeeded {
