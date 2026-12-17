@@ -21,7 +21,9 @@
 //! `session` 会话生命周期、`actions` 用户操作、`view` / `history_view` /
 //! `window_view` 渲染；嵌在主窗口面板里的那部分在 `embed` 等既有子模块。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -126,6 +128,7 @@ mod demo;
 mod embed;
 mod exec_state;
 mod fence;
+mod follow_scroll;
 mod history;
 mod history_view;
 mod model;
@@ -251,6 +254,8 @@ pub struct AgentChatDemo {
     placeholder_queueing: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
+    /// 按用户意图驱动的自动跟底状态（嵌入面板与独立窗口共用，见 `follow_scroll`）。
+    follow: Rc<RefCell<follow_scroll::FollowScroll>>,
     focus: FocusHandle,
     /// 嵌在主窗口面板里时才有：目标主机标签、模型 / 强度选择、输入框高度（见 `embed`）。
     embed: Option<embed::Embed>,
@@ -348,6 +353,7 @@ impl AgentChatDemo {
             placeholder_queueing: false,
             input,
             scroll: ScrollHandle::new(),
+            follow: Rc::new(RefCell::new(follow_scroll::FollowScroll::new())),
             focus,
             embed: None,
             builtin: builtin_ui::BuiltinPanel::default(),
@@ -363,8 +369,6 @@ impl AgentChatDemo {
             loop {
                 cx.background_executor().timer(interval).await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    // 粘到底部：用户往上翻着看旧消息时，新内容不把他拉回底部（面板形态；独立窗口照旧）。
-                    let stick = this.embed.is_none() || this.at_bottom();
                     let mut changed = this.sync_agent_state();
                     if this.sync_exec_mode() {
                         changed = true;
@@ -402,9 +406,9 @@ impl AgentChatDemo {
                         cx.notify();
                     }
                     if changed {
-                        if stick {
-                            this.scroll.scroll_to_bottom();
-                        }
+                        // 是否跟底只看用户意图（见 `follow_scroll`），嵌入面板与独立窗口一致；
+                        // 真正贴底由 `FollowScrollFrame` 在每帧 `prepaint`（含异步 Markdown 重排帧）保证。
+                        this.scroll_if_following();
                         cx.notify();
                     }
                     this.drain_backlog
@@ -427,6 +431,82 @@ impl AgentChatDemo {
     /// 打开窗口时把焦点放到输入框，方便直接输入。
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
+    }
+
+    /// 用户动作明确要求回到最底（发新消息、点「回到底部」、新对话、继续历史等）：恢复跟随并贴底。
+    pub(super) fn jump_to_bottom(&mut self) {
+        self.follow.borrow_mut().jump_to_bottom();
+        self.scroll.scroll_to_bottom();
+    }
+
+    /// 内容或回合状态自身变化：仅在用户仍处于跟随模式时保持贴底，绝不打断用户上翻阅读。
+    pub(super) fn scroll_if_following(&mut self) {
+        if self.follow.borrow().is_following() {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// 当前是否处于「自动跟到底部」模式。
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn is_following_bottom(&self) -> bool {
+        self.follow.borrow().is_following()
+    }
+
+    /// 是否显示「回到底部」悬浮按钮：仅在不跟随、历史面板关闭、有消息、且确实不在底部时显示。
+    pub(super) fn show_back_to_bottom(&self) -> bool {
+        if self.history != HistoryPanel::Closed {
+            return false;
+        }
+        let off = f32::from(self.scroll.offset().y);
+        let max = f32::from(self.scroll.max_offset().y);
+        self.follow
+            .borrow()
+            .show_back_to_bottom(off, max, !self.chat.messages.is_empty())
+    }
+
+    /// 键盘翻页（PageUp / PageDown / Home / End）：仅在未聚焦输入框、历史面板关闭且无修饰键时响应，
+    /// 并同步更新自动跟随意图。
+    pub(super) fn handle_scroll_key(
+        &mut self,
+        event: &::gpui::KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history != HistoryPanel::Closed {
+            return;
+        }
+        let mods = &event.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform || mods.shift || mods.function {
+            return;
+        }
+        if self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if self
+            .queue_edit
+            .as_ref()
+            .is_some_and(|(_, state)| state.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return;
+        }
+        let max_y = f32::from(self.scroll.max_offset().y);
+        if max_y <= 1.0 {
+            return;
+        }
+        let cur_y = f32::from(self.scroll.offset().y);
+        let page = f32::from(self.scroll.bounds().size.height).max(160.0) * 0.85;
+        let (new_y, up) = match event.keystroke.key.as_str() {
+            "pageup" => ((cur_y + page).min(0.0), true),
+            "pagedown" => ((cur_y - page).max(-max_y), false),
+            "home" => (0.0, true),
+            "end" => (-max_y, false),
+            _ => return,
+        };
+        let cur_x = self.scroll.offset().x;
+        self.scroll.set_offset(::gpui::point(cur_x, px(new_y)));
+        self.follow.borrow_mut().on_user_scroll_to(new_y, max_y, up);
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 

@@ -63,7 +63,7 @@ impl AgentChatDemo {
             return;
         }
         self.input.update(cx, |state, cx| state.clean(window, cx));
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
     }
 
@@ -196,7 +196,7 @@ impl AgentChatDemo {
         self.sync_ai_turn_count();
         self.sync_host_activity();
         self.footer_error = None;
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
     }
 
@@ -209,7 +209,7 @@ impl AgentChatDemo {
                 ..AssistantMessage::default()
             }));
         // 不碰 `active`：正在跑的回合继续写它自己的那条消息。
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
     }
 
@@ -350,7 +350,7 @@ impl AgentChatDemo {
             }
             .to_owned(),
         );
-        self.scroll.scroll_to_bottom();
+        self.jump_to_bottom();
         cx.notify();
     }
 
@@ -456,7 +456,7 @@ impl AgentChatDemo {
             self.chat.resolve_approval(call_id, allow)
         };
         if changed {
-            self.scroll.scroll_to_bottom();
+            self.scroll_if_following();
             cx.notify();
         }
     }
