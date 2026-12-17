@@ -618,10 +618,12 @@ async fn send_windowed_steady_progress_survives_past_idle_timeout_without_abort(
     // 窗口发送模式下，对端持续用 ZACK 确认新偏移，即使总耗时超过 2 倍 idle_progress_timeout 也不中止。
     let src = tempfile::tempdir().expect("src");
     let file_path = src.path().join("windowed.bin");
-    let payload = vec![0x5Au8; 5 * 1024];
+    let payload = vec![0x5Au8; 8 * 1024];
     std::fs::write(&file_path, &payload).expect("write");
 
-    let idle = Duration::from_millis(120);
+    // 每个窗口停顿 80ms，远小于 200ms 的无进展超时；8 个窗口里有 7 次停顿（最后一块以 ZCRCE 结尾不等确认），
+    // 总耗时约 560ms，稳稳超过 2 倍超时，CI 机器再快也不会擦边。
+    let idle = Duration::from_millis(200);
     let cfg = ZmodemConfig {
         header_timeout: Duration::from_secs(5),
         idle_progress_timeout: idle,
@@ -655,7 +657,7 @@ async fn send_windowed_steady_progress_survives_past_idle_timeout_without_abort(
                 let (data, end) = read_subpacket_from(&mut out_rx, &mut wire, true).await;
                 received.extend_from_slice(&data);
                 if end == SubpacketEnd::Zcrcw {
-                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                     bridge.feed_rx(
                         ZHeader::with_pos(FrameType::Zack, received.len() as u32).encode_hex(),
                     );
