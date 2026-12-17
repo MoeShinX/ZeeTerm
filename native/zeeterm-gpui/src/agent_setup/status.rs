@@ -186,9 +186,11 @@ enum SetupStatusMsg {
     SourceKnownLocation,
     SourceDataDir,
     SourcePath,
-    // ---- 跳过的旧版本 ----
+    // ---- 跳过的旧版本 / 暂不支持版本 ----
     SkippedOlderMiddle,
     SkippedOlderSuffix,
+    SkippedUnsupportedMiddle,
+    SkippedUnsupportedSuffix,
 }
 
 impl Msg for SetupStatusMsg {
@@ -234,6 +236,8 @@ impl Msg for SetupStatusMsg {
             Self::SourcePath => "PATH",
             Self::SkippedOlderMiddle => " 上还有一个旧版本 ",
             Self::SkippedOlderSuffix => "（低于最低要求，没有用它）",
+            Self::SkippedUnsupportedMiddle => " 上还有一个暂不支持的版本 ",
+            Self::SkippedUnsupportedSuffix => "（已跳过，改用当前版本）",
         }
     }
 
@@ -285,6 +289,8 @@ impl Msg for SetupStatusMsg {
             Self::SourcePath => "PATH",
             Self::SkippedOlderMiddle => " also has an older version ",
             Self::SkippedOlderSuffix => " (below the minimum requirement, not used)",
+            Self::SkippedUnsupportedMiddle => " also has an unsupported version ",
+            Self::SkippedUnsupportedSuffix => " (skipped in favor of the current version)",
         }
     }
 }
@@ -428,6 +434,18 @@ pub fn skipped_older_note(install: &AgentInstall) -> Option<String> {
         t(SetupStatusMsg::SkippedOlderMiddle),
         t(SetupStatusMsg::SkippedOlderSuffix),
         version = older.version.trim()
+    ))
+}
+
+/// "还有一个暂不支持的版本被跳过了"的提示；没有被跳过的版本时不提示。
+pub fn skipped_unsupported_note(install: &AgentInstall) -> Option<String> {
+    let skipped = install.skipped_unsupported.as_ref()?;
+    Some(format!(
+        "{}{}{version}{}",
+        plain_source_label(skipped.source),
+        t(SetupStatusMsg::SkippedUnsupportedMiddle),
+        t(SetupStatusMsg::SkippedUnsupportedSuffix),
+        version = skipped.version.trim()
     ))
 }
 
@@ -802,6 +820,7 @@ mod tests {
             auto: true,
             too_old,
             skipped_older: None,
+            skipped_unsupported: None,
         }
     }
 
@@ -1061,6 +1080,23 @@ mod tests {
         assert_eq!(skipped_older_note(&install("opencode 1.19.1", false)), None);
     }
 
+    #[test]
+    fn an_unsupported_copy_that_was_skipped_is_explained() {
+        let mut found = install("opencode 1.19.6", false);
+        found.skipped_unsupported = Some(discovery::SkippedOlder {
+            version: " 2.6.0 ".to_owned(),
+            source: DiscoverySource::Path,
+        });
+        assert_eq!(
+            skipped_unsupported_note(&found).as_deref(),
+            Some("PATH 上还有一个暂不支持的版本 2.6.0（已跳过，改用当前版本）")
+        );
+        assert_eq!(
+            skipped_unsupported_note(&install("opencode 1.19.6", false)),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn a_late_result_for_an_old_refresh_is_dropped() {
         fn noop(_: AgentKind) {}
@@ -1314,6 +1350,8 @@ mod tests {
             SetupStatusMsg::SourcePath,
             SetupStatusMsg::SkippedOlderMiddle,
             SetupStatusMsg::SkippedOlderSuffix,
+            SetupStatusMsg::SkippedUnsupportedMiddle,
+            SetupStatusMsg::SkippedUnsupportedSuffix,
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");

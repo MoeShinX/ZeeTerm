@@ -1218,6 +1218,7 @@ async fn find_codex_install() -> Option<AgentInstall> {
                     auto: false,
                     too_old: false,
                     skipped_older: None,
+                    skipped_unsupported: None,
                 });
             }
         }

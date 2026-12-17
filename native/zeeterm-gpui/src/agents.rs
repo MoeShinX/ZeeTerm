@@ -33,7 +33,8 @@ use crate::agent_chat::{
 };
 use crate::agent_setup::download::{self as agent_download, format_bytes, percent};
 use crate::agent_setup::status::{
-    login_followup, login_text, skipped_older_note, source_label, too_old_note,
+    login_followup, login_text, skipped_older_note, skipped_unsupported_note, source_label,
+    too_old_note,
 };
 use crate::agent_setup::{self, AgentKind, InstallState};
 use crate::agent_text::redact_paths;
@@ -1053,6 +1054,14 @@ impl AgentsDemo {
 {note}"
                 ));
             }
+            if status.unsupported.is_none()
+                && let Some(note) = skipped_unsupported_note(install)
+            {
+                out.push_str(&format!(
+                    "
+{note}"
+                ));
+            }
         }
         if let InstallState::Invalid(reason) = &status.install {
             out.push_str(&format!(
@@ -1512,6 +1521,11 @@ impl AgentsDemo {
             }
             if !install.too_old
                 && let Some(note) = skipped_older_note(install)
+            {
+                lines.push(small(note, muted).into_any_element());
+            }
+            if status.unsupported.is_none()
+                && let Some(note) = skipped_unsupported_note(install)
             {
                 lines.push(small(note, muted).into_any_element());
             }

@@ -3167,6 +3167,7 @@ pub(crate) mod tests {
                 auto: true,
                 too_old: false,
                 skipped_older: None,
+                skipped_unsupported: None,
             },
             config_home: dir.path().join("cfg"),
             workspace: dir.path().join("ws"),

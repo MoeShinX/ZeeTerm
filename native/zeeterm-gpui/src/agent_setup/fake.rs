@@ -53,6 +53,8 @@ struct FakeInstall {
     auto: bool,
     #[serde(default)]
     skipped_older: Option<FakeSkipped>,
+    #[serde(default)]
+    skipped_unsupported: Option<FakeSkipped>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -185,6 +187,13 @@ fn install_of(fake: &FakeInstall) -> AgentInstall {
             version: older.version.clone(),
             source: source_of(&older.source),
         }),
+        skipped_unsupported: fake
+            .skipped_unsupported
+            .as_ref()
+            .map(|skipped| SkippedOlder {
+                version: skipped.version.clone(),
+                source: source_of(&skipped.source),
+            }),
     }
 }
 
@@ -312,6 +321,7 @@ impl FakeWorld {
             too_old: false,
             auto: true,
             skipped_older: None,
+            skipped_unsupported: None,
         };
         let install = install_of(&installed);
         *self.downloaded.lock().unwrap_or_else(|p| p.into_inner()) = Some(installed);

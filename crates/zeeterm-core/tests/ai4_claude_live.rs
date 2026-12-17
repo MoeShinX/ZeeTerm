@@ -1183,6 +1183,7 @@ async fn find_claude_install() -> Option<AgentInstall> {
                     auto: false,
                     too_old: false,
                     skipped_older: None,
+                    skipped_unsupported: None,
                 });
             }
         }
