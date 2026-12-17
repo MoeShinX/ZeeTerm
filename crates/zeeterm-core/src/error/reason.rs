@@ -861,6 +861,7 @@ pub mod keys {
         AGENT_READY_TIMEOUT = "agent.ready_timeout";
         AGENT_EXITED_EARLY = "agent.exited_early";
         AGENT_READ_STDOUT_FAILED = "agent.read_stdout_failed";
+        AGENT_OPENCODE_UNSUPPORTED_MAJOR = "agent.opencode_unsupported_major";
         AGENT_OPENCODE_TOOL_GATE_UNAVAILABLE = "agent.opencode_tool_gate_unavailable";
         AGENT_SESSION_CREATE_FAILED = "agent.session_create_failed";
         AGENT_SESSION_CREATE_HTTP = "agent.session_create_http";

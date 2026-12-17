@@ -949,6 +949,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "agent.ready_timeout" => "{agent} did not report ready within {secs} seconds",
         "agent.exited_early" => "{agent} exited before reporting ready",
         "agent.read_stdout_failed" => "failed to read stdout from {agent}: {err}",
+        "agent.opencode_unsupported_major" => {
+            "Detected opencode {version}, but ZeeTerm currently only supports opencode 1.x: please install 1.19.x (npm i -g opencode-ai@1.19.6); opencode 2 support is in progress"
+        }
         "agent.opencode_tool_gate_unavailable" => {
             "could not fetch the tool list from opencode (/experimental/tool/ids), so local tool restrictions cannot be confirmed and startup was stopped. This usually means the opencode version changed its API; try a verified version (1.19.x) or report this issue"
         }

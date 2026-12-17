@@ -120,6 +120,7 @@ enum AgentsMsg {
     ProbeAndSave,
     OpenParen,
     CloseParen,
+    UnsupportedSuffix,
     // ---- 一键下载 ----
     FetchingVersion,
     SourcePrefix,
@@ -222,6 +223,7 @@ impl Msg for AgentsMsg {
             Self::ProbeAndSave => "检测并保存",
             Self::OpenParen => "（",
             Self::CloseParen => "）",
+            Self::UnsupportedSuffix => " · 暂不支持",
             Self::FetchingVersion => "正在查询最新版本…",
             Self::SourcePrefix => "来源：",
             Self::VersionPrefix => "版本：",
@@ -322,6 +324,7 @@ impl Msg for AgentsMsg {
             Self::ProbeAndSave => "Check and Save",
             Self::OpenParen => " (",
             Self::CloseParen => ")",
+            Self::UnsupportedSuffix => " · Not yet supported",
             Self::FetchingVersion => "Looking up the latest version…",
             Self::SourcePrefix => "Source: ",
             Self::VersionPrefix => "Version: ",
@@ -633,10 +636,14 @@ impl AgentsDemo {
                             Ok(()) => {
                                 let block = &mut self.blocks[kind.index()];
                                 block.manual_pending = false;
-                                block.note = Some((
-                                    format!("{}{version}", t(AgentsMsg::UsablePrefix)),
-                                    false,
-                                ));
+                                let unsupported = kind == AgentKind::OpenCode
+                                    && zeeterm_core::ai::agent::opencode::unsupported_version_reason(
+                                        &version,
+                                    )
+                                    .is_some();
+                                block.note = (!unsupported).then(|| {
+                                    (format!("{}{version}", t(AgentsMsg::UsablePrefix)), false)
+                                });
                                 agent_setup::refresh(kind);
                             }
                             // 保存失败：设置没变，输入框里的草稿留着。
@@ -1006,11 +1013,19 @@ impl AgentsDemo {
                 t(AgentsMsg::NotFound),
                 t(AgentsMsg::ManualPathUnavailable)
             ),
-            InstallState::Found(install) => format!(
-                "{}（{}）",
-                install.version.trim(),
-                source_label(kind, install.source)
-            ),
+            InstallState::Found(install) => {
+                let unsupported_tag = if status.unsupported.is_some() {
+                    t(AgentsMsg::UnsupportedSuffix)
+                } else {
+                    ""
+                };
+                format!(
+                    "{}（{}{}）",
+                    install.version.trim(),
+                    source_label(kind, install.source),
+                    unsupported_tag
+                )
+            }
         };
         if let InstallState::Found(install) = &status.install {
             out.push_str(&format!(
@@ -1018,6 +1033,13 @@ impl AgentsDemo {
 路径 {}",
                 redact_paths(&install.path)
             ));
+            if let Some(reason) = &status.unsupported {
+                out.push_str(&format!(
+                    "
+{}",
+                    crate::error_text::reason_text(reason)
+                ));
+            }
             if install.too_old {
                 out.push_str(&format!(
                     "
@@ -1437,13 +1459,21 @@ impl AgentsDemo {
                 }
             }
             InstallState::Invalid(_) => t(AgentsMsg::ManualPathUnavailable).to_owned(),
-            InstallState::Found(install) => format!(
-                "{}{}{}{}",
-                install.version.trim(),
-                t(AgentsMsg::OpenParen),
-                source_label(kind, install.source),
-                t(AgentsMsg::CloseParen)
-            ),
+            InstallState::Found(install) => {
+                let unsupported_tag = if status.unsupported.is_some() {
+                    t(AgentsMsg::UnsupportedSuffix)
+                } else {
+                    ""
+                };
+                format!(
+                    "{}{}{}{}{}",
+                    install.version.trim(),
+                    t(AgentsMsg::OpenParen),
+                    source_label(kind, install.source),
+                    unsupported_tag,
+                    t(AgentsMsg::CloseParen)
+                )
+            }
         };
         let login_part = match &status.login {
             Some(login) if kind != AgentKind::OpenCode => format!(
@@ -1484,6 +1514,11 @@ impl AgentsDemo {
                 && let Some(note) = skipped_older_note(install)
             {
                 lines.push(small(note, muted).into_any_element());
+            }
+            if let Some(reason) = &status.unsupported {
+                lines.push(
+                    small(crate::error_text::reason_text(reason), warning).into_any_element(),
+                );
             }
             if install.too_old {
                 lines.push(small(too_old_note(kind), warning).into_any_element());

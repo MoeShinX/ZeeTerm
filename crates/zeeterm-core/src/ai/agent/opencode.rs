@@ -198,12 +198,39 @@ impl Shared {
     }
 }
 
+/// 从 `opencode --version` 的输出里提取主版本号（提取不到返回 `None`）。
+pub fn parse_major_version(version: &str) -> Option<u64> {
+    discovery::parse_version(version).map(|(major, _, _)| major)
+}
+
+/// 判断这个 opencode 版本是否暂不支持（U77 第一部分：2.x 及以上直接拒绝启动，
+/// 1.x 正常走现有驱动，解析不出版本号不额外拦截）。
+pub fn unsupported_version_reason(version: &str) -> Option<Reason> {
+    let major = parse_major_version(version)?;
+    if major < 2 {
+        return None;
+    }
+    let trimmed = version.trim();
+    Some(
+        Reason::new(
+            reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR,
+            format!(
+                "检测到 opencode {trimmed}，ZeeTerm 暂时只支持 opencode 1.x：请安装 1.19.x（npm i -g opencode-ai@1.19.6），opencode 2 的支持正在开发中"
+            ),
+        )
+        .with("version", trimmed),
+    )
+}
+
 impl AgentRuntime {
     /// 启动进程、等就绪、挂事件流和空闲看护。
     pub async fn start(
         options: StartOptions,
         idle_timeout: Duration,
     ) -> Result<Arc<AgentRuntime>, AgentError> {
+        if let Some(reason) = unsupported_version_reason(&options.install.version) {
+            return Err(AgentError::StartFailed(reason));
+        }
         std::fs::create_dir_all(&options.workspace).map_err(|e| {
             AgentError::StartFailed(
                 Reason::new(
@@ -3086,6 +3113,77 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(k, v)| *k == "err" && v.contains("pipe broken")),
             "{params:?}"
+        );
+    }
+
+    #[test]
+    fn opencode_major_version_check_blocks_v2_and_allows_v1_or_unknown() {
+        // 1.x 与 0.x：照旧允许。
+        for ok in [
+            "1.19.6",
+            "opencode 1.19.6",
+            "v1.20.0",
+            "1.17.3",
+            "0.9.1",
+            // 解析不出来的版本串：不额外拦截。
+            "",
+            "dev",
+            "opencode nightly",
+        ] {
+            assert!(
+                unsupported_version_reason(ok).is_none(),
+                "不应拦截版本 {ok:?}"
+            );
+        }
+
+        // 2.x 及以上：拒绝启动并带上原版本文本和 1.19.6 指引。
+        for blocked in ["2.0.0", "2.6.0", "opencode 2.6.0", "2.1.0-beta.1", "3.0.0"] {
+            let reason =
+                unsupported_version_reason(blocked).unwrap_or_else(|| panic!("应拦截 {blocked:?}"));
+            assert_eq!(reason.key(), reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR);
+            assert!(
+                reason.zh().contains(blocked.trim())
+                    && reason.zh().contains("1.19.6")
+                    && reason.zh().contains("opencode 2"),
+                "{}",
+                reason.zh()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_start_refuses_opencode_v2_before_spawning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = StartOptions {
+            install: discovery::AgentInstall {
+                path: dir
+                    .path()
+                    .join("nonexistent-opencode")
+                    .display()
+                    .to_string(),
+                version: "2.6.0".to_owned(),
+                source: discovery::DiscoverySource::Path,
+                needs_shell: false,
+                auto: true,
+                too_old: false,
+                skipped_older: None,
+            },
+            config_home: dir.path().join("cfg"),
+            workspace: dir.path().join("ws"),
+            config_content: "{}".to_owned(),
+            startup_timeout: Duration::from_secs(5),
+        };
+        let err = match AgentRuntime::start(options, Duration::from_secs(60)).await {
+            Ok(_) => panic!("2.6.0 必须在启动前被拒绝"),
+            Err(err) => err,
+        };
+        let AgentError::StartFailed(reason) = err else {
+            panic!("预期 StartFailed，收到 {err:?}");
+        };
+        assert_eq!(reason.key(), reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR);
+        assert!(
+            !dir.path().join("ws").exists(),
+            "版本被拒绝时不应提前建目录或起进程"
         );
     }
 }

@@ -1137,6 +1137,7 @@ impl AgentChatDemo {
             Ready => "ready",
             Missing => "missing",
             TooOld => "old",
+            Unsupported => "unsupported",
             NeedsLogin => "login",
         }
     }
