@@ -50,6 +50,8 @@ pub struct AgentStatus {
     pub login: Option<LoginStatus>,
     /// codex 的本机工具能不能确认关掉：非空 = 拒绝启动的完整原因。
     pub guard: Option<String>,
+    /// 主版本暂不支持（例如 opencode 2.x）时的完整原因。
+    pub unsupported: Option<zeeterm_core::error::Reason>,
 }
 
 impl AgentStatus {
@@ -58,6 +60,7 @@ impl AgentStatus {
             install: InstallState::Checking,
             login: None,
             guard: None,
+            unsupported: None,
         }
     }
 
@@ -73,7 +76,9 @@ impl AgentStatus {
             InstallState::Checking => Availability::Checking,
             InstallState::Missing | InstallState::Invalid(_) => Availability::Missing,
             InstallState::Found(install) => {
-                if install.too_old {
+                if self.unsupported.is_some() {
+                    Availability::Unsupported
+                } else if install.too_old {
                     Availability::TooOld
                 } else if self.login.as_ref().and_then(|login| login.logged_in) == Some(false) {
                     Availability::NeedsLogin
@@ -103,15 +108,20 @@ pub enum Availability {
     Missing,
     /// 版本低于最低要求：面板顶部一条提示，仍然可以用；下拉里不让再选它。
     TooOld,
+    /// 主版本暂不支持（例如 opencode 2.x）：拦截启动并给出明确升级/降级提示。
+    Unsupported,
     NeedsLogin,
 }
 
 impl Availability {
-    /// 输入框 / 发送 / 模型下拉是否禁用（0.2.14：没找到、还在检测、没登录；版本过低只提示）。
+    /// 输入框 / 发送 / 模型下拉是否禁用（0.2.14：没找到、还在检测、没登录；加上版本暂不支持）。
     pub fn blocks_input(self) -> bool {
         matches!(
             self,
-            Availability::Checking | Availability::Missing | Availability::NeedsLogin
+            Availability::Checking
+                | Availability::Missing
+                | Availability::Unsupported
+                | Availability::NeedsLogin
         )
     }
 
@@ -121,6 +131,7 @@ impl Availability {
             Availability::Missing => Some(t(SetupStatusMsg::NotInstalled)),
             Availability::NeedsLogin => Some(t(SetupStatusMsg::NotLoggedIn)),
             Availability::TooOld => Some(t(SetupStatusMsg::TooOld)),
+            Availability::Unsupported => Some(t(SetupStatusMsg::UnsupportedVersion)),
             Availability::Checking | Availability::Ready => None,
         }
     }
@@ -140,6 +151,7 @@ enum SetupStatusMsg {
     NotInstalled,
     NotLoggedIn,
     TooOld,
+    UnsupportedVersion,
     // ---- 没找到 ----
     MissingOpenCode,
     MissingCodex,
@@ -185,6 +197,7 @@ impl Msg for SetupStatusMsg {
             Self::NotInstalled => "未安装",
             Self::NotLoggedIn => "未登录",
             Self::TooOld => "版本过低",
+            Self::UnsupportedVersion => "暂不支持",
             Self::MissingOpenCode => "没有找到 opencode。去设置页指定路径，或者一键下载。",
             Self::MissingCodex => {
                 "没有找到 codex。安装方法：npm i -g @openai/codex（也可以在设置页指定路径）。"
@@ -229,6 +242,7 @@ impl Msg for SetupStatusMsg {
             Self::NotInstalled => "Not installed",
             Self::NotLoggedIn => "Not signed in",
             Self::TooOld => "Version too old",
+            Self::UnsupportedVersion => "Not yet supported",
             Self::MissingOpenCode => {
                 "opencode was not found. Specify its path in Settings, or use the one-click download."
             }
@@ -310,6 +324,11 @@ pub fn blocked_reason(kind: AgentKind, status: &AgentStatus) -> Option<String> {
             t(SetupStatusMsg::CheckingSuffix)
         )),
         Availability::Missing => Some(missing_text(kind).to_owned()),
+        Availability::Unsupported => status
+            .unsupported
+            .as_ref()
+            .map(crate::error_text::reason_text)
+            .or_else(|| Some(t(SetupStatusMsg::UnsupportedVersion).to_owned())),
         Availability::NeedsLogin => {
             let (head, command) = login_required_lines(kind);
             Some(format!("{head}{command}"))
@@ -571,14 +590,21 @@ pub async fn check_agent(probe: &dyn Probe, kind: AgentKind, data_dir: PathBuf) 
             install: InstallState::Invalid(reason),
             login: None,
             guard: None,
+            unsupported: None,
         },
         Ok(None) => AgentStatus {
             install: InstallState::Missing,
             login: None,
             guard: None,
+            unsupported: None,
         },
         Ok(Some(install)) => {
-            let usable = !install.too_old;
+            let unsupported = if kind == AgentKind::OpenCode {
+                zeeterm_core::ai::agent::opencode::unsupported_version_reason(&install.version)
+            } else {
+                None
+            };
+            let usable = !install.too_old && unsupported.is_none();
             let login = if usable && kind != AgentKind::OpenCode {
                 probe.login(kind, install.clone()).await
             } else {
@@ -593,6 +619,7 @@ pub async fn check_agent(probe: &dyn Probe, kind: AgentKind, data_dir: PathBuf) 
                 install: InstallState::Found(install),
                 login,
                 guard,
+                unsupported,
             }
         }
     }
@@ -715,6 +742,7 @@ impl StatusStore {
                         install: InstallState::Invalid(err),
                         login: None,
                         guard: None,
+                        unsupported: None,
                     },
                 );
             }
@@ -874,6 +902,12 @@ mod tests {
                 Availability::Ready,
             ),
             (
+                // opencode 2.x：检测出后标为暂不支持，拦截启动。
+                Scripted::new(Ok(Some(install("opencode 2.6.0", false))), None, None),
+                AgentKind::OpenCode,
+                Availability::Unsupported,
+            ),
+            (
                 // 版本串解析不出来：core 把它当不旧，面板照常能用。
                 Scripted::new(Ok(Some(install("some build", false))), None, None),
                 AgentKind::OpenCode,
@@ -932,6 +966,7 @@ mod tests {
                 Some("没能确认登录状态（settings.json 解析不了）"),
             )),
             guard: None,
+            unsupported: None,
         };
         assert_eq!(status.availability(), Availability::Ready);
         assert!(!status.availability().blocks_input());
@@ -951,6 +986,8 @@ mod tests {
     fn too_old_only_warns_but_is_not_selectable() {
         assert!(!Availability::TooOld.blocks_input());
         assert_eq!(Availability::TooOld.selector_note(), Some("版本过低"));
+        assert_eq!(Availability::Unsupported.selector_note(), Some("暂不支持"));
+        assert!(Availability::Unsupported.blocks_input());
         assert_eq!(Availability::Missing.selector_note(), Some("未安装"));
         assert_eq!(Availability::NeedsLogin.selector_note(), Some("未登录"));
         assert_eq!(Availability::Ready.selector_note(), None);
@@ -1046,6 +1083,7 @@ mod tests {
                 install: InstallState::Missing,
                 login: None,
                 guard: None,
+                unsupported: None,
             },
         );
         assert_eq!(store.snapshot(), after_new);
@@ -1133,6 +1171,7 @@ mod tests {
                 install: InstallState::Found(found),
                 login: None,
                 guard: None,
+                unsupported: None,
             };
             assert_eq!(status.availability(), want, "{kind:?} {file}");
         }
@@ -1182,17 +1221,33 @@ mod tests {
             install: InstallState::Found(install("opencode 1.19.1", false)),
             login: None,
             guard: None,
+            unsupported: None,
         };
         assert_eq!(blocked_reason(AgentKind::OpenCode, &ready), None);
         let old = AgentStatus {
             install: InstallState::Found(install("opencode 1.17.3", true)),
             login: None,
             guard: None,
+            unsupported: None,
         };
         assert_eq!(
             blocked_reason(AgentKind::OpenCode, &old),
             None,
             "版本过低只提示"
+        );
+        let unsupported = AgentStatus {
+            install: InstallState::Found(install("opencode 2.6.0", false)),
+            login: None,
+            guard: None,
+            unsupported: zeeterm_core::ai::agent::opencode::unsupported_version_reason(
+                "opencode 2.6.0",
+            ),
+        };
+        let unsupported_text =
+            blocked_reason(AgentKind::OpenCode, &unsupported).expect("2.x 应拦下并给明确提示");
+        assert!(
+            unsupported_text.contains("2.6.0") && unsupported_text.contains("1.19.6"),
+            "{unsupported_text}"
         );
         let checking = AgentStatus::checking();
         assert!(
@@ -1204,6 +1259,7 @@ mod tests {
             install: InstallState::Missing,
             login: None,
             guard: None,
+            unsupported: None,
         };
         assert_eq!(
             blocked_reason(AgentKind::Claude, &missing).as_deref(),
@@ -1213,6 +1269,7 @@ mod tests {
             install: InstallState::Found(install("2.1.300", false)),
             login: Some(login(Some(false), None)),
             guard: None,
+            unsupported: None,
         };
         assert_eq!(
             blocked_reason(AgentKind::Claude, &logged_out).as_deref(),
@@ -1226,6 +1283,7 @@ mod tests {
             SetupStatusMsg::NotInstalled,
             SetupStatusMsg::NotLoggedIn,
             SetupStatusMsg::TooOld,
+            SetupStatusMsg::UnsupportedVersion,
             SetupStatusMsg::MissingOpenCode,
             SetupStatusMsg::MissingCodex,
             SetupStatusMsg::MissingClaude,

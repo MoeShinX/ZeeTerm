@@ -230,6 +230,7 @@ pub fn status() -> AgentStatus {
         install,
         login: None,
         guard: None,
+        unsupported: None,
     }
 }
 

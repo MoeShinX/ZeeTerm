@@ -180,6 +180,26 @@ impl AgentChatDemo {
                 );
                 Some(centered(children))
             }
+            Availability::Unsupported => {
+                let mut children: Vec<AnyElement> = Vec::new();
+                if let Some(reason) = &status.unsupported {
+                    children.push(
+                        div()
+                            .text_sm()
+                            .text_color(caution)
+                            .child(crate::error_text::reason_text(reason))
+                            .into_any_element(),
+                    );
+                }
+                children.push(
+                    Button::new("ai-open-settings")
+                        .label(t(AgentUiMsg::GoToSettings))
+                        .compact()
+                        .on_click(|_, _, _| agent_setup::request_settings())
+                        .into_any_element(),
+                );
+                Some(centered(children))
+            }
             Availability::NeedsLogin => {
                 let (head, command) = agent_setup::status::login_required_lines(self.agent);
                 let mut children: Vec<AnyElement> = vec![
