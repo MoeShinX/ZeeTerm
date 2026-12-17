@@ -238,6 +238,7 @@ async fn find_install(
                     auto: false,
                     too_old: false,
                     skipped_older: None,
+                    skipped_unsupported: None,
                 });
             }
         }
@@ -317,6 +318,7 @@ async fn opencode_reads_edits_one_line_and_writes_back() {
             auto: false,
             too_old: false,
             skipped_older: None,
+            skipped_unsupported: None,
         },
         workspace: workspace.clone(),
         config_home: default_config_home(&workspace),

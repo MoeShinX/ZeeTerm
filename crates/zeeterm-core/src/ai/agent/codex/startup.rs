@@ -1114,6 +1114,7 @@ x = 1\n";
                 auto: true,
                 too_old: false,
                 skipped_older: None,
+                skipped_unsupported: None,
             },
             workspace: plan_workspace.to_path_buf(),
             mcp: McpServerSpec {

@@ -271,6 +271,7 @@ impl Isolation {
                 auto: false,
                 too_old: false,
                 skipped_older: None,
+                skipped_unsupported: None,
             },
             workspace: self.workspace.clone(),
             config_home: self.cfg_home.clone(),

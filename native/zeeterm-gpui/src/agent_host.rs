@@ -2203,6 +2203,7 @@ mod tests {
             auto: true,
             too_old: false,
             skipped_older: None,
+            skipped_unsupported: None,
         }
     }
 
