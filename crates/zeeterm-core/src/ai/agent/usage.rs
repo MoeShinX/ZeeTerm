@@ -219,6 +219,44 @@ pub fn from_opencode(info: &Value) -> Option<ContextUsage> {
     )
 }
 
+/// opencode 2.x `session.step.ended` 的 `data.tokens`（模型名来自配对的 `session.step.started`）。
+pub fn from_opencode_v2(tokens: &Value, model: Option<String>) -> Option<ContextUsage> {
+    if !tokens.is_object() {
+        return None;
+    }
+    let input = count(&tokens["input"]);
+    let output = count(&tokens["output"]);
+    let reasoning = count(&tokens["reasoning"]);
+    let cache_read = count(&tokens["cache"]["read"]);
+    let cache_write = count(&tokens["cache"]["write"]);
+    let used = count(&tokens["total"]).unwrap_or_else(|| {
+        input.unwrap_or(0)
+            + output.unwrap_or(0)
+            + reasoning.unwrap_or(0)
+            + cache_read.unwrap_or(0)
+            + cache_write.unwrap_or(0)
+    });
+    if used == 0 {
+        return None;
+    }
+    Some(
+        ContextUsage {
+            used,
+            window: None,
+            window_estimated: false,
+            input,
+            output: match (output, reasoning) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            },
+            cache_read,
+            cache_write,
+            model,
+        }
+        .with_window_fallback(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

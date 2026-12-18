@@ -36,7 +36,7 @@ use zeeterm_core::ai::agent::codex::{
     DEFAULT_STARTUP_TIMEOUT as CODEX_STARTUP_TIMEOUT,
 };
 use zeeterm_core::ai::agent::config::{
-    McpServerSpec, build_config_content, read_user_model_config,
+    McpServerSpec, build_config_content_for_version, read_user_model_config_for_version,
 };
 use zeeterm_core::ai::agent::discovery::AgentInstall;
 use zeeterm_core::ai::agent::opencode::{
@@ -1680,12 +1680,14 @@ impl AgentHub {
                 let user_config = overrides
                     .opencode_user_config
                     .clone()
-                    .unwrap_or_else(read_user_model_config);
+                    .unwrap_or_else(|| read_user_model_config_for_version(&install.version));
+                let config_content =
+                    build_config_content_for_version(&install.version, &spec, &[], &user_config);
                 let options = OpenCodeStartOptions {
                     install,
                     config_home: default_config_home(&workspace),
                     workspace,
-                    config_content: build_config_content(&spec, &[], &user_config),
+                    config_content,
                     startup_timeout: OPENCODE_STARTUP_TIMEOUT,
                 };
                 SharedRuntime::OpenCode(

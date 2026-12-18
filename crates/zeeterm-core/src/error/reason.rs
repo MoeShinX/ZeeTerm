@@ -863,6 +863,14 @@ pub mod keys {
         AGENT_READ_STDOUT_FAILED = "agent.read_stdout_failed";
         AGENT_OPENCODE_UNSUPPORTED_MAJOR = "agent.opencode_unsupported_major";
         AGENT_OPENCODE_TOOL_GATE_UNAVAILABLE = "agent.opencode_tool_gate_unavailable";
+        AGENT_OPENCODE_V2_MCP_VERIFY_FAILED = "agent.opencode_v2_mcp_verify_failed";
+        AGENT_OPENCODE_V2_UNSAFE_MCP = "agent.opencode_v2_unsafe_mcp";
+        AGENT_OPENCODE_V2_AGENT_VERIFY_FAILED = "agent.opencode_v2_agent_verify_failed";
+        AGENT_OPENCODE_V2_UNSAFE_PLUGIN = "agent.opencode_v2_unsafe_plugin";
+        AGENT_OPENCODE_V2_SAVED_PERMISSIONS = "agent.opencode_v2_saved_permissions";
+        AGENT_OPENCODE_V2_TOOL_VERIFY_FAILED = "agent.opencode_v2_tool_verify_failed";
+        AGENT_OPENCODE_V2_UNSAFE_TOOLS = "agent.opencode_v2_unsafe_tools";
+        AGENT_OPENCODE_V2_SECURITY_BLOCKED = "agent.opencode_v2_security_blocked";
         AGENT_SESSION_CREATE_FAILED = "agent.session_create_failed";
         AGENT_SESSION_CREATE_HTTP = "agent.session_create_http";
         AGENT_SESSION_PARSE_FAILED = "agent.session_parse_failed";

@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod download;
 pub(crate) mod lifecycle;
 pub mod opencode;
+pub mod opencode_v2;
 pub mod process;
 pub mod retry;
 pub mod scrub;
