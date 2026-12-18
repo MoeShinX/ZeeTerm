@@ -2,9 +2,10 @@
 
 //! opencode 2.6.0 实机集成验证（全部 `#[ignore]`，需显式 `-- --ignored` 运行）。
 //!
-//! 遵循 `E:\cladue\ZeeTerm\_tools\opencode-2.6.0\README.md`：
-//! - 每次运行 opencode 2.6.0 都通过独立的临时 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` /
-//!   `XDG_CACHE_HOME` / `XDG_STATE_HOME` 隔离，绝不触碰 `~/.config/opencode` 或全局 `1.19.6`；
+//! - opencode 2.x 可执行文件的路径由 `OPENCODE_V2_BIN` 给出（放在独立目录、不进 PATH，
+//!   不覆盖全局装的 1.x）；没设就跳过并打印原因；
+//! - 每次运行 opencode 2.x 都通过独立的临时 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` /
+//!   `XDG_CACHE_HOME` / `XDG_STATE_HOME` 隔离，绝不触碰 `~/.config/opencode` 或全局 1.x；
 //! - LLM 真机对话用例通过环境变量读取测试令牌，绝不把令牌写进代码、磁盘或日志。
 
 use std::path::PathBuf;
@@ -23,11 +24,18 @@ use zeeterm_core::ai::agent::opencode::{
 use zeeterm_core::ai::agent::{AgentConversation, AgentError, AgentEvent};
 use zeeterm_core::error::reason_keys;
 
-fn opencode_v2_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("OPENCODE_V2_BIN") {
-        return PathBuf::from(path);
+/// opencode 2.x 的路径只从 `OPENCODE_V2_BIN` 读：各人装的位置不同，不能写死。
+/// 没设或文件不存在时返回 `None`，调用方打印原因后跳过。
+fn opencode_v2_binary(test: &str) -> Option<PathBuf> {
+    let Some(path) = std::env::var_os("OPENCODE_V2_BIN").map(PathBuf::from) else {
+        eprintln!("skip {test}: OPENCODE_V2_BIN not set");
+        return None;
+    };
+    if !path.is_file() {
+        eprintln!("skip {test}: OPENCODE_V2_BIN is not a file");
+        return None;
     }
-    PathBuf::from(r"E:\cladue\ZeeTerm\_tools\opencode-2.6.0\opencode.exe")
+    Some(path)
 }
 
 fn zeeterm_mcp_binary() -> PathBuf {
@@ -98,8 +106,11 @@ impl Drop for XdgGuard {
 #[tokio::test]
 #[ignore]
 async fn opencode_v2_real_startup_and_refusal_of_external_mcp_and_plugin() {
-    let bin = opencode_v2_binary();
-    assert!(bin.is_file(), "缺少 opencode 2.6.0：{}", bin.display());
+    let Some(bin) =
+        opencode_v2_binary("opencode_v2_real_startup_and_refusal_of_external_mcp_and_plugin")
+    else {
+        return;
+    };
     let mcp_bin = zeeterm_mcp_binary();
     assert!(
         mcp_bin.is_file(),
@@ -258,13 +269,18 @@ async fn opencode_v1_regression_still_starts_and_lists_models() {
 #[tokio::test]
 #[ignore]
 async fn opencode_v2_live_chat_and_local_tool_refusal() {
-    let api_key = std::env::var("OPENCODE_V2_TEST_API_KEY")
-        .expect("请通过环境变量 OPENCODE_V2_TEST_API_KEY 提供测试令牌");
-    let base_url = std::env::var("OPENCODE_V2_TEST_BASE_URL")
-        .expect("请通过环境变量 OPENCODE_V2_TEST_BASE_URL 提供网关地址");
-    let model_id = std::env::var("OPENCODE_V2_TEST_MODEL")
-        .expect("请通过环境变量 OPENCODE_V2_TEST_MODEL 提供模型 ID");
-    assert!(!api_key.is_empty());
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let (Some(api_key), Some(base_url), Some(model_id)) = (
+        var("OPENCODE_V2_TEST_API_KEY"),
+        var("OPENCODE_V2_TEST_BASE_URL"),
+        var("OPENCODE_V2_TEST_MODEL"),
+    ) else {
+        eprintln!(
+            "skip opencode_v2_live_chat_and_local_tool_refusal: OPENCODE_V2_TEST_API_KEY / \
+             OPENCODE_V2_TEST_BASE_URL / OPENCODE_V2_TEST_MODEL not all set"
+        );
+        return;
+    };
     // `spawn_serve` 会按安全规则剥离继承的 `OPENCODE_*` 变量，因此在测试进程内存里
     // 借一个不以 `OPENCODE_` 开头的临时变量名转发给子进程（绝不落盘、不打印）。
     struct TempEnvGuard(&'static str);
@@ -280,7 +296,9 @@ async fn opencode_v2_live_chat_and_local_tool_refusal() {
     }
     let _key_guard = TempEnvGuard("ZEETERM_LIVE_TEST_GW_KEY");
 
-    let bin = opencode_v2_binary();
+    let Some(bin) = opencode_v2_binary("opencode_v2_live_chat_and_local_tool_refusal") else {
+        return;
+    };
     let mcp_bin = zeeterm_mcp_binary();
     let tmp = tempfile::tempdir().expect("tempdir");
     let _xdg = XdgGuard::enter(tmp.path());
