@@ -2032,8 +2032,7 @@ mod tests {
                 install.version
             );
             assert!(
-                super::super::super::opencode::unsupported_version_reason(&install.version)
-                    .is_none()
+                crate::ai::agent::opencode::unsupported_version_reason(&install.version).is_none()
             );
             let skipped = install
                 .skipped_unsupported
@@ -2070,8 +2069,7 @@ mod tests {
                 install.version
             );
             assert!(
-                super::super::super::opencode::unsupported_version_reason(&install.version)
-                    .is_some(),
+                crate::ai::agent::opencode::unsupported_version_reason(&install.version).is_some(),
                 "返回的版本应命中暂不支持判定"
             );
             assert!(
@@ -2777,7 +2775,9 @@ mod unix_tests {
                 .expect("只有 3.x 时返回 3.x");
             assert_eq!(only_v3.version, "opencode 3.0.0");
             assert!(only_v3.skipped_unsupported.is_none());
-            assert!(super::super::opencode::unsupported_version_reason(&only_v3.version).is_some());
+            assert!(
+                crate::ai::agent::opencode::unsupported_version_reason(&only_v3.version).is_some()
+            );
 
             // 先 2.x 后 3.x 直接选 2.x，不记跳过。
             let path_v2_then_v3 = std::env::join_paths([&v2_dir, &v3_dir])
