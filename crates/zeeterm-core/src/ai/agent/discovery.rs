@@ -2007,13 +2007,13 @@ mod tests {
         /// U77 第一部分：PATH 上先 2.x 后 1.x → 跳过 2.x 选用 1.x，并记下被跳过的 2.x。
         #[tokio::test]
         async fn opencode_v2_on_path_is_skipped_when_v1_follows() {
-            let root = layout_root("u77-v2-then-v1");
+            let root = layout_root("u77-v3-then-v2");
+            let v3_dir = root.join("v3-bin");
             let v2_dir = root.join("v2-bin");
-            let v1_dir = root.join("v1-bin");
+            versioned_cmd(&v3_dir, "opencode", "3.0.0");
             versioned_cmd(&v2_dir, "opencode", "2.6.0");
-            versioned_cmd(&v1_dir, "opencode", "1.19.6");
 
-            let path_val = format!("{};{}", v2_dir.display(), v1_dir.display());
+            let path_val = format!("{};{}", v3_dir.display(), v2_dir.display());
             let vars = [
                 ("PATH", path_val),
                 (
@@ -2025,10 +2025,10 @@ mod tests {
             let install = discover_with_env(&OPENCODE, None, &root.join("data"), &env)
                 .await
                 .expect("发现不该报错")
-                .expect("应跳过 2.6.0 选中 1.19.6");
+                .expect("应跳过暂不支持的 3.0.0 选中 2.6.0");
             assert!(
-                install.version.contains("1.19.6"),
-                "应选中 1.19.6，实际 {}",
+                install.version.contains("2.6.0"),
+                "应选中 2.6.0，实际 {}",
                 install.version
             );
             assert!(
@@ -2037,21 +2037,21 @@ mod tests {
             );
             let skipped = install
                 .skipped_unsupported
-                .expect("应记下被跳过的 opencode 2.x");
-            assert!(skipped.version.contains("2.6.0"), "{}", skipped.version);
+                .expect("应记下被跳过的 opencode 3.x");
+            assert!(skipped.version.contains("3.0.0"), "{}", skipped.version);
             assert_eq!(skipped.source, DiscoverySource::Path);
         }
 
-        /// U77 第一部分：PATH 上只有 2.x → 返回 2.x（不记 skipped_unsupported），由上层标暂不支持。
+        /// U77：PATH 上只有暂不支持的 3.x → 返回第一个 3.x（不记 skipped_unsupported），由上层标暂不支持。
         #[tokio::test]
-        async fn opencode_only_v2_falls_back_to_v2_for_unsupported_notice() {
-            let root = layout_root("u77-only-v2");
-            let v2_first = root.join("v2-first");
-            let v2_second = root.join("v2-second");
-            versioned_cmd(&v2_first, "opencode", "2.6.0");
-            versioned_cmd(&v2_second, "opencode", "2.5.0");
+        async fn opencode_only_v3_falls_back_to_v3_for_unsupported_notice() {
+            let root = layout_root("u77-only-v3");
+            let v3_first = root.join("v3-first");
+            let v3_second = root.join("v3-second");
+            versioned_cmd(&v3_first, "opencode", "3.1.0");
+            versioned_cmd(&v3_second, "opencode", "3.0.0");
 
-            let path_val = format!("{};{}", v2_first.display(), v2_second.display());
+            let path_val = format!("{};{}", v3_first.display(), v3_second.display());
             let vars = [
                 ("PATH", path_val),
                 (
@@ -2063,10 +2063,10 @@ mod tests {
             let install = discover_with_env(&OPENCODE, None, &root.join("data"), &env)
                 .await
                 .expect("发现不该报错")
-                .expect("只有 2.x 时应返回第一个 2.x 给界面标暂不支持");
+                .expect("只有 3.x 时应返回第一个 3.x 给界面标暂不支持");
             assert!(
-                install.version.contains("2.6.0"),
-                "应返回第一个 2.x，实际 {}",
+                install.version.contains("3.1.0"),
+                "应返回第一个 3.x，实际 {}",
                 install.version
             );
             assert!(
@@ -2076,20 +2076,20 @@ mod tests {
             );
             assert!(
                 install.skipped_unsupported.is_none(),
-                "没有找到可用 1.x 时不应记录 skipped_unsupported"
+                "没有找到可用版本时不应记录 skipped_unsupported"
             );
         }
 
-        /// U77 第一部分：PATH 上先 1.x 后 2.x → 直接选中 1.x，不记录 skipped_unsupported。
+        /// U77：PATH 上先 1.x 后 3.x → 直接选中 1.x，不记录 skipped_unsupported。
         #[tokio::test]
-        async fn opencode_v1_before_v2_selects_v1_directly() {
-            let root = layout_root("u77-v1-then-v2");
+        async fn opencode_v1_before_v3_selects_v1_directly() {
+            let root = layout_root("u77-v1-then-v3");
             let v1_dir = root.join("v1-bin");
-            let v2_dir = root.join("v2-bin");
+            let v3_dir = root.join("v3-bin");
             versioned_cmd(&v1_dir, "opencode", "1.19.6");
-            versioned_cmd(&v2_dir, "opencode", "2.6.0");
+            versioned_cmd(&v3_dir, "opencode", "3.0.0");
 
-            let path_val = format!("{};{}", v1_dir.display(), v2_dir.display());
+            let path_val = format!("{};{}", v1_dir.display(), v3_dir.display());
             let vars = [
                 ("PATH", path_val),
                 (
@@ -2106,18 +2106,18 @@ mod tests {
             assert!(install.skipped_unsupported.is_none());
         }
 
-        /// U77 第一部分：手动指定 2.x 时不跳过、不回退到 PATH 上的 1.x；其他智能体（Claude 2.x）不受影响。
+        /// U77：手动指定 3.x 时不跳过、不回退到 PATH 上的可用版本；其他智能体（Claude 3.x）不受影响。
         #[tokio::test]
-        async fn manual_opencode_v2_is_not_skipped_and_other_agents_keep_v2() {
+        async fn manual_opencode_v3_is_not_skipped_and_other_agents_keep_higher_majors() {
             let root = layout_root("u77-manual-and-claude");
-            let v2_dir = root.join("v2-manual");
+            let v3_dir = root.join("v3-manual");
             let v1_dir = root.join("v1-path");
-            let v2_cmd = versioned_cmd(&v2_dir, "opencode", "2.6.0");
+            let v3_cmd = versioned_cmd(&v3_dir, "opencode", "3.0.0");
             versioned_cmd(&v1_dir, "opencode", "1.19.6");
-            versioned_cmd(&v2_dir, "claude", "2.1.300");
+            versioned_cmd(&v3_dir, "claude", "3.1.0");
 
             let vars = [
-                ("PATH", format!("{};{}", v2_dir.display(), v1_dir.display())),
+                ("PATH", format!("{};{}", v3_dir.display(), v1_dir.display())),
                 (
                     "LOCALAPPDATA",
                     root.join("AppData\\Local").display().to_string(),
@@ -2126,26 +2126,26 @@ mod tests {
             let env = EnvView::fake(&env_pairs(&vars), &[]);
             let data_dir = root.join("data");
 
-            // 手动指定 opencode 2.6.0：不跳过，直接返回 2.6.0。
+            // 手动指定 opencode 3.0.0：不跳过，直接返回 3.0.0。
             let manual = discover_with_env(
                 &OPENCODE,
-                Some(&v2_cmd.display().to_string()),
+                Some(&v3_cmd.display().to_string()),
                 &data_dir,
                 &env,
             )
             .await
             .expect("探测手动路径不该报错")
-            .expect("应返回手动指定的 2.6.0");
-            assert!(manual.version.contains("2.6.0"), "{}", manual.version);
+            .expect("应返回手动指定的 3.0.0");
+            assert!(manual.version.contains("3.0.0"), "{}", manual.version);
             assert!(!manual.auto);
             assert!(manual.skipped_unsupported.is_none());
 
-            // Claude Code 2.1.300：不受 opencode 规则影响，照常自动发现。
+            // Claude Code 3.1.0：不受 opencode 规则影响，照常自动发现。
             let claude = discover_with_env(&CLAUDE, None, &data_dir, &env)
                 .await
                 .expect("Claude 发现不该报错")
-                .expect("应发现 Claude 2.1.300");
-            assert!(claude.version.contains("2.1.300"), "{}", claude.version);
+                .expect("应发现 Claude 3.1.0");
+            assert!(claude.version.contains("3.1.0"), "{}", claude.version);
             assert!(claude.skipped_unsupported.is_none());
         }
 
@@ -2738,75 +2738,75 @@ mod unix_tests {
             assert_eq!(install.source, DiscoverySource::KnownLocation);
         }
 
-        /// PATH 上先 2.x 后 1.x 时跳过 2.x 选 1.x；只有 2.x 才回退 2.x；手动指定 2.x 不跳过。
+        /// PATH 上先 3.x 后 2.x 时跳过 3.x 选 2.x；只有 3.x 才回退 3.x；手动指定 3.x 不跳过。
         #[tokio::test]
-        async fn opencode_v2_on_path_is_skipped_when_v1_follows() {
-            let root = layout_root("skip-v2");
+        async fn opencode_v3_on_path_is_skipped_when_v2_follows() {
+            let root = layout_root("skip-v3");
+            let v3_dir = root.join("v3 bin");
             let v2_dir = root.join("v2 bin");
-            let v1_dir = root.join("v1 bin");
-            let v2_exe = versioned(&v2_dir, "opencode", "opencode 2.6.0");
-            versioned(&v1_dir, "opencode", "opencode 1.19.6");
+            let v3_exe = versioned(&v3_dir, "opencode", "opencode 3.0.0");
+            versioned(&v2_dir, "opencode", "opencode 2.6.0");
 
-            let path_v2_then_v1 = std::env::join_paths([&v2_dir, &v1_dir])
+            let path_v3_then_v2 = std::env::join_paths([&v3_dir, &v2_dir])
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
             let vars = [
-                ("PATH", path_v2_then_v1),
+                ("PATH", path_v3_then_v2),
                 ("HOME", root.join("home").display().to_string()),
             ];
             let env = EnvView::fake(&env_pairs(&vars), &[]);
             let install = discover_with_env(&OPENCODE, None, &root.join("data"), &env)
                 .await
                 .unwrap()
-                .expect("跳过 2.x 后应找到 1.x");
-            assert_eq!(install.version, "opencode 1.19.6");
-            let skipped = install.skipped_unsupported.expect("应记下跳过的 2.x");
-            assert_eq!(skipped.version, "opencode 2.6.0");
+                .expect("跳过 3.x 后应找到 2.x");
+            assert_eq!(install.version, "opencode 2.6.0");
+            let skipped = install.skipped_unsupported.expect("应记下跳过的 3.x");
+            assert_eq!(skipped.version, "opencode 3.0.0");
             assert_eq!(skipped.source, DiscoverySource::Path);
 
-            // 只有 2.x 时返回 2.x 且标记暂不支持。
-            let vars_only_v2 = [
-                ("PATH", v2_dir.display().to_string()),
+            // 只有 3.x 时返回 3.x 且标记暂不支持。
+            let vars_only_v3 = [
+                ("PATH", v3_dir.display().to_string()),
                 ("HOME", root.join("home").display().to_string()),
             ];
-            let env_only_v2 = EnvView::fake(&env_pairs(&vars_only_v2), &[]);
-            let only_v2 = discover_with_env(&OPENCODE, None, &root.join("data"), &env_only_v2)
+            let env_only_v3 = EnvView::fake(&env_pairs(&vars_only_v3), &[]);
+            let only_v3 = discover_with_env(&OPENCODE, None, &root.join("data"), &env_only_v3)
                 .await
                 .unwrap()
-                .expect("只有 2.x 时返回 2.x");
-            assert_eq!(only_v2.version, "opencode 2.6.0");
-            assert!(only_v2.skipped_unsupported.is_none());
-            assert!(super::super::opencode::unsupported_version_reason(&only_v2.version).is_some());
+                .expect("只有 3.x 时返回 3.x");
+            assert_eq!(only_v3.version, "opencode 3.0.0");
+            assert!(only_v3.skipped_unsupported.is_none());
+            assert!(super::super::opencode::unsupported_version_reason(&only_v3.version).is_some());
 
-            // 先 1.x 后 2.x 直接选 1.x，不记跳过。
-            let path_v1_then_v2 = std::env::join_paths([&v1_dir, &v2_dir])
+            // 先 2.x 后 3.x 直接选 2.x，不记跳过。
+            let path_v2_then_v3 = std::env::join_paths([&v2_dir, &v3_dir])
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            let vars_v1_first = [
-                ("PATH", path_v1_then_v2),
+            let vars_v2_first = [
+                ("PATH", path_v2_then_v3),
                 ("HOME", root.join("home").display().to_string()),
             ];
-            let env_v1_first = EnvView::fake(&env_pairs(&vars_v1_first), &[]);
-            let v1_first = discover_with_env(&OPENCODE, None, &root.join("data"), &env_v1_first)
+            let env_v2_first = EnvView::fake(&env_pairs(&vars_v2_first), &[]);
+            let v2_first = discover_with_env(&OPENCODE, None, &root.join("data"), &env_v2_first)
                 .await
                 .unwrap()
-                .expect("先 1.x 应选 1.x");
-            assert_eq!(v1_first.version, "opencode 1.19.6");
-            assert!(v1_first.skipped_unsupported.is_none());
+                .expect("先 2.x 应选 2.x");
+            assert_eq!(v2_first.version, "opencode 2.6.0");
+            assert!(v2_first.skipped_unsupported.is_none());
 
-            // 手动指定 2.x 不跳过。
+            // 手动指定 3.x 不跳过。
             let manual = discover_with_env(
                 &OPENCODE,
-                Some(&v2_exe.display().to_string()),
+                Some(&v3_exe.display().to_string()),
                 &root.join("data"),
                 &env,
             )
             .await
             .unwrap()
-            .expect("手动指定 2.x 应直接返回");
-            assert_eq!(manual.version, "opencode 2.6.0");
+            .expect("手动指定 3.x 应直接返回");
+            assert_eq!(manual.version, "opencode 3.0.0");
             assert_eq!(manual.source, DiscoverySource::Setting);
         }
 

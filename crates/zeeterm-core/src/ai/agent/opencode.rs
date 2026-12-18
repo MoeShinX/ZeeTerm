@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 
 use super::discovery::{self, AgentInstall};
 use super::lifecycle::{self, random_hex};
+use super::opencode_v2::{self, V2EventAction, V2TranslateState};
 use super::retry::{retry_limit_message, retry_limit_reached};
 use super::translate::{translate_event, TranslateState};
 use super::{AgentConversation, AgentError, AgentEvent, AgentModel, AgentModelCatalog};
@@ -52,7 +53,7 @@ pub fn default_config_home(workspace: &std::path::Path) -> PathBuf {
 }
 
 /// 普通 HTTP 调用的超时（SSE 流不设超时）。
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 空回复时给用户的提示。
 const EMPTY_RESPONSE_HINT: &str =
@@ -85,16 +86,24 @@ pub struct AgentRuntime {
 
 /// HTTP 连接信息（进程级）。
 #[derive(Clone)]
-struct Http {
-    base_url: String,
+pub(crate) struct Http {
+    pub(crate) base_url: String,
     /// Basic 鉴权的 header 值（`Basic xxx`）。
-    auth_header: String,
-    client: reqwest::Client,
-    directory: String,
+    pub(crate) auth_header: String,
+    pub(crate) client: reqwest::Client,
+    pub(crate) directory: String,
+}
+
+/// 协议大版本：1.x 走经典 `/session` / `/event` 协议，2.x 走 `/api/*` 协议与强校验。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtocolVersion {
+    V1,
+    V2,
 }
 
 /// 进程级共享状态。
 struct Shared {
+    protocol: ProtocolVersion,
     http: Http,
     child: Mutex<Option<tokio::process::Child>>,
     /// 按会话 id 索引的对话。
@@ -132,6 +141,7 @@ struct ConvInner {
     retired: bool,
     detached: bool,
     translate: TranslateState,
+    translate_v2: V2TranslateState,
     turn: TurnFlags,
     /// 回合序号（每次发消息加一）：延时收尾任务靠它确认还是同一个回合，别误伤下一回合。
     turn_seq: u64,
@@ -203,11 +213,16 @@ pub fn parse_major_version(version: &str) -> Option<u64> {
     discovery::parse_version(version).map(|(major, _, _)| major)
 }
 
-/// 判断这个 opencode 版本是否暂不支持（U77 第一部分：2.x 及以上直接拒绝启动，
-/// 1.x 正常走现有驱动，解析不出版本号不额外拦截）。
+/// 是否为 opencode 2.x 版本。
+pub fn is_v2_version(version: &str) -> bool {
+    parse_major_version(version) == Some(2)
+}
+
+/// 判断这个 opencode 版本是否暂不支持（U77 第二部分：支持 1.x 与 2.x，3.x 及以上拒绝启动；
+/// 解析不出版本号不额外拦截）。
 pub fn unsupported_version_reason(version: &str) -> Option<Reason> {
     let major = parse_major_version(version)?;
-    if major < 2 {
+    if major <= 2 {
         return None;
     }
     let trimmed = version.trim();
@@ -215,7 +230,7 @@ pub fn unsupported_version_reason(version: &str) -> Option<Reason> {
         Reason::new(
             reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR,
             format!(
-                "检测到 opencode {trimmed}，ZeeTerm 暂时只支持 opencode 1.x：请安装 1.19.x（npm i -g opencode-ai@1.19.6），opencode 2 的支持正在开发中"
+                "检测到 opencode {trimmed}，ZeeTerm 目前支持 opencode 1.x 和 2.x，暂不支持更高主版本"
             ),
         )
         .with("version", trimmed),
@@ -255,8 +270,13 @@ impl AgentRuntime {
         let port = free_port().map_err(AgentError::StartFailed)?;
         let password = random_hex(16);
         let directory = options.workspace.to_string_lossy().into_owned();
+        let protocol = if is_v2_version(&options.install.version) {
+            ProtocolVersion::V2
+        } else {
+            ProtocolVersion::V1
+        };
 
-        let spawned = spawn_serve(&options, port, &password).await?;
+        let spawned = spawn_serve(&options, port, &password, protocol).await?;
         let Spawned {
             mut child,
             stdout: mut stdout_lines,
@@ -294,24 +314,33 @@ impl AgentRuntime {
             directory,
         };
 
-        // 拉一遍工具 id，生成每回合的禁用表（本机工具和用户自己的 MCP 全禁，只留
-        // zeeterm 的）。拉不到就拒绝启动（K05）：原来退回内置工具名列表，那份名单只认得
-        // 开发时知道的工具，新版本多出来的本机工具会被放行——这是失败放宽。
-        let tool_gate = match fetch_tool_gate_with_retry(&http).await {
-            Some(gate) => gate,
-            None => {
-                let _ = kill_process_tree(&mut child).await;
-                return Err(AgentError::StartFailed(
-                    Reason::new(
-                        reason_keys::AGENT_OPENCODE_TOOL_GATE_UNAVAILABLE,
-                        TOOL_GATE_UNAVAILABLE,
-                    )
-                    .with("agent", "opencode"),
-                ));
+        // v1：拉工具 id 列表拼禁用表；v2：执行 4 项安全校验（/api/mcp、/api/agent、/api/plugin +
+        // /api/permission/saved、探针会话 context/usage），任一项失败即终止进程拒绝启动。
+        let tool_gate = match protocol {
+            ProtocolVersion::V1 => match fetch_tool_gate_with_retry(&http).await {
+                Some(gate) => gate,
+                None => {
+                    let _ = kill_process_tree(&mut child).await;
+                    return Err(AgentError::StartFailed(
+                        Reason::new(
+                            reason_keys::AGENT_OPENCODE_TOOL_GATE_UNAVAILABLE,
+                            TOOL_GATE_UNAVAILABLE,
+                        )
+                        .with("agent", "opencode"),
+                    ));
+                }
+            },
+            ProtocolVersion::V2 => {
+                if let Err(reason) = opencode_v2::verify_startup(&http).await {
+                    let _ = kill_process_tree(&mut child).await;
+                    return Err(AgentError::StartFailed(reason));
+                }
+                Vec::new()
             }
         };
 
         let shared = Arc::new(Shared {
+            protocol,
             http,
             child: Mutex::new(Some(child)),
             conversations: Mutex::new(HashMap::new()),
@@ -397,18 +426,53 @@ impl AgentRuntime {
                     .with("agent", "opencode"),
             ));
         }
-        let resumed = match resume.filter(|id| !id.trim().is_empty()) {
-            Some(id) if session_exists(&self.shared.http, id).await => Some(id.to_string()),
-            Some(_) => {
-                tracing::info!("opencode 里找不到历史会话，改用新会话");
-                None
+        let (session_id, was_resumed) = match self.shared.protocol {
+            ProtocolVersion::V1 => {
+                let resumed = match resume.filter(|id| !id.trim().is_empty()) {
+                    Some(id) if session_exists(&self.shared.http, id).await => Some(id.to_string()),
+                    Some(_) => {
+                        tracing::info!("opencode 里找不到历史会话，改用新会话");
+                        None
+                    }
+                    None => None,
+                };
+                let was_resumed = resumed.is_some();
+                let session_id = match resumed {
+                    Some(id) => id,
+                    None => create_session(&self.shared.http).await?,
+                };
+                (session_id, was_resumed)
             }
-            None => None,
-        };
-        let was_resumed = resumed.is_some();
-        let session_id = match resumed {
-            Some(id) => id,
-            None => create_session(&self.shared.http).await?,
+            ProtocolVersion::V2 => {
+                let resumed = match resume.filter(|id| !id.trim().is_empty()) {
+                    Some(id) if opencode_v2::session_exists(&self.shared.http, id).await => {
+                        Some(id.to_string())
+                    }
+                    Some(_) => {
+                        tracing::info!("opencode 2 里找不到历史会话，改用新会话");
+                        None
+                    }
+                    None => None,
+                };
+                let was_resumed = resumed.is_some();
+                let session_id = match resumed {
+                    Some(id) => {
+                        opencode_v2::harden_resumed_session(&self.shared.http, &id).await?;
+                        id
+                    }
+                    None => opencode_v2::create_session(&self.shared.http).await?,
+                };
+                opencode_v2::put_capability_instruction(
+                    &self.shared.http,
+                    &session_id,
+                    &capability,
+                )
+                .await?;
+                opencode_v2::verify_session_tools(&self.shared.http, &session_id)
+                    .await
+                    .map_err(AgentError::StartFailed)?;
+                (session_id, was_resumed)
+            }
         };
         let entry = Arc::new(Conversation {
             events,
@@ -420,6 +484,7 @@ impl AgentRuntime {
                 retired: false,
                 detached: false,
                 translate: TranslateState::default(),
+                translate_v2: V2TranslateState::default(),
                 turn: TurnFlags::default(),
                 turn_seq: 0,
             }),
@@ -570,6 +635,9 @@ impl OpenCodeConversation {
         model: Option<&str>,
         retired: bool,
     ) -> Result<(), AgentError> {
+        if self.runtime.shared.protocol == ProtocolVersion::V2 {
+            return self.send_turn_v2(text, model, retired).await;
+        }
         let shared = &self.runtime.shared;
 
         // 系统提示里带上能力密钥：模型每次调 zeeterm 工具都要把它作为 capability 参数。
@@ -700,6 +768,112 @@ impl OpenCodeConversation {
             )),
         }
     }
+
+    async fn send_turn_v2(
+        &self,
+        text: &str,
+        model: Option<&str>,
+        retired: bool,
+    ) -> Result<(), AgentError> {
+        let shared = &self.runtime.shared;
+
+        let parsed_model = if let Some(model_ref) = model {
+            if needs_variant_lookup(model_ref, shared.variants_loaded.load(Ordering::SeqCst)) {
+                if let Err(err) = fetch_models(shared).await {
+                    tracing::debug!(%err, "发消息前取模型目录失败");
+                }
+            }
+            let parsed = {
+                let variants = shared
+                    .variants
+                    .lock()
+                    .map(|m| m.clone())
+                    .unwrap_or_default();
+                split_model_ref(model_ref, &variants)
+            };
+            let resolved = parsed.ok_or_else(|| {
+                AgentError::Other(
+                    Reason::new(
+                        reason_keys::AGENT_INVALID_MODEL_ID,
+                        format!("模型 id 格式不对：{model_ref}（要 provider/model）"),
+                    )
+                    .with("model", model_ref),
+                )
+            })?;
+            Some(resolved)
+        } else {
+            None
+        };
+
+        if retired {
+            let session_id = opencode_v2::create_session(&shared.http).await?;
+            let mut inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.detached || shared.closed.load(Ordering::SeqCst) {
+                return Err(AgentError::Transport(Reason::new(
+                    reason_keys::AGENT_CONVERSATION_ENDED,
+                    "这个对话已经结束",
+                )));
+            }
+            if inner.turn.aborted {
+                return Err(AgentError::Transport(Reason::new(
+                    reason_keys::AGENT_STOPPED,
+                    "已停止",
+                )));
+            }
+            let mut map = shared
+                .conversations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, entry| !Arc::ptr_eq(entry, &self.entry));
+            inner.session_id = session_id.clone();
+            inner.translate_v2 = V2TranslateState::default();
+            inner.retired = false;
+            if let Some(scope) = &inner.tool_scope {
+                let capability = scope.agent_capability();
+                inner.history_secrets.push(capability.value().to_owned());
+                inner.tool_capability = Some(capability);
+            }
+            map.insert(session_id, Arc::clone(&self.entry));
+            self.entry.emit(AgentEvent::ResumeFailed);
+        }
+
+        let (session_id, capability) = {
+            let inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let cap = match (&inner.tool_scope, &inner.tool_capability) {
+                (_, Some(capability)) => capability.value().to_string(),
+                (None, None) => self.capability.clone(),
+                (Some(_), None) => {
+                    return Err(AgentError::Other(Reason::new(
+                        reason_keys::AGENT_SCOPE_REVOKED,
+                        "旧会话的工具授权已撤销，请重新发送",
+                    )))
+                }
+            };
+            (inner.session_id.clone(), cap)
+        };
+
+        // 刷新本会话能力密钥指令。
+        opencode_v2::put_capability_instruction(&shared.http, &session_id, &capability).await?;
+
+        // 先切换模型，再做 context/usage 工具核对（确保切换模型不会引入非白名单工具）。
+        if let Some((provider, model_id, variant)) = parsed_model {
+            opencode_v2::set_session_model(
+                &shared.http,
+                &session_id,
+                &provider,
+                &model_id,
+                variant.as_deref(),
+            )
+            .await?;
+        }
+
+        // 每回合发消息前强制校验实际工具列表；失败（404 / 结构变化 / 非白名单工具）直接拒绝发送。
+        opencode_v2::verify_session_tools(&shared.http, &session_id)
+            .await
+            .map_err(AgentError::Transport)?;
+
+        opencode_v2::post_prompt(&shared.http, &session_id, text).await
+    }
 }
 
 impl AgentConversation for OpenCodeConversation {
@@ -747,7 +921,12 @@ impl AgentConversation for OpenCodeConversation {
                 inner.turn.aborted = true;
                 inner.session_id.clone()
             };
-            post_abort(&self.runtime.shared.http, &session_id).await
+            match self.runtime.shared.protocol {
+                ProtocolVersion::V1 => post_abort(&self.runtime.shared.http, &session_id).await,
+                ProtocolVersion::V2 => {
+                    opencode_v2::post_interrupt(&self.runtime.shared.http, &session_id).await
+                }
+            }
         })
     }
 
@@ -818,6 +997,7 @@ async fn spawn_serve(
     options: &StartOptions,
     port: u16,
     password: &str,
+    protocol: ProtocolVersion,
 ) -> Result<Spawned, AgentError> {
     let mut cmd = discovery::build_command(PathBuf::from(&options.install.path).as_path());
     cmd.arg("serve")
@@ -836,8 +1016,18 @@ async fn spawn_serve(
         cmd.env_remove(name);
     }
     cmd.env("XDG_CONFIG_HOME", &options.config_home)
-        .env("OPENCODE_CONFIG_CONTENT", &options.config_content)
-        .env("OPENCODE_SERVER_PASSWORD", password);
+        .env("OPENCODE_CONFIG_CONTENT", &options.config_content);
+    match protocol {
+        ProtocolVersion::V1 => {
+            cmd.env("OPENCODE_SERVER_PASSWORD", password);
+        }
+        ProtocolVersion::V2 => {
+            cmd.env("OPENCODE_PASSWORD", password)
+                .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+                .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+                .env("OPENCODE_DISABLE_FILEWATCHER", "1");
+        }
+    }
     discovery::hide_console(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -1141,8 +1331,16 @@ async fn session_exists(http: &Http, id: &str) -> bool {
         .is_ok_and(|body| body["id"].as_str() == Some(id))
 }
 
-/// 查可用模型（`GET /config/providers`），顺带把默认模型带上（`GET /config`）。
+/// 查可用模型：v1 走 `/config/providers` + `/config`，v2 走 `/api/provider` + `/api/model` + `/api/model/default`。
 async fn fetch_models(shared: &Shared) -> Result<AgentModelCatalog, AgentError> {
+    if shared.protocol == ProtocolVersion::V2 {
+        let (catalog, variants) = opencode_v2::fetch_models(&shared.http).await?;
+        if let Ok(mut map) = shared.variants.lock() {
+            *map = variants;
+        }
+        shared.variants_loaded.store(true, Ordering::SeqCst);
+        return Ok(catalog);
+    }
     let http = &shared.http;
     let resp = http
         .client
@@ -1357,7 +1555,7 @@ pub fn split_model_ref(
 
 /// 拼模型显示名；模型名里已经带服务商名时不要再拼一次
 /// （否则会出现 "DeepSeek DeepSeek V4.1 Flash" 这种重复）。
-fn display_model_name(provider_name: &str, model_name: &str) -> String {
+pub(crate) fn display_model_name(provider_name: &str, model_name: &str) -> String {
     let provider = provider_name.trim();
     let model = model_name.trim();
     if provider.is_empty() || model.is_empty() {
@@ -1485,11 +1683,18 @@ async fn read_event_stream(
     shared: &Shared,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let resp = shared
-        .http
-        .client
-        .get(format!("{}/event", shared.http.base_url))
-        .query(&[("directory", shared.http.directory.as_str())])
+    let req = match shared.protocol {
+        ProtocolVersion::V1 => shared
+            .http
+            .client
+            .get(format!("{}/event", shared.http.base_url))
+            .query(&[("directory", shared.http.directory.as_str())]),
+        ProtocolVersion::V2 => shared
+            .http
+            .client
+            .get(format!("{}/api/event", shared.http.base_url)),
+    };
+    let resp = req
         .header("Authorization", &shared.http.auth_header)
         .send()
         .await
@@ -1613,7 +1818,11 @@ fn frame_data(frame: &[u8]) -> Option<String> {
 
 /// 把一条事件按会话 id 分发给对应的对话（没有会话 id 或没登记就丢掉）。
 fn handle_event(shared: &Shared, event: &Value) {
-    let Some(session_id) = event_session_id(event) else {
+    let session_id = match shared.protocol {
+        ProtocolVersion::V1 => event_session_id(event),
+        ProtocolVersion::V2 => opencode_v2::v2_event_session_id(event),
+    };
+    let Some(session_id) = session_id else {
         return;
     };
     let Some(conv) = shared.conversation(session_id) else {
@@ -1628,8 +1837,37 @@ fn handle_event(shared: &Shared, event: &Value) {
     if inner.retired || inner.detached || inner.session_id != session_id {
         return;
     }
+    let translated = match shared.protocol {
+        ProtocolVersion::V1 => translate_event(event, &mut inner.translate),
+        ProtocolVersion::V2 => {
+            match opencode_v2::translate_v2_event(event, &mut inner.translate_v2) {
+                V2EventAction::Events(evs) => evs,
+                V2EventAction::SecurityBlock {
+                    detail,
+                    reject_request_id,
+                } => {
+                    inner.turn.aborted = true;
+                    let msg = opencode_v2::security_blocked_reason(detail)
+                        .zh()
+                        .to_string();
+                    inner.turn.retry_stop = Some(msg);
+                    if let Some(capability) = inner.tool_capability.take() {
+                        capability.revoke();
+                    }
+                    stop_after_security_block(
+                        shared,
+                        session_id,
+                        &conv,
+                        &mut inner,
+                        reject_request_id,
+                    );
+                    return;
+                }
+            }
+        }
+    };
     let mut retry_stop_now = false;
-    for out in translate_event(event, &mut inner.translate) {
+    for out in translated {
         let mut emit = true;
         match &out {
             AgentEvent::TextDelta { .. } | AgentEvent::ToolStart { .. } => {
@@ -1708,12 +1946,17 @@ fn stop_after_retry_limit(
     inner: &mut ConvInner,
 ) {
     let http = shared.http.clone();
+    let protocol = shared.protocol;
     let session_id = session_id.to_string();
     let conv = Arc::clone(conv);
     let seq = inner.turn_seq;
     // 中止请求单独发，不占宽限期：它慢或失败都不影响下面的兜底收尾。
     let abort = async move {
-        if let Err(err) = post_abort(&http, &session_id).await {
+        let res = match protocol {
+            ProtocolVersion::V1 => post_abort(&http, &session_id).await,
+            ProtocolVersion::V2 => opencode_v2::post_interrupt(&http, &session_id).await,
+        };
+        if let Err(err) = res {
             tracing::warn!(error = %err, "重试超限后中止回合失败");
         }
     };
@@ -1723,6 +1966,45 @@ fn stop_after_retry_limit(
             return;
         };
         // 还是同一个回合、且还没收尾，才由我们收尾。
+        if inner.turn_seq == seq && end_turn(&fallback_conv, &mut inner) {
+            fallback_conv.emit(AgentEvent::TurnEnd);
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        if end_turn(&conv, inner) {
+            conv.emit(AgentEvent::TurnEnd);
+        }
+        return;
+    }
+    lifecycle::stop_after_retry_limit(abort, fallback);
+}
+
+/// 运行期安全拦截（`permission.asked` 或非白名单工具）：
+/// 立即回 `reject`（若有 requestID）、发 `POST /api/session/{id}/interrupt` 中止，并确保本回合带安全提示收尾。
+fn stop_after_security_block(
+    shared: &Shared,
+    session_id: &str,
+    conv: &Arc<Conversation>,
+    inner: &mut ConvInner,
+    reject_request_id: Option<String>,
+) {
+    let http = shared.http.clone();
+    let session_id = session_id.to_string();
+    let conv = Arc::clone(conv);
+    let seq = inner.turn_seq;
+    let abort = async move {
+        if let Some(req_id) = reject_request_id {
+            opencode_v2::reply_permission_reject(&http, &session_id, &req_id).await;
+        }
+        if let Err(err) = opencode_v2::post_interrupt(&http, &session_id).await {
+            tracing::warn!(error = %err, "安全拦截后中止回合失败");
+        }
+    };
+    let fallback_conv = Arc::clone(&conv);
+    let fallback = async move {
+        let Ok(mut inner) = fallback_conv.inner.lock() else {
+            return;
+        };
         if inner.turn_seq == seq && end_turn(&fallback_conv, &mut inner) {
             fallback_conv.emit(AgentEvent::TurnEnd);
         }
@@ -2396,6 +2678,7 @@ pub(crate) mod tests {
     fn fake_shared() -> (Arc<Shared>, mpsc::UnboundedReceiver<AgentEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            protocol: ProtocolVersion::V1,
             http: Http {
                 base_url: "http://127.0.0.1:1".into(),
                 auth_header: "Basic x".into(),
@@ -2422,6 +2705,7 @@ pub(crate) mod tests {
                     retired: false,
                     detached: false,
                     translate: TranslateState::default(),
+                    translate_v2: V2TranslateState::default(),
                     turn: TurnFlags::default(),
                     turn_seq: 0,
                 }),
@@ -3117,15 +3401,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn opencode_major_version_check_blocks_v2_and_allows_v1_or_unknown() {
-        // 1.x 与 0.x：照旧允许。
+    fn opencode_major_version_check_allows_v1_and_v2_and_blocks_v3() {
+        // 0.x、1.x、2.x 及解析不出来的版本串：均允许。
         for ok in [
             "1.19.6",
             "opencode 1.19.6",
             "v1.20.0",
             "1.17.3",
             "0.9.1",
-            // 解析不出来的版本串：不额外拦截。
+            "2.0.0",
+            "2.6.0",
+            "opencode 2.6.0",
+            "2.1.0-beta.1",
             "",
             "dev",
             "opencode nightly",
@@ -3135,16 +3422,20 @@ pub(crate) mod tests {
                 "不应拦截版本 {ok:?}"
             );
         }
+        assert!(is_v2_version("2.6.0"));
+        assert!(is_v2_version("opencode 2.0.0"));
+        assert!(!is_v2_version("1.19.6"));
+        assert!(!is_v2_version("3.0.0"));
 
-        // 2.x 及以上：拒绝启动并带上原版本文本和 1.19.6 指引。
-        for blocked in ["2.0.0", "2.6.0", "opencode 2.6.0", "2.1.0-beta.1", "3.0.0"] {
+        // 3.x 及以上：拒绝启动并带上原版本文本。
+        for blocked in ["3.0.0", "opencode 3.1.2", "4.0.0-alpha.1"] {
             let reason =
                 unsupported_version_reason(blocked).unwrap_or_else(|| panic!("应拦截 {blocked:?}"));
             assert_eq!(reason.key(), reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR);
             assert!(
                 reason.zh().contains(blocked.trim())
-                    && reason.zh().contains("1.19.6")
-                    && reason.zh().contains("opencode 2"),
+                    && reason.zh().contains("1.x")
+                    && reason.zh().contains("2.x"),
                 "{}",
                 reason.zh()
             );
@@ -3152,7 +3443,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_start_refuses_opencode_v2_before_spawning() {
+    async fn runtime_start_refuses_opencode_v3_before_spawning() {
         let dir = tempfile::tempdir().expect("tempdir");
         let options = StartOptions {
             install: discovery::AgentInstall {
@@ -3161,7 +3452,7 @@ pub(crate) mod tests {
                     .join("nonexistent-opencode")
                     .display()
                     .to_string(),
-                version: "2.6.0".to_owned(),
+                version: "3.0.0".to_owned(),
                 source: discovery::DiscoverySource::Path,
                 needs_shell: false,
                 auto: true,
@@ -3175,7 +3466,7 @@ pub(crate) mod tests {
             startup_timeout: Duration::from_secs(5),
         };
         let err = match AgentRuntime::start(options, Duration::from_secs(60)).await {
-            Ok(_) => panic!("2.6.0 必须在启动前被拒绝"),
+            Ok(_) => panic!("3.0.0 必须在启动前被拒绝"),
             Err(err) => err,
         };
         let AgentError::StartFailed(reason) = err else {
@@ -3186,5 +3477,241 @@ pub(crate) mod tests {
             !dir.path().join("ws").exists(),
             "版本被拒绝时不应提前建目录或起进程"
         );
+    }
+
+    /// 构造带假 HTTP 地址的 v2 运行时与对话句柄（不真起进程），用于测试每回合核对与 SSE 拦截。
+    fn fake_v2_conversation(
+        base_url: String,
+    ) -> (
+        Arc<AgentRuntime>,
+        Arc<OpenCodeConversation>,
+        mpsc::UnboundedReceiver<AgentEvent>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            protocol: ProtocolVersion::V2,
+            http: Http {
+                base_url,
+                auth_header: "Basic b3BlbmNvZGU6dGVzdA==".into(),
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                directory: ".".into(),
+            },
+            child: Mutex::new(None),
+            conversations: Mutex::new(HashMap::new()),
+            tool_gate: Vec::new(),
+            last_activity: Mutex::new(Instant::now()),
+            closed: AtomicBool::new(false),
+            variants: Mutex::new(HashMap::new()),
+            variants_loaded: AtomicBool::new(true),
+        });
+        let entry = Arc::new(Conversation {
+            events: tx,
+            inner: Mutex::new(ConvInner {
+                tool_scope: None,
+                tool_capability: None,
+                history_secrets: Vec::new(),
+                session_id: "ses_v2".into(),
+                retired: false,
+                detached: false,
+                translate: TranslateState::default(),
+                translate_v2: V2TranslateState::default(),
+                turn: TurnFlags::default(),
+                turn_seq: 0,
+            }),
+            busy: AtomicBool::new(false),
+        });
+        shared
+            .conversations
+            .lock()
+            .unwrap()
+            .insert("ses_v2".into(), Arc::clone(&entry));
+        let runtime = Arc::new(AgentRuntime {
+            shared,
+            sse_task: Mutex::new(None),
+            shutdown_tx,
+            idle_task: Mutex::new(None),
+        });
+        let conv = Arc::new(OpenCodeConversation {
+            runtime: Arc::clone(&runtime),
+            session_id: "ses_v2".into(),
+            capability: "cap-test".into(),
+            entry,
+        });
+        (runtime, conv, rx)
+    }
+
+    /// 每回合发消息前 context/usage 失败路径：④ 多 shell、⑤ 404、⑥ 结构变更，
+    /// 均拒绝发送且绝不触达 POST /api/session/{id}/prompt。
+    #[tokio::test]
+    async fn v2_send_refuses_without_posting_prompt_when_context_usage_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "extra shell tool",
+                "200 OK",
+                r#"{"data":{"prompt":{"system":[],"tools":[{"label":"zeeterm_list_targets"},{"label":"shell"}]}}}"#,
+                reason_keys::AGENT_OPENCODE_V2_UNSAFE_TOOLS,
+            ),
+            (
+                "context/usage 404",
+                "404 Not Found",
+                r#"{"error":"not found"}"#,
+                reason_keys::AGENT_OPENCODE_V2_TOOL_VERIFY_FAILED,
+            ),
+            (
+                "schema changed",
+                "200 OK",
+                r#"{"data":{"unexpected_schema":true}}"#,
+                reason_keys::AGENT_OPENCODE_V2_TOOL_VERIFY_FAILED,
+            ),
+        ];
+
+        for (label, usage_status, usage_body, want_key) in cases {
+            let prompt_hits = Arc::new(AtomicUsize::new(0));
+            let prompt_hits_srv = Arc::clone(&prompt_hits);
+            let usage_status = *usage_status;
+            let usage_body = (*usage_body).to_string();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let hits = Arc::clone(&prompt_hits_srv);
+                    let usage_body = usage_body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("/");
+                        let (status, body) = if path.contains("/prompt") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", "{}".to_string())
+                        } else if path.contains("/context/usage") {
+                            (usage_status, usage_body)
+                        } else {
+                            ("200 OK", "{}".to_string())
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    });
+                }
+            });
+
+            let (_runtime, conv, _rx) = fake_v2_conversation(format!("http://{addr}"));
+            let err = conv
+                .send("hello", None)
+                .await
+                .expect_err(&format!("{label}: 必须拒绝发送"));
+            let AgentError::Transport(reason) = err else {
+                panic!("{label}: 预期 Transport 错误，收到 {err:?}");
+            };
+            assert_eq!(reason.key(), *want_key, "{label}");
+            assert_eq!(
+                prompt_hits.load(Ordering::SeqCst),
+                0,
+                "{label}: 核对失败时绝不能发出 /prompt"
+            );
+            assert!(!conv.is_busy(), "{label}: 失败后不能卡在 busy");
+        }
+    }
+
+    /// 运行期 SSE 兜底：收到 permission.asked 时必须回 reject、发 interrupt、给出安全拦截提示并收尾。
+    #[tokio::test]
+    async fn v2_sse_permission_asked_replies_reject_and_interrupts_with_security_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let reject_hits = Arc::new(AtomicUsize::new(0));
+        let interrupt_hits = Arc::new(AtomicUsize::new(0));
+        let reject_srv = Arc::clone(&reject_hits);
+        let interrupt_srv = Arc::clone(&interrupt_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rej = Arc::clone(&reject_srv);
+                let intr = Arc::clone(&interrupt_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    if path.contains("/permission/perm_99/reply") && req.contains("\"reject\"") {
+                        rej.fetch_add(1, Ordering::SeqCst);
+                    } else if path.contains("/interrupt") {
+                        intr.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let (runtime, conv, mut rx) = fake_v2_conversation(format!("http://{addr}"));
+        conv.entry.busy.store(true, Ordering::SeqCst);
+
+        handle_event(
+            &runtime.shared,
+            &json!({
+                "type": "permission.asked",
+                "data": {
+                    "id": "perm_99",
+                    "sessionID": "ses_v2",
+                    "action": "shell",
+                    "resources": ["whoami"]
+                }
+            }),
+        );
+
+        // 等待异步 reject + interrupt 发出（最多 2 秒）。
+        for _ in 0..40 {
+            if reject_hits.load(Ordering::SeqCst) > 0 && interrupt_hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(reject_hits.load(Ordering::SeqCst), 1, "必须回复 reject");
+        assert_eq!(
+            interrupt_hits.load(Ordering::SeqCst),
+            1,
+            "必须发送 interrupt 中止回合"
+        );
+
+        // 模拟服务端中止后发出 session.execution.interrupted，触发收尾。
+        handle_event(
+            &runtime.shared,
+            &json!({
+                "type": "session.execution.interrupted",
+                "data": { "sessionID": "ses_v2", "reason": "user" }
+            }),
+        );
+
+        // 即使被封存的会话，兜底定时收尾也会发出安全拦截错误 + TurnEnd。
+        let mut saw_security_err = false;
+        let mut saw_turn_end = false;
+        let deadline = tokio::time::Instant::now() + RETRY_STOP_GRACE + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && (!saw_security_err || !saw_turn_end) {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(AgentEvent::Error { message })) => {
+                    assert!(message.contains("安全拦截"), "{message}");
+                    saw_security_err = true;
+                }
+                Ok(Some(AgentEvent::TurnEnd)) => {
+                    saw_turn_end = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_security_err, "必须向用户展示安全拦截提示");
+        assert!(saw_turn_end, "必须正常收尾回合");
     }
 }

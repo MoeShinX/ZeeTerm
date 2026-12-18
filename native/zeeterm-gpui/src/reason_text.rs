@@ -950,10 +950,34 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "agent.exited_early" => "{agent} exited before reporting ready",
         "agent.read_stdout_failed" => "failed to read stdout from {agent}: {err}",
         "agent.opencode_unsupported_major" => {
-            "Detected opencode {version}, but ZeeTerm currently only supports opencode 1.x: please install 1.19.x (npm i -g opencode-ai@1.19.6); opencode 2 support is in progress"
+            "Detected opencode {version}, but ZeeTerm currently supports opencode 1.x and 2.x only; newer major versions are not yet supported"
         }
         "agent.opencode_tool_gate_unavailable" => {
             "could not fetch the tool list from opencode (/experimental/tool/ids), so local tool restrictions cannot be confirmed and startup was stopped. This usually means the opencode version changed its API; try a verified version (1.19.x) or report this issue"
+        }
+        "agent.opencode_v2_mcp_verify_failed" => {
+            "Could not verify opencode's MCP server status ({detail}); startup was refused to protect the local machine"
+        }
+        "agent.opencode_v2_unsafe_mcp" => {
+            "Detected non-ZeeTerm MCP server(s) in opencode ({names}); startup was refused to protect the local machine"
+        }
+        "agent.opencode_v2_agent_verify_failed" => {
+            "Could not verify opencode's restricted agent permissions ({detail}); startup was refused to protect the local machine"
+        }
+        "agent.opencode_v2_unsafe_plugin" => {
+            "Detected external plugin(s) in opencode ({names}); startup was refused to protect the local machine"
+        }
+        "agent.opencode_v2_saved_permissions" => {
+            "Detected {count} saved permission rule(s) in opencode; startup was refused to protect the local machine"
+        }
+        "agent.opencode_v2_tool_verify_failed" => {
+            "Could not verify opencode's effective tool list (verification endpoint unavailable or schema changed: {detail}); refused to avoid exposing local tools"
+        }
+        "agent.opencode_v2_unsafe_tools" => {
+            "Detected non-ZeeTerm tool(s) exposed by opencode ({tools}); refused to protect the local machine"
+        }
+        "agent.opencode_v2_security_blocked" => {
+            "Security block: opencode triggered an unauthorized permission request or non-ZeeTerm tool call ({detail}); rejected and aborted this turn"
         }
         "agent.session_create_failed" => "failed to create {agent} session: {err}",
         "agent.session_create_http" => "failed to create {agent} session: HTTP {status}",
@@ -1209,4 +1233,65 @@ fn io_reason_en(value: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod opencode_v2_tests {
+    use super::*;
+    use zeeterm_core::error::reason_keys;
+
+    #[test]
+    fn opencode_v2_security_reason_keys_have_complete_english_translations() {
+        let cases: &[(&str, &[(&'static str, &str)])] = &[
+            (
+                reason_keys::AGENT_OPENCODE_UNSUPPORTED_MAJOR,
+                &[("version", "3.0.0")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_MCP_VERIFY_FAILED,
+                &[("detail", "HTTP 500")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_UNSAFE_MCP,
+                &[("names", "evil_mcp")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_AGENT_VERIFY_FAILED,
+                &[("detail", "missing * -> deny")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_UNSAFE_PLUGIN,
+                &[("names", "rogue_plugin")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_SAVED_PERMISSIONS,
+                &[("count", "2")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_TOOL_VERIFY_FAILED,
+                &[("detail", "HTTP 404")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_UNSAFE_TOOLS,
+                &[("tools", "shell")],
+            ),
+            (
+                reason_keys::AGENT_OPENCODE_V2_SECURITY_BLOCKED,
+                &[("detail", "permission.asked:shell")],
+            ),
+        ];
+
+        for (key, raw_params) in cases {
+            let params: Vec<(&'static str, String)> = raw_params
+                .iter()
+                .map(|(k, v)| (*k, (*v).to_owned()))
+                .collect();
+            let text = sentence(key, &params).unwrap_or_else(|| panic!("缺少英文模板：{key}"));
+            assert!(!text.is_empty(), "{key} 英文为空");
+            assert!(
+                !text.contains('{') && !text.contains('}'),
+                "{key} 英文里残留占位符：{text}"
+            );
+        }
+    }
 }

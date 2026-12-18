@@ -921,8 +921,14 @@ mod tests {
                 Availability::Ready,
             ),
             (
-                // opencode 2.x：检测出后标为暂不支持，拦截启动。
+                // opencode 2.x：第二部分已支持，状态应为就绪。
                 Scripted::new(Ok(Some(install("opencode 2.6.0", false))), None, None),
+                AgentKind::OpenCode,
+                Availability::Ready,
+            ),
+            (
+                // opencode 3.x：检测出后标为暂不支持，拦截启动。
+                Scripted::new(Ok(Some(install("opencode 3.0.0", false))), None, None),
                 AgentKind::OpenCode,
                 Availability::Unsupported,
             ),
@@ -1272,17 +1278,19 @@ mod tests {
             "版本过低只提示"
         );
         let unsupported = AgentStatus {
-            install: InstallState::Found(install("opencode 2.6.0", false)),
+            install: InstallState::Found(install("opencode 3.0.0", false)),
             login: None,
             guard: None,
             unsupported: zeeterm_core::ai::agent::opencode::unsupported_version_reason(
-                "opencode 2.6.0",
+                "opencode 3.0.0",
             ),
         };
         let unsupported_text =
-            blocked_reason(AgentKind::OpenCode, &unsupported).expect("2.x 应拦下并给明确提示");
+            blocked_reason(AgentKind::OpenCode, &unsupported).expect("3.x 应拦下并给明确提示");
         assert!(
-            unsupported_text.contains("2.6.0") && unsupported_text.contains("1.19.6"),
+            unsupported_text.contains("3.0.0")
+                && unsupported_text.contains("1.x")
+                && unsupported_text.contains("2.x"),
             "{unsupported_text}"
         );
         let checking = AgentStatus::checking();
