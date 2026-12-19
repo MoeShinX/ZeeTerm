@@ -377,10 +377,7 @@ impl AppSettings {
         // 界面语言要在开窗口之前定下来。没选过（全新安装、老设置文件里没有这个字段）时
         // `UiSettings::default` 给的就是"跟随系统"，只有在设置里明确选过中文 / 英文才固定。
         let pref = settings.language_pref();
-        crate::i18n::set(
-            pref.resolve(zeeterm_platform_windows::locale::system_is_chinese()),
-            cx,
-        );
+        crate::i18n::set(pref.resolve(crate::i18n::system_lang()), cx);
         // 界面字号同样要在开窗口、写主题之前定下来：主题的 rem 基准（`Theme.font_size`）取它。
         crate::typography::set_ui_text_size(settings.ui_text_size);
         crate::app_theme::init_mode(dark, cx);

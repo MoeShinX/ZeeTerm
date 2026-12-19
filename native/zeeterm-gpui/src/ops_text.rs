@@ -165,6 +165,7 @@ fn fill(lang: Lang, msg: OpsMsg, params: &[(&str, &str)]) -> String {
     let mut text = match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     }
     .to_owned();
     for (name, value) in params {
@@ -238,6 +239,7 @@ fn protection_in(lang: Lang, why: Protection) -> &'static str {
     match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     }
 }
 
@@ -253,6 +255,7 @@ fn disconnect_block_in(lang: Lang, block: DisconnectBlock) -> &'static str {
     match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     }
 }
 

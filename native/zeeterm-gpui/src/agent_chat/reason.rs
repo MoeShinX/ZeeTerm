@@ -92,6 +92,7 @@ fn pick(lang: Lang, key: ReasonMsg) -> &'static str {
     match lang {
         Lang::Zh => key.zh(),
         Lang::En => key.en(),
+        Lang::Id => key.id(),
     }
 }
 
@@ -136,6 +137,10 @@ pub(super) fn reason_text_in(lang: Lang, reason: &ApprovalReason) -> String {
         ApprovalReason::Locked => pick(lang, ReasonMsg::Locked).to_owned(),
         ApprovalReason::Command { rule, text } => match lang {
             Lang::En => {
+                crate::reason_text::english(rule).map_or_else(|| text.clone(), str::to_owned)
+            }
+            // 印尼文规则句在 `reason_text::indonesian` 落地前先用英文规则句。
+            Lang::Id => {
                 crate::reason_text::english(rule).map_or_else(|| text.clone(), str::to_owned)
             }
             Lang::Zh => text.clone(),

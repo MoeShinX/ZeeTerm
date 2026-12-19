@@ -171,6 +171,7 @@ fn m(lang: Lang, key: CloseMsg) -> &'static str {
     match lang {
         Lang::Zh => key.zh(),
         Lang::En => key.en(),
+        Lang::Id => key.id(),
     }
 }
 
@@ -179,6 +180,7 @@ fn counted(lang: Lang, n: usize, unit: CloseMsg, one: &str, many: &str) -> Strin
     match lang {
         Lang::Zh => format!("{n}{}", m(lang, unit)),
         Lang::En => format!("{n} {}", if n == 1 { one } else { many }),
+        Lang::Id => format!("{n} {one}"),
     }
 }
 

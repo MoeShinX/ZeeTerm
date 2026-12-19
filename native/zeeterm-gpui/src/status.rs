@@ -284,6 +284,15 @@ fn format_uptime_in(lang: crate::i18n::Lang, seconds: u64) -> String {
                 format!("{minutes}m")
             }
         }
+        crate::i18n::Lang::Id => {
+            if days > 0 {
+                format!("{days} hari {hours} jam {minutes} menit")
+            } else if hours > 0 {
+                format!("{hours} jam {minutes} menit")
+            } else {
+                format!("{minutes} menit")
+            }
+        }
     }
 }
 
@@ -318,6 +327,26 @@ fn format_ago_in(lang: crate::i18n::Lang, elapsed: Duration) -> String {
                     format!("{h}h ago")
                 } else {
                     format!("{h}h {m}m ago")
+                }
+            }
+        },
+        crate::i18n::Lang::Id => match seconds {
+            0 => "baru saja".to_owned(),
+            1..=59 => format!("{seconds} detik lalu"),
+            60..=3599 => {
+                let (m, s) = (seconds / 60, seconds % 60);
+                if s == 0 {
+                    format!("{m} menit lalu")
+                } else {
+                    format!("{m} menit {s} detik lalu")
+                }
+            }
+            _ => {
+                let (h, m) = (seconds / 3600, (seconds % 3600) / 60);
+                if m == 0 {
+                    format!("{h} jam lalu")
+                } else {
+                    format!("{h} jam {m} menit lalu")
                 }
             }
         },
@@ -662,6 +691,15 @@ fn uptime_label_in(lang: crate::i18n::Lang, seconds: u64) -> String {
                 format!("{hours}h {minutes}m")
             } else {
                 format!("{minutes}m")
+            }
+        }
+        crate::i18n::Lang::Id => {
+            if days > 0 {
+                format!("{days} hari {hours} jam")
+            } else if hours > 0 {
+                format!("{hours} jam {minutes} menit")
+            } else {
+                format!("{minutes} menit")
             }
         }
     }

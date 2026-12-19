@@ -1585,8 +1585,8 @@ impl MainWindow {
         blocks
     }
 
-    /// 界面语言（常规页）：跟随系统 / 简体中文 / English。切换即时生效；已缓存文案的面（系统托盘菜单）
-    /// 要重启程序才会换，所以下面直接写明这一点，不让它悄悄半中半英。
+    /// 界面语言（常规页）：跟随系统 / 简体中文 / English / Bahasa Indonesia。切换即时生效；
+    /// 已缓存文案的面（系统托盘菜单）要重启程序才会换，所以下面直接写明这一点，不让它悄悄半中半英。
     fn language_card(&self, tokens: &Tokens, cx: &mut Context<Self>) -> ::gpui::AnyElement {
         use crate::i18n::{Key, LangPref, pref_label, t};
         let current = LangPref::parse(&self.workspace.read(cx).settings().language);
@@ -1606,12 +1606,14 @@ impl MainWindow {
                         Choice::new(pref_label(LangPref::System), current == LangPref::System),
                         Choice::new(pref_label(LangPref::Zh), current == LangPref::Zh),
                         Choice::new(pref_label(LangPref::En), current == LangPref::En),
+                        Choice::new(pref_label(LangPref::Id), current == LangPref::Id),
                     ],
                     move |index, _window, cx| {
                         let pref = match index {
                             0 => LangPref::System,
                             1 => LangPref::Zh,
-                            _ => LangPref::En,
+                            2 => LangPref::En,
+                            _ => LangPref::Id,
                         };
                         entity.update(cx, |this, cx| {
                             let ws = this.workspace.clone();

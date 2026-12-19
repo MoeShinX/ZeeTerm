@@ -8,12 +8,13 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// 提示的语言：只有简体中文和英文。
+/// 提示的语言：简体中文、英文和印尼文。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
     #[default]
     Zh,
     En,
+    Id,
 }
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
@@ -24,6 +25,7 @@ pub fn set_language(language: Language) {
         match language {
             Language::Zh => 0,
             Language::En => 1,
+            Language::Id => 2,
         },
         Ordering::Relaxed,
     );
@@ -32,11 +34,12 @@ pub fn set_language(language: Language) {
 pub fn language() -> Language {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::En,
+        2 => Language::Id,
         _ => Language::Zh,
     }
 }
 
-/// 一条文案的两个语言版本；`{name}` 是参数占位符（设备名、系统错误原文等原样填进去）。
+/// 一条文案的语言版本；`{name}` 是参数占位符（设备名、系统错误原文等原样填进去）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Text {
     PlaintextNotice,
@@ -206,6 +209,8 @@ pub(crate) fn render(lang: Language, text: Text, params: &[(&str, &str)]) -> Str
     let mut out = match lang {
         Language::Zh => text.zh(),
         Language::En => text.en(),
+        // 印尼文表落地前先用英文（`Text::id` 在译文批次加入时这里改走 `id()`）。
+        Language::Id => text.en(),
     }
     .to_owned();
     for (name, value) in params {

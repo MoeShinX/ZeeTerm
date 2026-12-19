@@ -29,13 +29,20 @@ pub fn has_display(wayland: Option<OsString>, x11: Option<OsString>) -> bool {
         .any(|value| !value.is_empty())
 }
 
-/// 没有显示环境时的提示（设置还没读，按系统语言二选一）。
+/// 没有显示环境时的提示（设置还没读，按系统语言三选一）。
 #[cfg(target_os = "linux")]
 pub fn no_display_message() -> &'static str {
-    if zeeterm_platform_windows::locale::system_is_chinese() {
-        "ZeeTerm 需要图形桌面才能运行：没有找到 WAYLAND_DISPLAY 或 DISPLAY。请在桌面会话里启动它（例如从应用菜单打开）。" // i18n-allow: 设置还没读、按系统语言二选一，启动前的致命提示
-    } else {
-        "ZeeTerm needs a graphical desktop: neither WAYLAND_DISPLAY nor DISPLAY is set. Start it from a desktop session (for example from the application menu)."
+    use zeeterm_platform_windows::locale::SystemLanguage;
+    match zeeterm_platform_windows::locale::system_language() {
+        SystemLanguage::Zh => {
+            "ZeeTerm 需要图形桌面才能运行：没有找到 WAYLAND_DISPLAY 或 DISPLAY。请在桌面会话里启动它（例如从应用菜单打开）。"
+        } // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+        SystemLanguage::Id => {
+            "ZeeTerm memerlukan desktop grafis untuk berjalan: WAYLAND_DISPLAY maupun DISPLAY tidak ditemukan. Mulai dari sesi desktop (misalnya dari menu aplikasi)."
+        }
+        SystemLanguage::En => {
+            "ZeeTerm needs a graphical desktop: neither WAYLAND_DISPLAY nor DISPLAY is set. Start it from a desktop session (for example from the application menu)."
+        }
     }
 }
 

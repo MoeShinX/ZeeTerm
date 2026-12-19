@@ -10,6 +10,8 @@ pub enum SystemLanguage {
 
 /// 把 POSIX locale 值（`id_ID.UTF-8`、`zh_CN.UTF-8`、`en_US.UTF-8`…）分成三种语言。
 /// 旧式印尼语代码 `in` 也认：部分老系统仍把 Indonesian 写成 `in_ID`。
+/// Windows 本机不走这条：只在 macOS/Unix 和单测里编译。
+#[cfg(any(test, target_os = "macos", all(not(windows), not(target_os = "macos"))))]
 fn classify_posix(value: &str) -> SystemLanguage {
     let v = value.to_ascii_lowercase();
     if v.starts_with("zh") {

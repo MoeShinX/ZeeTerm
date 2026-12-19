@@ -209,6 +209,7 @@ fn fill(lang: Lang, msg: UpdateTextMsg, params: &[(&str, &str)]) -> String {
     let mut text = match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     }
     .to_owned();
     for (name, value) in params {

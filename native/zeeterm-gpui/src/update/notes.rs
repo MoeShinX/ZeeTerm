@@ -39,7 +39,7 @@ pub(super) fn pick_for_language<'a>(
     notes_en: Option<&'a str>,
 ) -> Option<&'a str> {
     match lang {
-        crate::i18n::Lang::En if notes_text(notes_en).is_some() => notes_en,
+        crate::i18n::Lang::En | crate::i18n::Lang::Id if notes_text(notes_en).is_some() => notes_en,
         _ => notes,
     }
 }

@@ -8,10 +8,7 @@ impl TerminalWorkspace {
     /// 界面语言偏好：写进设置（和别的字段同一条落盘路径）并立刻生效。
     pub(crate) fn set_language(&mut self, pref: crate::i18n::LangPref, cx: &mut Context<Self>) {
         self.update_settings(cx, move |s| s.language = pref.as_str().to_owned());
-        crate::i18n::set(
-            pref.resolve(zeeterm_platform_windows::locale::system_is_chinese()),
-            cx,
-        );
+        crate::i18n::set(pref.resolve(crate::i18n::system_lang()), cx);
         cx.notify();
     }
 

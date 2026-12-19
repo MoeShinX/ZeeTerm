@@ -60,6 +60,7 @@ pub(super) fn labels_for(lang: Lang) -> AiMarkLabels {
     let text = |msg: AiMarkMsg| match lang {
         Lang::Zh => msg.zh().to_owned(),
         Lang::En => msg.en().to_owned(),
+        Lang::Id => msg.id().to_owned(),
     };
     AiMarkLabels {
         begin_named: text(AiMarkMsg::BeginNamed),

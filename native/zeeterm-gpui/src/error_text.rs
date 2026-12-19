@@ -650,6 +650,7 @@ pub(crate) fn error_text_in<E: ErrorWithCode + ?Sized>(lang: Lang, err: &E) -> S
     let template = match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     };
     let mut params = err.params();
     localize_params(lang, err, &mut params);
@@ -764,10 +765,19 @@ fn localize_params<E: ErrorWithCode + ?Sized>(
     }
 }
 
-/// "还要等多久"：中文逐字等于核心的 `wait_text`，英文按同样的进位规则。
+/// "还要等多久"：中文逐字等于核心的 `wait_text`，英文和印尼文按同样的进位规则。
 fn wait_text(lang: Lang, secs: u64) -> String {
     match lang {
         Lang::Zh => zeeterm_core::sync::storage::wait_text(secs),
+        Lang::Id => {
+            if secs < 60 {
+                format!("sekitar {} detik", secs.max(1))
+            } else if secs <= 2 * 3600 {
+                format!("sekitar {} menit", secs.div_ceil(60))
+            } else {
+                format!("sekitar {} jam", secs.div_ceil(3600))
+            }
+        }
         Lang::En => {
             if secs < 60 {
                 let n = secs.max(1);
@@ -809,6 +819,8 @@ pub(crate) fn x11_notice_line(failure: &zeeterm_core::x11::X11Failure) -> String
     let advice = match current() {
         Lang::Zh => failure.advice(),
         Lang::En => x11_advice_en(failure),
+        // X11 的印尼文建议在 `x11_advice_id` 落地前先用英文（错误文案批次补齐）。
+        Lang::Id => x11_advice_en(failure),
     };
     fill(pick(current(), &ExtraMsg::X11Notice), &[("advice", advice)]).unwrap_or_default()
 }
@@ -874,6 +886,7 @@ fn pick(lang: Lang, msg: &impl Msg) -> &'static str {
     match lang {
         Lang::Zh => msg.zh(),
         Lang::En => msg.en(),
+        Lang::Id => msg.id(),
     }
 }
 
