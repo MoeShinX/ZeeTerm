@@ -144,6 +144,34 @@ impl Msg for ZmodemMsg {
             Self::FailedPrefix => "ZMODEM transfer failed: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ChooseSaveFolder => "Pilih folder unduh ZMODEM",
+            Self::ChooseSendFiles => "Pilih berkas untuk dikirim via ZMODEM",
+            Self::OfferTitleReceive => "Remote ingin mengirim berkas",
+            Self::OfferTitleSend => "Remote siap menerima berkas",
+            Self::OfferHintCtrlC => "Bila remote macet, tekan Ctrl+C untuk keluar",
+            Self::ChooseFolderBtn => "Pilih folder…",
+            Self::ChooseFilesBtn => "Pilih berkas…",
+            Self::IgnoreBtn => "Abaikan",
+            Self::IgnoreForSessionBtn => "Abaikan ZMODEM untuk sesi ini",
+            Self::DismissOfferTooltip => "Abaikan permintaan ini",
+            Self::TitleReceive => "ZMODEM Terima",
+            Self::TitleSend => "ZMODEM Kirim",
+            Self::PickingFolder => "Menunggu pemilihan folder…",
+            Self::PickingFiles => "Menunggu pemilihan berkas…",
+            Self::CancellingTransfer => "Membatalkan transfer…",
+            Self::CancelTransfer => "Batalkan transfer (Esc)",
+            Self::DownloadDonePrefix => "Unduhan ZMODEM selesai: ",
+            Self::UploadDonePrefix => "Unggahan ZMODEM selesai: ",
+            Self::FilesCountPrefix => "",
+            Self::FilesCountMid => " berkas (",
+            Self::FilesCountClose => ")",
+            Self::Cancelled => "Transfer ZMODEM dibatalkan",
+            Self::FailedPrefix => "Transfer ZMODEM gagal: ",
+        }
+    }
 }
 
 pub(super) fn format_outcome_notice(outcome: &ZmodemOutcome) -> (StatusLevel, String) {

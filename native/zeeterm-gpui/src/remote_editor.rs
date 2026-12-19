@@ -309,6 +309,97 @@ impl crate::i18n::Msg for StatusMsg {
             Self::SaveAsFailedPrefix => "Save as failed: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ReadingInitial => "Membaca…",
+            Self::Reconnecting => "Menyambungkan kembali…",
+            Self::DisconnectedRead => "Koneksi hilang — tidak dapat membaca berkas",
+            Self::Reconnected => "Terhubung kembali",
+            Self::ServerChanged => {
+                "Server yang tersambung kembali bukan yang asli; tidak ada yang disimpan (konten dan draf Anda dipertahankan)"
+            }
+            Self::ServerChangeCancelled => {
+                "Dibatalkan; tidak ada yang ditulis (konten dan draf Anda dipertahankan)"
+            }
+            Self::RemoteDeletedRefused => "Berkas remote terhapus; penyimpanan ditolak",
+            Self::RemoteChangedRefused => "Berkas remote berubah dari luar; penyimpanan ditolak",
+            Self::ConflictCloseSave => "Berkas remote berubah; selesaikan konflik dulu",
+            Self::OwnerChangeCloseSave => "Menyimpan akan mengubah pemilik berkas; putuskan dulu",
+            Self::DisconnectedKeepEditing => {
+                "Koneksi hilang; konten Anda masih di sini — sambungkan kembali sebelum menyimpan"
+            }
+            Self::RemoteChangedConflict => {
+                "Berkas remote berubah dari luar; menyimpan akan konflik (tidak ada yang ditimpa)"
+            }
+            Self::ReloadConflictNote => {
+                "Konten berubah selama muat ulang; tidak ada yang ditimpa — input Anda dipertahankan dan konflik tetap ada"
+            }
+            Self::ReadingWaitSave => "Berkas masih dimuat — simpan nanti",
+            Self::ReadFailedNoSave => "Berkas tidak dapat dibaca; penyimpanan tidak mungkin",
+            Self::NoRemoteVersion => {
+                "Belum ada versi remote yang terbaca; penyimpanan tidak mungkin"
+            }
+            Self::Saving => "Menyimpan…",
+            Self::SaveWaitingPrefix => "Server belum merespons (",
+            Self::SaveWaitingSuffix => " dtk)…",
+            Self::ConflictParked => {
+                "Konflik dibiarkan terbuka: edit Anda dipertahankan dan menyimpan lagi memeriksa ulang berkas remote"
+            }
+            Self::DisconnectedCannotReadRemote => {
+                "Koneksi hilang — tidak dapat membaca konten remote"
+            }
+            Self::ReadingRemoteNow => "Membaca konten remote saat ini…",
+            Self::DisconnectedNoSaveAs => "Koneksi hilang — tidak dapat menyimpan sebagai",
+            Self::SavingAs => "Menyimpan sebagai…",
+            Self::ReadingWaitSaveAs => "Berkas masih dimuat — simpan sebagai nanti",
+            Self::ReadFailedNoSaveAs => "Berkas tidak dapat dibaca; simpan sebagai tidak mungkin",
+            Self::DraftSavingLocal => "Menyimpan draf ke berkas lokal…",
+            Self::DraftCopied => "Konten draf disalin ke clipboard",
+            Self::OldDraftKept => "Draf format lama dipertahankan di folder draf dan tidak dihapus",
+            Self::DraftDiscarded => "Draf dibuang",
+            Self::UnsavedKeptAsDraft => {
+                "Perubahan belum disimpan disimpan sebagai draf dan dapat dipulihkan pada peluncuran berikutnya"
+            }
+            Self::GotoInvalid => "Masukkan nomor baris (atau baris:kolom)",
+            Self::ConnectFailedPrefix => "Koneksi gagal: ",
+            Self::ReadFailedPrefix => "Baca gagal: ",
+            Self::SavedPrefix => "Tersimpan (",
+            Self::ByteSuffix => " byte",
+            Self::SavedClose => ")",
+            Self::SavedOwnerMid => "); pemilik berubah dari ",
+            Self::SavedOwnerTo => " ke ",
+            Self::OwnerChangePrefix => "Menyimpan akan mengubah pemilik dari ",
+            Self::OwnerChangeMid => " ke ",
+            Self::OwnerChangeSuffix => "; berkas remote tidak diganti",
+            Self::DraftExportPrefix => "Draf tersimpan ke berkas lokal (",
+            Self::DraftExportMid => "): ",
+            Self::DraftExportFailedPrefix => "Tidak dapat mengekspor draf: ",
+            Self::SavedAsPrefix => "Tersimpan sebagai ",
+            Self::SavedAsEditingMid => " — Anda sekarang mengedit berkas baru ini",
+            Self::LoadedPrefix => "Termuat (",
+            Self::LoadedClose => ")",
+            Self::DiscardReloadPrefix => {
+                "Perubahan lokal dibuang; editor sekarang menampilkan konten remote saat ini ("
+            }
+            Self::DiscardReloadClose => ")",
+            Self::ReloadFailedPrefix => "Tidak dapat memuat ulang konten remote: ",
+            Self::KeptAsPrefix => ", dipertahankan sebagai ",
+            Self::MoveAsideFailedPrefix => " (tidak dapat dipindahkan ke samping: ",
+            Self::MoveAsideFailedSuffix => "; melanjutkan edit akan menimpanya)",
+            Self::TooLargePrefix => "Konten terlalu besar (",
+            Self::TooLargeMid => ", batas ",
+            Self::TooLargeSaveSuffix => "); penyimpanan ditolak",
+            Self::TooLargeSaveAsSuffix => "); simpan sebagai ditolak",
+            Self::SavingAsTargetPrefix => "Menyimpan sebagai ",
+            Self::DraftRestoredPrefix => "Draf dipulihkan (",
+            Self::DraftRestoredSuffix => "), belum disimpan",
+            Self::GotoLinePrefix => "Melompat ke baris ",
+            Self::GotoLineSuffix => "",
+            Self::SaveFailedPrefix => "Simpan gagal: ",
+            Self::SaveAsFailedPrefix => "Simpan sebagai gagal: ",
+        }
+    }
 }
 
 /// 字节数的说法：中文「数字 + 字节」，英文 `1 byte` / `2 bytes`。
@@ -572,6 +663,15 @@ impl crate::i18n::Msg for EditorMsg {
             Self::GotoPlaceholder => "Line, or line:column",
             Self::ConflictNamePlaceholder => "New file name",
             Self::TitlePrefix => "Editing ",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PathPlaceholder => "Path remote (relatif terhadap direktori saat ini)",
+            Self::GotoPlaceholder => "Baris, atau baris:kolom",
+            Self::ConflictNamePlaceholder => "Nama berkas baru",
+            Self::TitlePrefix => "Mengubah ",
         }
     }
 }

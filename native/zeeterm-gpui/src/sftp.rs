@@ -1728,6 +1728,589 @@ impl Msg for SftpMsg {
             Self::TermCdSentPrefix => "Switched terminal to ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::FilterPlaceholder => "Filter",
+            Self::ConflictNamePlaceholder => "Nama baru (kosongkan untuk membuat otomatis)",
+            Self::NotConnectedYet => "Belum terhubung — tunggu sebentar",
+            Self::ItemCountSuffix => " item",
+            Self::ParenOpen => " (",
+            Self::ParenClose => ")",
+            Self::ConnectingPrefix => "Menghubungkan ke ",
+            Self::ConnectFailedPrefix => "Koneksi gagal: ",
+            Self::CloseBusyPrefix => "",
+            Self::CloseBusySuffix => {
+                " tugas transfer / hapus belum selesai; menutup akan membatalkannya"
+            }
+            Self::WaitingConflict => "Menunggu penyelesaian konflik nama",
+            Self::Deleting => "Menghapus ",
+            Self::CancelDeleting => "Membatalkan penghapusan ",
+            Self::DeleteProgressMiddle => ": ",
+            Self::DeleteProgressSuffix => " dihapus",
+            Self::ChmodProgressPrefix => "Mengubah izin secara rekursif… ",
+            Self::ChmodProgressSuffix => " berubah",
+            Self::HostFallback => "Host #",
+            Self::PhaseConnecting => "Menghubungkan…",
+            Self::PhaseReady => "Terhubung",
+            Self::PhaseFailed => "Koneksi gagal",
+            Self::PhaseDisconnected => "Terputus",
+            Self::DisconnectedStatus => {
+                "Koneksi berkas hilang. Klik Muat Ulang atau klik kanan tab dan pilih Sambungkan Kembali untuk memulihkan"
+            }
+            Self::TransferInterrupted => {
+                "Koneksi hilang dan transfer terputus (coba lagi setelah menyambung kembali)"
+            }
+            Self::FollowOn => "Ikuti direktori terminal: aktif",
+            Self::FollowOff => "Ikuti direktori terminal: mati",
+            Self::FollowStopped => {
+                "Berhenti mengikuti direktori terminal (Anda mengubahnya manual)"
+            }
+            Self::CloneNotConnected => "Belum terhubung — salin setelah terhubung",
+            Self::CloneDisconnected => "Koneksi hilang — tidak dapat menyalin",
+            Self::LocalReadInternalError => "Kesalahan internal saat membaca direktori lokal",
+            Self::LocalReadQueueFull => {
+                "Terlalu banyak baca direktori lokal dalam antrean — coba lagi nanti"
+            }
+            Self::LocalDiskPrefix => "Disk Lokal (",
+            Self::LocalDiskSuffix => ":)",
+            Self::DirNameEmpty => "Nama direktori tidak boleh kosong",
+            Self::FileNameEmpty => "Nama berkas tidak boleh kosong",
+            Self::PathEmpty => "Path tidak boleh kosong",
+            Self::AlreadyExists => "Entri dengan nama itu sudah ada",
+            Self::SameNameFile => "Berkas dengan nama itu sudah ada",
+            Self::DragControlChars => {
+                "Nama berkas berisi karakter kontrol dan tidak dapat disisipkan ke terminal"
+            }
+            Self::DragNotUtf8 => {
+                "Item yang diseret tidak dapat ditransfer sekarang (nama berkas bukan UTF-8)"
+            }
+            Self::ChmodCancelledPrefix => "Perubahan izin dibatalkan: ",
+            Self::ChmodCancelledMiddle => " (",
+            Self::ChmodCancelledSuffix => " berubah; sisanya dibiarkan)",
+            Self::ChmodDonePrefix => "Izin diubah secara rekursif: ",
+            Self::ChmodDoneMiddle => " (",
+            Self::ChmodDoneSuffix => " item)",
+            Self::ChmodSkippedLinksPrefix => "dilewati ",
+            Self::ChmodSkippedLinksSuffix => " symbolic link",
+            Self::ChmodSkippedNonUtf8Prefix => "dilewati ",
+            Self::ChmodSkippedNonUtf8Suffix => " entri yang namanya bukan UTF-8",
+            Self::ChmodFailedPrefix => "",
+            Self::ChmodFailedMiddle => " item gagal; pertama adalah ",
+            Self::ChmodFailedSuffix => ": ",
+            Self::ChmodSymlinkRefused => {
+                "Pilihan adalah symbolic link; perubahan izin rekursif tidak mengikuti tautan"
+            }
+            Self::NamePathSeparatorPrefix => "Nama tidak boleh berisi pemisah path: ",
+            Self::ConflictNameNullChar => "Nama tidak boleh berisi karakter NUL",
+            Self::ConflictActionOverwrite => "Timpa",
+            Self::ConflictActionSkip => "Lewati",
+            Self::ConflictActionRename => "Ganti Nama",
+            Self::ConflictActionResume => "Lanjutkan",
+            Self::ConflictSource => "Sumber",
+            Self::ConflictTarget => "Target",
+            Self::ConflictSideMiddle => ": ",
+            Self::ConflictUnknownSizeTime => "ukuran dan waktu tidak diketahui",
+            Self::ConflictSizeEqual => "ukuran sama",
+            Self::ConflictTargetSmaller => "target lebih kecil dari sumber",
+            Self::ConflictTargetBigger => "target lebih besar dari sumber",
+            Self::ConflictMtimeEqual => "waktu ubah sama",
+            Self::ConflictSourceNewer => "sumber lebih baru",
+            Self::ConflictTargetNewer => "target lebih baru",
+            Self::ConflictResumeHint => "dapat dilanjutkan dari panjang target saat ini",
+            Self::DeleteDonePrefix => "Dihapus: ",
+            Self::DeleteCountOpen => " (",
+            Self::DeleteCountClose => " item)",
+            Self::DeleteCancelledPrefix => "Penghapusan dibatalkan ",
+            Self::DeleteCancelAtLeastMiddle => " dihapus (tidak dikembalikan); setidaknya ",
+            Self::DeleteCancelExactMiddle => " dihapus (tidak dikembalikan); ",
+            Self::DeleteCancelExactSuffix => " tersisa",
+            Self::DeleteCancelUnknownSuffix => {
+                " dihapus (tidak dikembalikan); jumlah tersisa tidak tersedia"
+            }
+            Self::DeleteFailedPrefix => "Hapus gagal: ",
+            Self::DeleteFailedCountOpen => " (dihapus ",
+            Self::DeleteFailedCountClose => " item; ",
+            Self::DeleteNotRemovedMiddle => "; ",
+            Self::DeleteNotRemovedSuffix => " tidak dihapus",
+            Self::OctalErrorPrefix => {
+                "Izin harus ditulis sebagai 3-4 digit oktal (misalnya 644 atau 0644); diterima "
+            }
+            Self::DirectionUpload => "Unggah",
+            Self::DirectionDownload => "Unduh",
+            Self::DirectionRemoteCopy => "Salinan remote",
+            Self::DirectionLocalCopy => "Salinan lokal",
+            Self::StateQueued => "Dalam antrean",
+            Self::StatePlanning => "Menyiapkan",
+            Self::StateRunning => "Mentransfer",
+            Self::StatePaused => "Dijeda",
+            Self::StateWaitingReconnect => "Menunggu sambung ulang",
+            Self::StateWaitingConflict => "Menunggu penyelesaian konflik nama",
+            Self::StateDone => "Selesai",
+            Self::StateFailedPrefix => "Gagal: ",
+            Self::StateCancelled => "Dibatalkan",
+            Self::StateSkipped => "Dilewati",
+            Self::NoUsableFileName => " tidak memiliki nama berkas yang dapat dipakai",
+            Self::NoUsableDirName => " tidak memiliki nama direktori yang dapat dipakai",
+            Self::NameEmpty => "Nama kosong",
+            Self::NameCannotBePrefix => "Nama tidak boleh ",
+            Self::RemoteDirNotReady => "Direktori remote belum siap — tunggu sebentar",
+            Self::OnlyRelativeNamesPrefix => {
+                "Hanya nama di bawah direktori saat ini yang diterima; jangan kirim path absolut: "
+            }
+            Self::NotUnderCurrentDirSuffix => " tidak berada di bawah direktori saat ini",
+            Self::MkdirFailedPrefix => "Gagal membuat direktori: ",
+            Self::MkdirFailedMiddle => " (",
+            Self::MkdirDonePrefix => "Direktori dibuat: ",
+            Self::HookRenameFormatPrefix => {
+                "ZEETERM_SFTP_RENAME harus ditulis old-name:new-name; diterima "
+            }
+            Self::HookRenameNameEmptyPrefix => "Nama ZEETERM_SFTP_RENAME tidak boleh kosong: ",
+            Self::HookChmodFormatPrefix => "ZEETERM_SFTP_CHMOD harus ditulis name:mode; diterima ",
+            Self::HookChmodNameEmptyPrefix => "Nama ZEETERM_SFTP_CHMOD tidak boleh kosong: ",
+            Self::HookChmodModeInvalidPrefix => "ZEETERM_SFTP_CHMOD memiliki mode tidak valid: ",
+            Self::HookConflictInvalidPrefix => {
+                "ZEETERM_SFTP_CONFLICT harus salah satu overwrite / skip / rename / overwrite-all / skip-all; diterima "
+            }
+            Self::MenuArchivePending => "Memeriksa tool arsip server…",
+            Self::MenuNotUtf8 => "Nama berkas bukan UTF-8; tindakan ini belum didukung",
+            Self::MenuFeaturePending => "Fitur ini belum siap",
+            Self::MenuSelectOne => "Pilih item dulu",
+            Self::MenuSingleOnly => "Tindakan ini hanya bekerja pada satu item",
+            Self::MenuDriveNotAllowed => "Tindakan ini tidak dapat dipakai pada drive",
+            Self::MenuSelectFile => "Pilih berkas dulu",
+            Self::MenuEditSingle => "Pengubahan hanya bekerja pada satu berkas",
+            Self::MenuDriveEdit => "Drive tidak dapat diubah",
+            Self::MenuFolderEdit => "Folder tidak dapat dibuka di editor",
+            Self::MenuSpecialEdit => "Berkas khusus ini tidak dapat diubah",
+            Self::MenuFileTooBigPrefix => "Berkas melebihi ",
+            Self::MenuFileTooBigSuffix => " MB; unduh untuk melihatnya",
+            Self::MenuClipboardEmpty => "Clipboard kosong",
+            Self::MenuCrossSidePaste => "Pakai unggah / unduh antara panel remote dan lokal",
+            Self::MenuEnterFolder => "Masukkan folder dulu",
+            Self::MenuEnterDir => "Masukkan direktori dulu",
+            Self::MenuNoUnzip => "Server tidak punya perintah unzip",
+            Self::MenuNoTar => "Server tidak punya perintah tar",
+            Self::MenuNoZip => "Server tidak punya perintah zip",
+            Self::MenuExtractToPrefix => "Ekstrak ke \"",
+            Self::MenuExtractToSuffix => "\"",
+            Self::MenuExtractHere => "Ekstrak di sini",
+            Self::MenuCompressAs => "Kompres sebagai",
+            Self::MenuNew => "Baru",
+            Self::MenuUpload => "Unggah",
+            Self::MenuUploadFiles => "Berkas…",
+            Self::MenuUploadFolders => "Folder…",
+            Self::MenuFolder => "Folder",
+            Self::MenuFile => "Berkas",
+            Self::MenuPaste => "Tempel",
+            Self::MenuRefresh => "Muat Ulang",
+            Self::MenuAlreadyConnected => "Sudah terhubung",
+            Self::MenuConnecting => "Menghubungkan…",
+            Self::MenuNotConnected => "Tidak terhubung; sambungkan kembali dulu",
+            Self::MenuProperties => "Properti",
+            Self::MenuOpen => "Buka",
+            Self::MenuOpenInTerminal => "Buka di Terminal",
+            Self::MenuEditBuiltin => "Ubah dengan Editor Bawaan",
+            Self::MenuDownloadToLocal => "Unduh ke Lokal",
+            Self::MenuUploadToRemote => "Unggah ke Remote",
+            Self::MenuDownloadTo => "Unduh ke…",
+            Self::MenuCopy => "Salin",
+            Self::MenuCopyPath => "Salin Path",
+            Self::MenuRename => "Ganti Nama",
+            Self::MenuMoveTo => "Pindahkan ke…",
+            Self::MenuDelete => "Hapus",
+            Self::MenuPermissions => "Izin",
+            Self::MenuTransferRetry => "Coba Lagi",
+            Self::MenuTransferPause => "Jeda",
+            Self::MenuTransferResume => "Lanjutkan",
+            Self::MenuTransferCancel => "Batal",
+            Self::DialogNameEmpty => "Nama tidak boleh kosong",
+            Self::DialogNameSlash => "Nama tidak boleh berisi /",
+            Self::DialogNameBackslash => "Nama tidak boleh berisi \\",
+            Self::DialogNameBadCharPrefix => "Nama tidak boleh berisi ",
+            Self::DialogLocalDirRequired => "Masukkan direktori lokal",
+            Self::DialogWindowsBadChars => "Path berisi karakter yang tidak diizinkan Windows",
+            Self::DialogPlaceRemote => "remote",
+            Self::DialogPlaceLocal => "lokal",
+            Self::DialogDeleteTitlePrefix => "Hapus ",
+            Self::DialogDeleteTitleMiddle => " ",
+            Self::DialogDeleteTitleSuffix => " item?",
+            Self::DialogDeleteDescFolder => {
+                "Pilihan berisi folder; semua isinya akan dihapus rekursif dan tidak dapat dipulihkan."
+            }
+            Self::DialogDeleteDescLinks => {
+                "Pilihan hanya berisi symbolic link: hanya tautannya sendiri yang dihapus, bukan tujuannya."
+            }
+            Self::DialogDeleteDescFiles => {
+                "Pilihan hanya berisi berkas; tidak dapat dipulihkan setelah dihapus."
+            }
+            Self::DialogDeleteMorePrefix => "…dan ",
+            Self::DialogDeleteMoreSuffix => " lagi",
+            Self::NavReadingPrefix => "Membaca ",
+            Self::NavReadingThisComputer => "Membaca PC Ini",
+            Self::NavLocalPrefix => "Lokal: ",
+            Self::ItemsVisibleJoin => " dari ",
+            Self::ItemsVisibleEnd => "",
+            Self::StartCustomMissing => {
+                "Folder lokal kustom tidak ada; memakai folder Unduhan sebagai gantinya: "
+            }
+            Self::NavLocalCountPrefix => "Lokal ",
+            Self::NavNotADirectoryPrefix => "Bukan direktori: ",
+            Self::NavLocalReadFailedPrefix => "Gagal membaca direktori lokal: ",
+            Self::NavPathEmptyWait => "Path kosong",
+            Self::NavLocalPathEmpty => "Path lokal kosong",
+            Self::NavPathPlaceholder => "Path",
+            Self::NavLocalEditorNotReady => "Editor bawaan belum tersedia untuk berkas lokal",
+            Self::OpsShellNotPosix => {
+                "Login shell server ini bukan POSIX; kompres / ekstrak remote tidak didukung"
+            }
+            Self::OpsPathCopied => "Path disalin",
+            Self::OpsCancelNoOverwritePrefix => "Dibatalkan: tidak menimpa ",
+            Self::OpsCancelNoOverwriteSuffix => ", dan tidak diganti namanya",
+            Self::OpsNameFolder => "Nama folder",
+            Self::OpsNameFile => "Nama berkas",
+            Self::OpsNameNewName => "Nama baru",
+            Self::OpsStartNewFolder => "Membuat folder ",
+            Self::OpsDoneNewFolder => "Folder dibuat ",
+            Self::OpsFailNewFolder => "Buat folder ",
+            Self::OpsStartNewFile => "Membuat berkas ",
+            Self::OpsDoneNewFile => "Berkas dibuat ",
+            Self::OpsFailNewFile => "Buat berkas ",
+            Self::OpsStartRename => "Mengganti nama ",
+            Self::OpsDoneRename => "Diganti nama ",
+            Self::OpsFailRename => "Ganti nama ",
+            Self::OpsFailedSuffix => " gagal",
+            Self::OpsErrorJoin => ": ",
+            Self::OpsRuntimeUnavailable => {
+                "Runtime latar belakang tidak tersedia; operasi tidak dijalankan"
+            }
+            Self::OpsCreatingFilePrefix => "Membuat berkas ",
+            Self::OpsCreateFileFailedPrefix => "Gagal membuat berkas: ",
+            Self::OpsCreatedFilePrefix => "Berkas dibuat: ",
+            Self::OpsCreatingDirPrefix => "Membuat direktori ",
+            Self::OpsRenamingPrefix => "Mengganti nama ",
+            Self::OpsRenamedPrefix => "Diganti nama: ",
+            Self::OpsRenameFailedPrefix => "Ganti nama gagal: ",
+            Self::OpsOverwriteRenamingPrefix => "Mengganti nama dengan timpa ",
+            Self::OpsRenamedOverwritePrefix => "Diganti nama (menimpa berkas yang ada): ",
+            Self::OpsDeletingWaitPrefix => "Menghapus ",
+            Self::OpsDeletingWaitSuffix => "; tunggu selesai atau tekan \"Batalkan hapus\"",
+            Self::OpsDeletingWaitNextSuffix => "; tunggu selesai sebelum menghapus lagi",
+            Self::OpsDeletingPrefix => "Menghapus ",
+            Self::OpsDeletingLocalPrefix => "Menghapus lokal ",
+            Self::OpsDeletedLocalPrefix => "Lokal dihapus ",
+            Self::OpsSkippedNonUtf8 => "Entri yang dilewati yang namanya bukan UTF-8",
+            Self::OpsUnknownReason => "Alasan tidak diketahui",
+            Self::OpsMoreFailuresPrefix => "dan ",
+            Self::OpsMoreFailuresSuffix => " lagi",
+            Self::OpsDeleteThreadFailedPrefix => "Thread hapus berakhir abnormal: ",
+            Self::OpsCancellingDeletePrefix => "Membatalkan penghapusan ",
+            Self::OpsEllipsis => "…",
+            Self::OpsOctalPlaceholder => "mis. 644",
+            Self::OpsChmodRunningPrefix => "Mengubah izin ",
+            Self::OpsChmodFailedPrefix => "Gagal mengubah izin: ",
+            Self::OpsChmodDonePrefix => "Izin diubah: ",
+            Self::OpsChmodRecursivePrefix => "Mengubah izin secara rekursif ",
+            Self::OpsChmodRecursiveFailedPrefix => "Perubahan izin rekursif gagal: ",
+            Self::OpsSelectItemsToTransfer => "Pilih item untuk ditransfer dulu",
+            Self::OpsDownloadDirPlaceholder => "mis. D:\\Downloads",
+            Self::OpsDownloadDirPlaceholderPosix => "mis. ~/Downloads",
+            Self::OpsChooseDownloadFolder => "Pilih folder unduh",
+            Self::OpsChooseUploadFiles => "Pilih berkas untuk diunggah",
+            Self::OpsChooseUploadFolders => "Pilih folder untuk diunggah",
+            Self::OpsNotADirectory => "Bukan direktori",
+            Self::OpsDirUnusablePrefix => "Direktori ini tidak dapat dipakai: ",
+            Self::OpsServerBusy => {
+                "Tugas lain sudah berjalan di server; tunggu selesai dan coba lagi"
+            }
+            Self::OpsCompressFailedPrefix => "Kompresi gagal: ",
+            Self::OpsExtractCancelled => "Ekstraksi dibatalkan",
+            Self::OpsNotExtractedPrefix => "Tidak diekstrak: ",
+            Self::OpsExtractFailedPrefix => "Ekstraksi gagal: ",
+            Self::OpsLocalDirHint => {
+                "Masukkan folder di panel lokal dulu, atau pilih direktori dengan \"Unduh ke…\""
+            }
+            Self::OpsRemoteDirHint => "Masukkan direktori di panel remote dulu",
+            Self::OpsNoItemsDownload => "Tidak ada item untuk diunduh",
+            Self::OpsNoItemsUpload => "Tidak ada item untuk diunggah",
+            Self::OpsQueuedDownloadPrefix => "Ditambahkan ke antrean unduh: ",
+            Self::OpsQueuedUploadPrefix => "Ditambahkan ke antrean unggah: ",
+            Self::OpsQueuedSomeSuffix => "; sisanya tidak dimulai: ",
+            Self::OpsAutoOpNotStartedPrefix => "Operasi otomatis tidak dimulai: ",
+            Self::OpsThreadEndedPrefix => "thread operasi berakhir abnormal (",
+            Self::OpsListSeparator => ", ",
+            Self::ClipIntoSelfPrefix => "Tidak dapat menempelkan folder \"",
+            Self::ClipIntoSelfSuffix => "\" ke dalam dirinya sendiri atau salah satu subfoldernya",
+            Self::ClipMethodCopyData => "salin sisi server (copy-data)",
+            Self::ClipMethodServerCp => "salin sisi server (cp)",
+            Self::ClipMethodRelay => "diteruskan lewat komputer ini",
+            Self::ClipMethodLocal => "salinan lokal",
+            Self::ClipPreparingPrefix => "Menyiapkan penyalinan… (",
+            Self::ClipPreparingSuffix => " dtk)",
+            Self::ClipFileIndexPrefix => "berkas ",
+            Self::ClipFileIndexSuffix => " · ",
+            Self::ClipCopyingPrefix => "Menyalin di server… (",
+            Self::ClipCopiedPrefix => "Disalin ",
+            Self::ClipCopiedMiddle => " item (",
+            Self::ClipCopiedTookMiddle => ", memakan waktu ",
+            Self::ClipCopiedTookSuffix => " dtk)",
+            Self::ClipQueuedMiddle => " item ditambahkan ke antrean transfer (",
+            Self::ClipSkippedPrefix => "Dilewati ",
+            Self::ClipSkippedSuffix => " item",
+            Self::ClipCancelledPrefix => "Dibatalkan ",
+            Self::ClipFailedMiddle => " item gagal: ",
+            Self::ClipFailedItemOpen => "\"",
+            Self::ClipFailedItemClose => "\"",
+            Self::ClipFailedEllipsis => "…",
+            Self::ClipNothingToPaste => "Tidak ada yang ditempel",
+            Self::ClipSeparator => "; ",
+            Self::ClipLessThanOne => "< 1",
+            Self::CopySelectionNotUtf8 => {
+                "Item terpilih tidak dapat disalin sekarang (nama berkas bukan UTF-8)"
+            }
+            Self::OpsNoRuntime => "Tidak ada runtime yang dapat dipakai",
+            Self::OpsPasteFailedPrefix => "Tempel gagal: ",
+            Self::PasteNoTargetFolder => "Tidak ada folder target",
+            Self::PasteRenameEmpty => "Nama baru tidak boleh kosong atau berisi /",
+            Self::PasteAlreadyExistsPrefix => "\"",
+            Self::PasteAlreadyExistsSuffix => "\" sudah ada",
+            Self::PasteSourceClosed => {
+                "Koneksi sumber salin tertutup; buka lagi tab itu dan salin lagi"
+            }
+            Self::PasteTargetUnavailablePrefix => "Folder target tidak tersedia: ",
+            Self::PasteNotAFolderSuffix => " bukan folder",
+            Self::PasteIntoSelfLinkSuffix => {
+                "\" ke dalam dirinya sendiri atau salah satu subfoldernya (target menunjuk kembali lewat symbolic link)"
+            }
+            Self::PasteMergeNeedsRelay => {
+                "Penggabungan memerlukan konfirmasi tiap berkas, dan server tidak mendukung copy-data; diteruskan lewat komputer ini"
+            }
+            Self::PasteAsYouChose => "seperti pilihan Anda",
+            Self::PasteShellNotPosixPrefix => "Login shell remote bukan POSIX (",
+            Self::PasteRelaySuffix => ", diteruskan lewat komputer ini",
+            Self::PasteSkippedLinksPrefix => "Dilewati ",
+            Self::PasteSkippedLinksSuffix => " symbolic link",
+            Self::PasteServerCopyFailedPrefix => "Salin sisi server gagal: ",
+            Self::PasteOverwriteSelf => {
+                "Item tidak dapat menimpa dirinya sendiri (Anda dapat mengganti namanya)"
+            }
+            Self::PasteTargetIsFolder => "Target adalah folder dan tidak dapat ditimpa berkas",
+            Self::PasteTargetIsFile => "Target adalah berkas dan tidak dapat ditimpa folder",
+            Self::PasteKindsDiffer => {
+                "Salah satu target dan sumber adalah berkas, yang lain folder; tidak dapat ditimpa"
+            }
+            Self::MoveSameFolder => "Sudah ada di folder ini",
+            Self::MoveIntoSelf => "Folder tidak dapat dipindahkan ke dalamnya sendiri",
+            Self::MoveCrossDevice => {
+                "Tidak dapat memindahkan lintas disk; pakai salin dan hapus saja"
+            }
+            Self::MoveDestNeedAbsoluteRemote => "Target harus path lengkap (diawali /)",
+            Self::MoveDestNeedAbsoluteLocal => "Target harus path lengkap (misalnya D:\\folder)",
+            Self::MoveDestNeedAbsoluteLocalPosix => {
+                "Target harus path lengkap (diawali / atau ~/, misalnya /srv/data)"
+            }
+            Self::MoveSelectItems => "Pilih item untuk dipindahkan dulu",
+            Self::MoveDialogOnePrefix => "Pindahkan \"",
+            Self::MoveDialogOneSuffix => "\" ke…",
+            Self::MoveDialogManyPrefix => "Pindahkan ",
+            Self::MoveDialogManySuffix => " item ke…",
+            Self::MoveSummaryMovedOnePrefix => "Dipindahkan ",
+            Self::MoveSummaryMovedToMiddle => " ke \"",
+            Self::MoveSummaryMovedToClose => "\"",
+            Self::MoveSummaryMovedManyPrefix => "Dipindahkan ",
+            Self::MoveSummaryMovedManyMiddle => " item ke \"",
+            Self::MoveSummarySkippedPrefix => "dilewati ",
+            Self::MoveSummarySkippedSuffix => " item",
+            Self::MoveSummaryFailedPrefix => "gagal ",
+            Self::MoveSummaryFailedMiddle => " item: ",
+            Self::MoveSummaryFailedMore => " dll.",
+            Self::MoveNoItemsMoved => "Tidak ada item yang dipindahkan",
+            Self::MoveDetailSkippedPrefix => "Dilewati ",
+            Self::MoveDetailFailedPrefix => "Gagal ",
+            Self::MoveDetailMiddle => ": ",
+            Self::MoveSummarySeparator => ", ",
+            Self::MoveWhyFolderMerge => "Folder senama tidak digabungkan; hanya dapat dilewati",
+            Self::MoveWhyTargetFile => {
+                "Item yang ada adalah berkas dan tidak dapat diganti folder; dilewati"
+            }
+            Self::MoveWhyTargetFolder => {
+                "Item yang ada adalah folder dan tidak dapat diganti berkas; dilewati"
+            }
+            Self::MoveSkipTargetExists => "Item dengan nama itu sudah ada di target; dilewati",
+            Self::MoveReplaceFailed => "Penggantian tidak berhasil: target masih ada",
+            Self::MoveSkipFolderOnly => {
+                "Item yang ada adalah folder, atau item yang dipindahkan adalah folder; dilewati"
+            }
+            Self::MoveSkipCancelled => "Dibatalkan",
+            Self::MoveBlockedEditingSuffix => {
+                " sedang diubah; simpan dan tutup sebelum memindahkan"
+            }
+            Self::MoveTargetAlreadyExistsDetail => "Menggantinya menghapus isi target sebelumnya.",
+            Self::MoveBusy => "Pemindahan sudah berjalan; tunggu selesai sebelum memindahkan lagi",
+            Self::MoveTargetPlaceholder => "Path lengkap folder target",
+            Self::MoveNewFolderPlaceholder => "Nama folder baru",
+            Self::MoveBrowseFailedPrefix => "Tidak dapat membaca folder ini: ",
+            Self::MoveDestUnavailablePrefix => "Folder target tidak dapat dipakai: ",
+            Self::MoveEditingInsideMiddle => " dalam ",
+            Self::MoveTransferringSuffix => {
+                " sedang ditransfer; tunggu transfer selesai sebelum memindahkan"
+            }
+            Self::MoveInProgressPrefix => "Memindahkan ",
+            Self::MoveWaitingChoiceSuffix => " sudah ada di target; menunggu pilihan Anda",
+            Self::TransferDirCannotEditSuffix => " adalah direktori dan tidak dapat diubah",
+            Self::TransferNotUtf8CannotEditSuffix => {
+                " memiliki nama yang bukan UTF-8 dan tidak dapat diubah"
+            }
+            Self::TransferOpeningPrefix => "Membuka ",
+            Self::TransferDoneSuffix => " selesai: ",
+            Self::TransferFailedSuffix => " gagal: ",
+            Self::TransferCancelledSuffix => " dibatalkan: ",
+            Self::TransferSkippedSuffix => " dilewati: ",
+            Self::TransferDropMissingPrefix => {
+                "Path yang dijatuhkan tidak ada atau bukan berkas / direktori: "
+            }
+            Self::TransferUploadMissingPrefix => "Berkas atau folder lokal tidak ditemukan: ",
+            Self::TransferDropNone => "Tidak ada item yang dijatuhkan yang dapat diunggah",
+            Self::TransferDropCountPrefix => "Diunggah dari jatuhan: ",
+            Self::TransferRemotePathEmpty => "Path remote kosong",
+            Self::TransferCreateLocalDirFailedPrefix => "Gagal membuat direktori lokal: ",
+            Self::TransferUploadFilePrompt => "Masukkan path berkas lokal untuk diunggah dulu",
+            Self::TransferIsDirectorySuffix => {
+                " adalah direktori; hanya berkas tunggal yang dapat diunggah"
+            }
+            Self::TransferLocalFileMissingPrefix => "Berkas lokal tidak ditemukan: ",
+            Self::TransferUploadDirPrompt => "Masukkan path direktori lokal untuk diunggah dulu",
+            Self::TransferLocalDirMissingPrefix => "Direktori lokal tidak ditemukan: ",
+            Self::TransferEngineNotReady => "Mesin transfer belum siap (menunggu koneksi)",
+            Self::TransferQueuedPrefix => "Ditambahkan ke ",
+            Self::TransferQueuedMiddle => " antrean: ",
+            Self::TransferCancelling => "Membatalkan…",
+            Self::TransferPausing => "Menjeda…",
+            Self::TransferResuming => "Melanjutkan…",
+            Self::TransferRetrying => "Mencoba lagi…",
+            Self::TransferAlreadyFinished => "Tugas ini sudah selesai",
+            Self::TransferCannotRetry => "Tugas ini tidak dapat dicoba lagi sekarang",
+            Self::TransferClearedPrefix => "Dibersihkan ",
+            Self::TransferClearedSuffix => " tugas selesai",
+            Self::TransferNothingCleared => "Tidak ada tugas selesai",
+            Self::TransferCannotResume => {
+                "Pasangan berkas ini tidak dapat dilanjutkan (target tidak lebih kecil dari sumber)"
+            }
+            Self::TransferRenameInvalidPrefix => "Nama baru tidak dapat dipakai: ",
+            Self::TransferConflictPrefix => "Konflik nama: ",
+            Self::TransferConflictMorePrefix => " (",
+            Self::TransferConflictMoreSuffix => " lagi)",
+            Self::TransferConflictApplyAllMiddle => " (",
+            Self::TransferConflictApplyAllSuffix => {
+                " dalam batch ini; sisanya ditangani dengan cara yang sama)"
+            }
+            Self::TransferAutoPausePrefix => "Tes otomatis: jeda diminta untuk ",
+            Self::TransferAutoResumePrefix => "Tes otomatis: lanjut diminta untuk ",
+            Self::TransferAutoCountSuffix => " tugas",
+            Self::LinkToPrefix => "Menaut ke: ",
+            Self::LinkLabel => "Tautan",
+            Self::LinkBrokenSuffix => "\nTarget tidak ada atau tidak dapat dibaca (tautan rusak)",
+            Self::ColumnName => "Nama",
+            Self::ColumnSize => "Ukuran",
+            Self::ColumnMtime => "Diubah",
+            Self::ColumnKind => "Tipe",
+            Self::ColumnPerms => "Izin",
+            Self::ColumnOwner => "Pemilik",
+            Self::KindDir => "Folder",
+            Self::KindLink => "Tautan",
+            Self::KindDrive => "Drive",
+            Self::KindFile => "Berkas",
+            Self::PropsKindFolder => "Folder",
+            Self::PropsKindFile => "Berkas",
+            Self::PropsKindSymlinkDir => "Symbolic link (ke folder)",
+            Self::PropsKindSymlinkFile => "Symbolic link (ke berkas)",
+            Self::PropsKindSymlinkBroken => "Symbolic link (rusak)",
+            Self::PropsKindDrive => "Disk",
+            Self::PropsKindOther => "Lainnya",
+            Self::PropsLinkBrokenSuffix => " (target tidak ada atau tidak dapat dibaca)",
+            Self::PropsBytesSuffix => " byte",
+            Self::PropsBytesParenOpen => " (",
+            Self::PropsBytesParenClose => " byte)",
+            Self::PropsFilesCount => " berkas, ",
+            Self::PropsFoldersCount => " folder",
+            Self::PropsSkippedLinksPrefix => "dilewati ",
+            Self::PropsSkippedLinksSuffix => " symbolic link",
+            Self::PropsUnreadableFoldersSuffix => " folder tidak dapat dibaca",
+            Self::PropsComma => ", ",
+            Self::PropsNotComputed => "Belum dihitung",
+            Self::PropsCalcRunningPrefix => "Menghitung… terhitung ",
+            Self::PropsCalcCancelledPrefix => "Dibatalkan; terhitung ",
+            Self::PropsCalcCancelledSuffix => " (hasil tidak lengkap)",
+            Self::PropsCalcFailedPrefix => "Perhitungan gagal: ",
+            Self::PropsUnknownError => "Kesalahan tidak diketahui",
+            Self::PropsRowName => "Nama",
+            Self::PropsRowLocation => "Lokasi",
+            Self::PropsRowType => "Tipe",
+            Self::PropsRowLinkTo => "Menaut ke",
+            Self::PropsRowSize => "Ukuran",
+            Self::PropsRowMtime => "Diubah",
+            Self::PropsRowPerms => "Izin",
+            Self::PropsRowOwner => "Pemilik",
+            Self::QueueActiveSuffix => " tugas sedang berjalan ",
+            Self::EtaMinuteUnit => " mnt ",
+            Self::EtaMinuteTail => " mnt",
+            Self::EtaSecondUnit => " dtk",
+            Self::EtaHourUnit => " j ",
+            Self::QueueFilesSuffix => " berkas",
+            Self::QueueFilesMismatchPrefix => "Jumlah berkas tidak cocok: selesai ",
+            Self::QueueFilesMismatchMiddle => " / total ",
+            Self::QueueBytesMatchSuffix => ", byte cocok dengan sumber",
+            Self::QueueBytesMismatchPrefix => "Jumlah byte tidak cocok: tertransfer ",
+            Self::QueueBytesMismatchMiddle => " / sumber ",
+            Self::QueueTimeUnderOneSecond => "memakan waktu < 1 dtk",
+            Self::QueueTimePrefix => "memakan waktu ",
+            Self::QueueTimeAvgMiddle => " dtk, rata-rata ",
+            Self::QueueTimeSuffix => " dtk",
+            Self::QueueReconciledPrefix => "Terverifikasi: ",
+            Self::QueuePartSeparator => "; ",
+            Self::ArchiveElapsedPrefix => "",
+            Self::ArchiveElapsedSuffix => " dtk",
+            Self::ArchiveCompressingWrittenPrefix => "Mengompres… (tertulis ",
+            Self::ArchiveCompressingMiddle => " · ",
+            Self::ArchiveCompressingSuffix => ")",
+            Self::ArchiveCompressingPrefix => "Mengompres… (",
+            Self::ArchiveScanningPrefix => "Memindai arsip… (",
+            Self::ArchiveExtractingPrefix => "Mengekstrak… (",
+            Self::ArchivePastingPrefix => "Menyalin… (",
+            Self::ArchiveCompressCancelled => {
+                "Kompresi dibatalkan; tidak ada berkas sementara yang tertinggal"
+            }
+            Self::ArchiveCompressedPrefix => "Dikompres ke \"",
+            Self::ArchiveCompressedSuffix => "\"",
+            Self::ArchiveExtractCancelledInPlacePrefix => {
+                "Ekstraksi dibatalkan; berkas yang sudah diekstrak tetap di \""
+            }
+            Self::ArchiveExtractCancelledInPlaceSuffix => "\"",
+            Self::ArchiveExtractCancelled => {
+                "Ekstraksi dibatalkan; tidak ada bagian yang tertinggal"
+            }
+            Self::ArchiveExtractedPrefix => "Diekstrak ke \"",
+            Self::ArchiveExtractedMiddle => "\": ",
+            Self::ArchiveExtractedSuffix => " berkas",
+            Self::ArchiveSkippedPrefix => ", dilewati ",
+            Self::ArchiveSkippedSuffix => " berkas yang ada",
+            Self::ArchiveConflictMorePrefix => "dan ",
+            Self::ArchiveConflictMoreSuffix => " lagi",
+            Self::TermCdNoTerminal => "Tidak ada terminal cocok yang ditemukan",
+            Self::TermCdDisconnected => "Terminal tidak terhubung",
+            Self::TermCdAltScreen => "Terminal menjalankan program layar penuh; keluar dulu",
+            Self::TermCdCommandRunning => "Perintah masih berjalan di terminal; tunggu selesai",
+            Self::TermCdEmptyPath => "Tidak ada direktori remote untuk dibuka",
+            Self::TermCdControlChars => "Path berisi karakter kontrol yang tidak didukung",
+            Self::TermCdCmdUnsupportedQuote => {
+                "Path berisi tanda kutip ganda, yang tidak dapat dikutip cmd.exe dengan aman"
+            }
+            Self::TermCdCmdUnsupportedPercent => {
+                "Path berisi %, yang cmd.exe perluas sebagai variabel lingkungan"
+            }
+            Self::TermCdSentPrefix => "Terminal dialihkan ke ",
+        }
+    }
 }
 
 /// 文件视图向外发出的同步界面事件（由 [`crate::main_window::MainWindow`] 订阅处理）。

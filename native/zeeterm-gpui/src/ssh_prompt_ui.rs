@@ -73,6 +73,20 @@ impl Msg for SshPromptMsg {
             Self::Ok => "OK",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Host => "Host",
+            Self::KeyType => "Tipe Kunci",
+            Self::SavedType => "Tipe Tersimpan",
+            Self::SavedFingerprint => "Sidik Jari Tersimpan",
+            Self::CurrentType => "Tipe Saat Ini",
+            Self::CurrentFingerprint => "Sidik Jari Saat Ini",
+            Self::Sha256Fingerprint => "Sidik Jari SHA256",
+            Self::Cancel => "Batal",
+            Self::Ok => "OK",
+        }
+    }
 }
 
 /// 轮询间隔：对话框最迟这么久之后出现 / 收起。

@@ -59,6 +59,21 @@ impl Msg for TabDragMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PopOut => "Lepas untuk membuka di jendelanya sendiri · Esc untuk membatalkan",
+            Self::IntoFileWindow => {
+                "Lepas untuk memindah ke jendela berkas · Esc untuk membatalkan"
+            }
+            Self::MergeIntoWindow => {
+                "Lepas untuk menggabung ke jendela itu · Esc untuk membatalkan"
+            }
+            Self::AiBusy => {
+                "AI sedang memakai terminal ini, jadi tidak dapat meninggalkan jendela ini · lepas untuk menahannya di sini"
+            }
+        }
+    }
 }
 
 /// AI 正在用的终端标签松手后不能离开这个窗口的提示（松手时 AI 才开始工作、拖动中没提示过的情况用）。

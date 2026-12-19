@@ -363,6 +363,40 @@ impl Msg for PromptMsg {
             Self::NoticeFromServer => "The prompts below were sent by the server, not by ZeeTerm: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ButtonTrustAndSave => "Percaya dan Simpan",
+            Self::ButtonTrustOnce => "Kali Ini Saja",
+            Self::ButtonCancel => "Batal",
+            Self::ButtonUpdateAndConnect => "Perbarui Sidik Jari dan Hubungkan",
+            Self::ButtonClose => "Tutup",
+            Self::TitleConfirm => "Verifikasi Sidik Jari Host",
+            Self::IntroFirstTime => {
+                "Ini koneksi pertama ke host ini. Periksa sidik jari sebelum melanjutkan."
+            }
+            Self::TitleKeyTypeChanged => "Tipe Host Key Berubah",
+            Self::IntroKeyTypeChanged => {
+                "Host ini sebelumnya menyimpan kunci bertipe berbeda. Server mungkin di-upgrade, atau seseorang mungkin mencegat koneksi. Lanjutkan hanya bila Anda sendiri yang mengubahnya."
+            }
+            Self::TitleFingerprintChanged => "Sidik Jari Host Berubah",
+            Self::IntroFingerprintChanged => {
+                "Server mungkin dipasang ulang, atau seseorang mungkin mencegat koneksi. Lanjutkan hanya bila Anda sendiri yang mengubahnya."
+            }
+            Self::IntroRevoked => "Kunci ini ditandai dicabut dan tidak dapat dipakai.",
+            Self::TitlePassword => "Masukkan Kata Sandi",
+            Self::TitlePassphrase => "Masukkan Passphrase Kunci",
+            Self::TitleServerAuth => "Autentikasi Server",
+            Self::ReasonSavedPasswordRejected => {
+                "Kata sandi tersimpan ditolak server; masukkan lagi."
+            }
+            Self::UpdateSavedPassword => "Perbarui kata sandi tersimpan dengan ini",
+            Self::UpdateSavedPasswordHint => {
+                "Hanya diperbarui setelah masuk ini berhasil; biarkan tidak dicentang untuk memakai hanya koneksi ini."
+            }
+            Self::NoticeFromServer => "Prompt di bawah dikirim server, bukan ZeeTerm: ",
+        }
+    }
 }
 
 /// 指纹确认对话框上可能出现的按钮。

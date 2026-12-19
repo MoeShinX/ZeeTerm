@@ -90,6 +90,27 @@ impl crate::i18n::Msg for DraftsMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::LockedPrefix if !cfg!(windows) => {
+                "Draf lokal tidak dapat didekripsi (mungkin milik pengguna atau komputer lain, kunci data komputer ini mungkin tidak tersedia, atau berkasnya rusak): "
+            }
+            Self::LockedPrefix => {
+                "Draf lokal tidak dapat didekripsi (mungkin milik pengguna Windows atau komputer lain, atau berkasnya rusak): "
+            }
+            Self::SealFailedPrefix => "Tidak dapat mengenkripsi draf: ",
+            Self::TooManyLockedFiles => "Terlalu banyak draf senama yang tidak dapat didekripsi",
+            Self::TooManyExports => "Terlalu banyak berkas hasil ekspor dengan nama yang sama",
+            Self::JustNow => "baru saja",
+            Self::MinutesAgoSuffix => " menit lalu",
+            Self::HoursAgoSuffix => " jam lalu",
+            Self::DaysAgoSuffix => " hari lalu",
+            Self::ExportPlaintextNote => {
+                "Berkas ini teks biasa dan tidak terenkripsi; hapus bila tidak lagi diperlukan"
+            }
+        }
+    }
 }
 
 /// 草稿正文的加解密。生产里是 [`Dpapi`]；测试换成假的来模拟「换了个 Windows 用户」解不开、加密失败。

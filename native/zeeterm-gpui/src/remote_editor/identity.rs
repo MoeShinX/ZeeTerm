@@ -167,6 +167,22 @@ impl crate::i18n::Msg for IdentityMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Original => "Server asli: ",
+            Self::Current => "; server saat ini: ",
+            Self::NotRecorded => "tidak direkam (disimpan versi lama)",
+            Self::Unavailable => "tidak diketahui",
+            Self::HostKeyDiffers => " (sidik jari host key juga berbeda)",
+            Self::BlockedPrefix => {
+                "Server untuk perubahan ini tidak cocok dengan yang saat ini; tidak ada yang diunggah. "
+            }
+            Self::BlockedSuffix => {
+                ". Untuk menulis ke server saat ini di path yang sama, pilih \"Timpa\" (berkas di sana tidak dibandingkan); bila tidak, pertahankan draf."
+            }
+        }
+    }
 }
 
 #[cfg(test)]

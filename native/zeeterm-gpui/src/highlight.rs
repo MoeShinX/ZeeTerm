@@ -64,6 +64,23 @@ impl Msg for HighlightMsg {
             Self::SuspendedSuffix => " exceeded its match budget and is paused until the next edit",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ColorRed => "Merah",
+            Self::ColorOrange => "Oranye",
+            Self::ColorYellow => "Kuning",
+            Self::ColorGreen => "Hijau",
+            Self::ColorTeal => "Teal",
+            Self::ColorBlue => "Biru",
+            Self::ColorPurple => "Ungu",
+            Self::Custom => "Kustom",
+            Self::SuspendedPrefix => "Aturan ",
+            Self::SuspendedSuffix => {
+                " melebihi anggaran pencocokannya dan dijeda sampai edit berikutnya"
+            }
+        }
+    }
 }
 
 /// 规则最多这么多条（和配置同步的校验一致，对方的包超过就不收）。

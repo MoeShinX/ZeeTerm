@@ -222,6 +222,72 @@ impl Msg for SftpViewMsg {
             Self::SelectedPrefix => "Selected ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::CloseBusyPrefix => "",
+            Self::CloseBusySuffix => {
+                " tugas transfer / hapus belum selesai; menutup jendela akan membatalkannya"
+            }
+            Self::KeepTransferring => "Terus Transfer",
+            Self::CancelAndClose => "Batal dan Tutup",
+            Self::FollowCwd => "Ikuti Direktori Terminal",
+            Self::FollowCwdTooltip => {
+                "Setelah cd di terminal, panel remote mengikuti; mengubahnya manual di panel mematikan ini"
+            }
+            Self::Back => "Kembali (Alt+←)",
+            Self::Forward => "Maju (Alt+→)",
+            Self::Up => "Naik (Backspace)",
+            Self::OpenInTerminalHere => "Buka di Terminal",
+            Self::Refresh => "Muat Ulang (F5)",
+            Self::HideHidden => "Sembunyikan Berkas Tersembunyi",
+            Self::ShowHidden => "Tampilkan Berkas Tersembunyi",
+            Self::Filter => "Filter",
+            Self::CloseLocalPane => "Tutup Panel Lokal",
+            Self::ReadingDir => "Membaca direktori…",
+            Self::NoMatches => "Tidak ada entri yang cocok",
+            Self::NotConnected => "Tidak terhubung",
+            Self::EmptyDir => "Direktori kosong",
+            Self::EmptyHiddenPrefix => "Kosong (",
+            Self::EmptyHiddenSuffix => " tersembunyi)",
+            Self::ShowLocalPane => "Tampilkan Panel Lokal",
+            Self::HideLocalPane => "Sembunyikan Panel Lokal",
+            Self::LocalPaneButton => "Lokal",
+            Self::ThisComputer => "PC Ini",
+            Self::NotUtf8Badge => "Nama non-UTF-8",
+            Self::Cancelling => "Membatalkan…",
+            Self::Cancel => "Batal",
+            Self::RelayRetry => "Coba Lagi via Komputer Ini",
+            Self::Close => "Tutup",
+            Self::CancelDelete => "Batalkan Hapus",
+            Self::ConflictTitlePrefix => "Konflik nama: ",
+            Self::ConflictWaitingPrefix => "",
+            Self::ConflictWaitingSuffix => " lagi menunggu",
+            Self::SourcePrefix => "Sumber ",
+            Self::TargetPrefix => "Target ",
+            Self::Overwrite => "Timpa",
+            Self::Skip => "Lewati",
+            Self::Resume => "Lanjutkan",
+            Self::Rename => "Ganti Nama",
+            Self::OverwriteAll => "Timpa Semua",
+            Self::SkipAll => "Lewati Semua",
+            Self::QueueTitle => "Antrean Transfer",
+            Self::ActiveSuffix => " aktif",
+            Self::Collapse => "Ciutkan",
+            Self::QueueTotalPrefix => "",
+            Self::QueueTotalSuffix => " tugas total",
+            Self::QueueEmpty => {
+                "Belum ada transfer. Klik kanan dan pilih \"Unggah ke Remote / Unduh ke Lokal\", atau seret berkas masuk."
+            }
+            Self::ClearFinished => "Bersihkan yang Selesai",
+            Self::Pause => "Jeda",
+            Self::ResumeTransfer => "Lanjutkan",
+            Self::Retry => "Coba Lagi",
+            Self::CancelTransfer => "Batal",
+            Self::Failed => "Gagal",
+            Self::SelectedPrefix => "Dipilih ",
+        }
+    }
 }
 
 /// 顶部信息行的高度：和标签条、列头同高（32），不比它们高。

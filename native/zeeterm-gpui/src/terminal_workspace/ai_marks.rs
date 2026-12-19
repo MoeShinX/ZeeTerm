@@ -53,6 +53,20 @@ impl Msg for AiMarkMsg {
             Self::Minutes => "{m} min {s} s",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::BeginNamed => "▍AI ({agent})",
+            Self::BeginPlain => "▍AI",
+            Self::Success => "✓ keluar {code} · {time}",
+            Self::Failure => "✗ keluar {code} · {time}",
+            Self::Unknown => "Selesai · {time}",
+            Self::Timeout => "⧗ Timeout, perintah mungkin masih berjalan",
+            Self::Millis => "{n} ms",
+            Self::Seconds => "{n} dtk",
+            Self::Minutes => "{m} mnt {s} dtk",
+        }
+    }
 }
 
 /// 某一种语言的整套标记文案。
