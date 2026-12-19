@@ -106,6 +106,35 @@ impl Msg for ProtocolMsg {
             Self::SshOnlyHint => "Only available for SSH hosts",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TelnetNewlineCrLf => "CR LF (carriage return + line feed)",
+            Self::TelnetNewlineCr => "CR (carriage return)",
+            Self::TelnetNewlineLf => "LF (line feed)",
+            Self::LocalEchoAuto => "Otomatis (ikuti negosiasi server)",
+            Self::LocalEchoOn => "Aktif",
+            Self::LocalEchoOff => "Nonaktif",
+            Self::ParityNone => "Tidak Ada",
+            Self::ParityOdd => "Ganjil",
+            Self::ParityEven => "Genap",
+            Self::ParityMark => "Tandai",
+            Self::ParitySpace => "Spasi",
+            Self::FlowNone => "Tidak Ada",
+            Self::FlowSoftware => "Software (XON/XOFF)",
+            Self::FlowHardware => "Hardware (RTS/CTS)",
+            Self::SerialNewlineCr => "CR (carriage return)",
+            Self::SerialNewlineLf => "LF (line feed)",
+            Self::SerialNewlineCrLf => "CR LF (carriage return + line feed)",
+            Self::BaudNeedsNumber => "Baud rate harus angka (misalnya 115200)",
+            Self::NoSerialPorts => "Tidak ada port serial yang terdeteksi",
+            Self::ChooseSerialPort => "(Pilih port serial)",
+            Self::DeviceNotDetectedSuffix => " (tidak terdeteksi saat ini)",
+            Self::SerialTag => "Serial",
+            Self::SerialUnselected => "Tidak ada port serial yang dipilih",
+            Self::SshOnlyHint => "Hanya tersedia untuk host SSH",
+        }
+    }
 }
 
 /// 表单里能挂错误提示的位置。核心库只给一句中文原因，靠 [`locate_error`] 找到该落在哪。

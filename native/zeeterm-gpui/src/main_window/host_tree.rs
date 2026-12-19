@@ -33,6 +33,12 @@ impl Msg for HostTreeMsg {
             Self::Ungrouped => "Ungrouped",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Ungrouped => "Tanpa Grup",
+        }
+    }
 }
 
 /// 「未分组」那一行的名字（渲染和搜索匹配都按它）：跟随界面语言。

@@ -98,6 +98,34 @@ impl crate::i18n::Msg for RecoveryMsg {
             Self::ByteSuffix => " ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::RuntimeFailed => "Runtime latar belakang gagal dimulai",
+            Self::SavedAsPrefix => "Tersimpan ke ",
+            Self::SavedAsMid => " (",
+            Self::SavedAsClose => ")",
+            Self::AllHandled => "Semua draf dari sesi sebelumnya sudah ditangani",
+            Self::Recover => "Buka dan Pulihkan",
+            Self::Reupload => "Unggah Lagi",
+            Self::Overwrite => "Timpa Berkas di Server",
+            Self::SaveAs => "Simpan ke Berkas Lokal",
+            Self::DiscardConfirm => "Konfirmasi Buang",
+            Self::Discard => "Buang",
+            Self::DraftNote => {
+                "Konten editor belum tersimpan dari sesi sebelumnya (aplikasi keluar sebelum dapat disimpan)."
+            }
+            Self::UnknownReason => {
+                "Tidak dapat memastikan berkas ini berubah (tidak dapat dibaca, atau berkas server yang cocok tidak diketahui), jadi dipertahankan untuk jaga-jaga. Tinjau konten sebelum memutuskan."
+            }
+            Self::Processing => "Memproses…",
+            Self::Intro => {
+                "Aplikasi tidak mati bersih terakhir kali. Berkas ini diubah lokal tetapi tidak pernah diunggah; masih tersimpan. Pilih cara menanganinya."
+            }
+            Self::Later => "Tangani Nanti",
+            Self::ByteSuffix => " ",
+        }
+    }
 }
 
 /// 恢复提示的界面状态。

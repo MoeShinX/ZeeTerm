@@ -62,6 +62,22 @@ impl Msg for WelcomeMsg {
             Self::RecentHosts => "Recent Connections",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Subtitle => "Terminal SSH / Telnet / serial yang bersih",
+            Self::Hint if cfg!(target_os = "macos") => {
+                "Klik dua kali host di kiri untuk terhubung, atau tekan Cmd+T untuk tab baru"
+            }
+            Self::Hint => {
+                "Klik dua kali host di kiri untuk terhubung, atau tekan Ctrl+Shift+T untuk tab baru"
+            }
+            Self::QuickConnect => "Hubungkan Cepat",
+            Self::NewHost => "Host Baru",
+            Self::ImportSsh => "Impor dari Konfigurasi SSH",
+            Self::RecentHosts => "Koneksi Terbaru",
+        }
+    }
 }
 
 /// 大标题（产品名）。

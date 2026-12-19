@@ -249,6 +249,90 @@ impl Msg for X11Msg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::RunningOwnedPrefix => "Berjalan (dimulai ZeeTerm, display :",
+            Self::RunningOwnedSuffix => ")",
+            Self::RunningPrefix => "Berjalan (display :",
+            Self::RunningSuffix => ")",
+            Self::InstalledPrefix => "Terpasang ",
+            Self::InstalledBare => "Terpasang",
+            Self::NotInstalled => "Tidak terpasang",
+            Self::DownloadPrefix => "Mengunduh VcXsrv: ",
+            Self::DownloadParenOpen => " (",
+            Self::DownloadPercentSuffix => "%)",
+            Self::DownloadNoSize => "Mengunduh VcXsrv…",
+            Self::VerifyThenUac => {
+                "Terunduh dan terverifikasi. Klik “Yes” di prompt User Account Control Windows, lalu tunggu instalasi selesai…"
+            }
+            Self::CancelledInstall => "Instalasi dibatalkan",
+            Self::CancelledInstallPeriod => "Instalasi dibatalkan.",
+            Self::Placeholder => "misalnya localhost:0",
+            Self::NeedsXServer => "Program display X diperlukan",
+            Self::HostQuoteOpen => "“",
+            Self::PromptSuffix => {
+                "” memiliki penerusan X11 aktif, tetapi komputer ini tidak memiliki X server yang dapat dipakai (seperti VcXsrv). Tanpa itu, program grafis remote tidak dapat ditampilkan."
+            }
+            Self::InstallNow => "Pasang VcXsrv",
+            Self::InstallNotePrompt => {
+                "Mengunduh dari halaman rilis resmi, memverifikasinya, lalu memasang; Windows menampilkan prompt izin (UAC), klik “Yes”."
+            }
+            Self::AlreadyInstalledSettings => "Saya sudah punya X server lain; buka pengaturan",
+            Self::SkipOnce => "Lanjutkan tanpa X11 kali ini",
+            Self::Cancel => "Batal",
+            Self::Auto => "Otomatis",
+            Self::CustomDisplay => "Display Tertentu",
+            Self::Save => "Simpan",
+            Self::CloseOwnedTitle => "Tutup X server yang dimulai ZeeTerm saat ZeeTerm keluar",
+            Self::CloseOwnedDescription => {
+                "Hanya menutup VcXsrv yang dimulai run ZeeTerm ini; X server yang Anda mulai sendiri tidak pernah tersentuh."
+            }
+            Self::Detecting => "Mendeteksi…",
+            Self::Recheck => "Periksa Lagi",
+            Self::StatusPrefix => "Status: ",
+            Self::InstallFailedPrefix => "Instalasi gagal: ",
+            Self::InstallNotePrefix => {
+                "Instal sekali klik mengunduh installer dari halaman rilis VcXsrv resmi (sekitar "
+            }
+            Self::InstallNoteSuffix => {
+                "), memverifikasi SHA-256 yang disematkan dan baru menjalankannya; Windows menampilkan prompt User Account Control (UAC), klik “Yes”. ZeeTerm tidak membundel VcXsrv."
+            }
+            Self::X11Forwarding => "Penerusan X11",
+            Self::X11CardDescription => {
+                "Saat menghubungkan ke host SSH dengan penerusan X11, tampilkan program grafis remote di X server mesin ini. Sakelar per-host ada di Properti Host → Koneksi."
+            }
+            Self::SourceTitle => "Sumber Display X",
+            Self::SourceDescription => {
+                "Otomatis: pakai X server yang sudah berjalan, atau mulai VcXsrv bila tidak ada. Display tertentu: hubungkan ke X server yang Anda kelola sendiri (X410, MobaXterm, dan sebagainya)."
+            }
+            Self::InstalledNotice => {
+                "VcXsrv terpasang; Anda sekarang dapat terhubung ke host dengan X11 aktif"
+            }
+            Self::PlaceholderLinux => "misalnya :0 atau localhost:10",
+            Self::PromptSuffixLinux if cfg!(target_os = "macos") => {
+                "” memiliki penerusan X11 aktif, tetapi Mac ini tidak memiliki X server yang dapat dipakai (variabel DISPLAY tidak diatur). Versi macOS belum mendukung XQuartz; tanpa X server, program grafis remote tidak dapat ditampilkan."
+            }
+            Self::PromptSuffixLinux => {
+                "” memiliki penerusan X11 aktif, tetapi komputer ini tidak memiliki X server yang dapat dipakai (variabel DISPLAY tidak diatur). Di Linux X server berasal dari Xwayland (desktop Wayland) atau Xorg; tanpa itu, program grafis remote tidak dapat ditampilkan."
+            }
+            Self::SpecifyDisplaySettings => "Tentukan display di pengaturan",
+            Self::SourceDescriptionLinux if cfg!(target_os = "macos") => {
+                "Otomatis: pakai X server yang ditunjuk variabel DISPLAY (versi macOS belum mendukung XQuartz). Display tertentu: hubungkan ke display yang Anda berikan, misalnya localhost:10."
+            }
+            Self::SourceDescriptionLinux => {
+                "Otomatis: pakai X server sesi desktop saat ini (variabel DISPLAY; desktop Wayland memerlukan Xwayland, desktop Xorg sudah punya bawaan). Display tertentu: hubungkan ke display yang Anda berikan, misalnya :1 atau localhost:10."
+            }
+            Self::SessionServerTitle => "X Server Lokal",
+            Self::SessionDisplayPrefix => "Memakai display sesi saat ini ",
+            Self::NoSessionDisplay if cfg!(target_os = "macos") => {
+                "Tidak Ada (variabel DISPLAY tidak diatur; versi macOS belum mendukung XQuartz)"
+            }
+            Self::NoSessionDisplay => {
+                "Tidak Ada (variabel DISPLAY tidak diatur; diperlukan Xwayland atau Xorg)"
+            }
+        }
+    }
 }
 
 // ---- 纯逻辑 ----

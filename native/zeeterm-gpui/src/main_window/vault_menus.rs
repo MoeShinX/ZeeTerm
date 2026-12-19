@@ -49,6 +49,17 @@ impl Msg for VaultMenuMsg {
             Self::SortByName => "Sort by Name",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::NewSubgroup => "Subgrup Baru",
+            Self::Rename => "Ganti Nama",
+            Self::DeleteGroup => "Hapus Grup",
+            Self::NewGroup => "Grup Baru",
+            Self::AdoptUngrouped => "Ganti Nama (Buat Grup)…",
+            Self::SortByName => "Urutkan berdasarkan Nama",
+        }
+    }
 }
 
 /// 「移动到分组」子菜单里的一项。

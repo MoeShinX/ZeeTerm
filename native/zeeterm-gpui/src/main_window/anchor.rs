@@ -51,6 +51,19 @@ impl Msg for AnchorMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::QuickName => "Hubungkan cepat",
+            Self::QuoteOpen => "“",
+            Self::QuoteClose => "”",
+            Self::RefusedMid => " tidak dapat menjadi target: ",
+            Self::RefusedSuffix => "; percakapan ini tetap tidak terikat untuk saat ini",
+            Self::NotConnectedSuffix => {
+                " belum terhubung, jadi percakapan ini tetap tidak terikat untuk saat ini"
+            }
+        }
+    }
 }
 
 /// 用户 `@` 进来的一台主机，留在对话范围里直到用户 × 掉。

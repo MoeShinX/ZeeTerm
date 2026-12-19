@@ -166,6 +166,48 @@ impl Msg for DockMsg {
             Self::AskAiPromptPrefix => "Please explain and analyze this terminal output:",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::AiOnlyInTerminal => "Panel AI hanya tersedia di tab terminal",
+            Self::FileOnlyInTerminal => "Panel berkas hanya tersedia di tab terminal",
+            Self::TooNarrow => "Jendela terlalu sempit untuk kedua panel; panel AI diciutkan",
+            Self::AllowAll => "Izinkan Semua",
+            Self::CancelAndClose => "Batal dan Tutup",
+            Self::Quit => "Keluar",
+            Self::SftpNotConnected => "Sesi SFTP ini belum terhubung; pindahkan setelah terhubung",
+            Self::AiAssistant => "Asisten AI",
+            Self::FilePanelTitle => "Berkas",
+            Self::FilePanelFeature => "Panel berkas — ",
+            Self::ShowLocalBar => "Tampilkan Panel Lokal",
+            Self::HideLocalBar => "Sembunyikan Panel Lokal",
+            Self::LocalBar => "Lokal",
+            Self::OpenInNewTab => "Buka di Tab Baru",
+            Self::NonSshPrefix => "Ini adalah ",
+            Self::NonSshSuffix => " host; panel berkas hanya tersedia untuk host SSH.",
+            Self::NoHostRecord => {
+                "Terminal ini tidak memiliki catatan host (hubungkan cepat) atau tidak terhubung ke host, jadi panel berkas tidak tersedia."
+            }
+            Self::OpeningSftp => "Membuka SFTP…",
+            Self::CloseAiPanel => "Tutup Panel AI",
+            Self::CloseFilePanel => "Tutup Panel Berkas",
+            Self::CloseTab => "Tutup Tab",
+            Self::MoveToFileWindow => "Pindah ke Jendela Berkas",
+            Self::Reconnect => "Sambungkan Kembali",
+            Self::DockBesideTerminal => "Dock di Samping Terminal",
+            Self::DockTip => {
+                "Dock tab ini di samping terminal host ini (koneksi dan transfer tetap berjalan)"
+            }
+            Self::DockNoTerminal => {
+                "Host ini tidak memiliki tab terminal terbuka untuk didock di sampingnya (panel harus berada di tab terminal)"
+            }
+            Self::DockPanelBusy => {
+                "Panel berkas di samping terminal host ini masih memiliki transfer berjalan; tunggu selesai dulu"
+            }
+            Self::Close => "Tutup",
+            Self::AskAiPromptPrefix => "Jelaskan dan analisis keluaran terminal ini:",
+        }
+    }
 }
 
 /// 「问 AI」预填提示的最大字符数：防止选中整屏超大日志把输入框卡死。

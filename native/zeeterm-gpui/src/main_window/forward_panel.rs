@@ -212,6 +212,69 @@ impl Msg for ForwardPanelMsg {
             Self::QuickForwardHostUnsupported => "This host does not support port forwarding",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::BindPort => "Port dengar",
+            Self::TargetPort => "Port target",
+            Self::PortRangeSuffix => " harus antara 1 dan 65535",
+            Self::BindHostRequired => "Alamat dengar tidak boleh kosong",
+            Self::DestHostRequired => "Alamat target tidak boleh kosong",
+            Self::RuleLocal => "Penerusan lokal",
+            Self::RuleRemote => "Penerusan remote",
+            Self::ListeningPrefix => "Server sebenarnya mendengarkan di ",
+            Self::ListeningMiddle => " · ",
+            Self::CounterPrefix => "Aktif ",
+            Self::CounterConnections => " koneksi · ",
+            Self::CounterTotal => " total · ↑",
+            Self::CounterSeparator => " ↓",
+            Self::NamePlaceholder => "mis. Database",
+            Self::DeleteTitlePrefix => "Hapus penerusan \"",
+            Self::DeleteTitleSuffix => "\"?",
+            Self::DeleteMessage => "Aturan akan dihapus; penerusan yang berjalan dihentikan dulu.",
+            Self::Delete => "Hapus",
+            Self::Title => "Penerusan Port",
+            Self::TitleHostMiddle => " · ",
+            Self::PhaseNotStarted => "Belum dimulai",
+            Self::PhaseStarting => "Menghubungkan…",
+            Self::PhaseFailed => "Kesalahan",
+            Self::PhaseRunning => "Berjalan",
+            Self::Stop => "Berhenti",
+            Self::Start => "Mulai",
+            Self::EmptyTitle => "Belum ada aturan penerusan port",
+            Self::EmptyDetail => {
+                "Penerusan lokal memetakan port di sisi server (seperti database) ke komputer ini; penerusan remote sebaliknya, membiarkan server mencapai komputer ini."
+            }
+            Self::NewForward => "Penerusan Baru",
+            Self::NoMatches => "Tidak ada aturan penerusan yang cocok.",
+            Self::KindLocal => "Penerusan lokal (-L): port lokal → sisi server",
+            Self::KindRemote => "Penerusan remote (-R): port server → sisi lokal",
+            Self::EditTitle => "Ubah Penerusan",
+            Self::NewTitle => "Penerusan Baru",
+            Self::HostLabel => "Host",
+            Self::NameLabel => "Nama",
+            Self::DirectionLabel => "Arah",
+            Self::BindHostLocal => "Alamat dengar lokal",
+            Self::BindHostRemote => "Alamat dengar server",
+            Self::PortLabel => "Port",
+            Self::DestLocal => "Alamat target (dari server)",
+            Self::DestRemote => "Alamat target (dari komputer ini)",
+            Self::NonLoopbackWarning => {
+                "Alamat dengar bukan loopback: mesin lain di jaringan yang sama juga dapat terhubung ke port ini."
+            }
+            Self::AutoStartRow => "Mulai otomatis bila terhubung ke host ini",
+            Self::AutoStartHint => "Mulai bersama tab terminalnya.",
+            Self::Cancel => "Batal",
+            Self::Save => "Simpan",
+            Self::CountSuffix => " aturan",
+            Self::InspectListening => "Port mendengarkan",
+            Self::QuickForwardAlreadyRunningPrefix => "Penerusan lokal sudah berjalan di ",
+            Self::QuickForwardStartingPrefix => "Memulai penerusan lokal di ",
+            Self::QuickForwardCreatedPrefix => "Dibuat; memulai penerusan lokal di ",
+            Self::QuickForwardStartingSuffix => "…",
+            Self::QuickForwardHostUnsupported => "Host ini tidak mendukung penerusan port",
+        }
+    }
 }
 
 /// 监听地址是不是回环（不是的话要提醒：同一网络里的其他机器也能连上）。

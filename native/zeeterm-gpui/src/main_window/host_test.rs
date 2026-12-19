@@ -750,6 +750,40 @@ impl crate::i18n::Msg for HostTestMsg {
             Self::Colon => ": ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ProxyNotChosen => "Proksi tertentu dipilih, tetapi tidak ada yang dipilih",
+            Self::ChooseSerialDevice => "Pilih atau masukkan perangkat serial",
+            Self::ChooseJumpHost => "Pilih jump host",
+            Self::JumpLabelPrefix => "Jump host ",
+            Self::TargetLabelPrefix => "Target ",
+            Self::TaskEndedUnexpectedly => "Tugas uji berakhir tak terduga",
+            Self::SerialOpenTimeout => {
+                "Membuka port serial tidak kembali dalam 10 detik (driver mungkin macet)"
+            }
+            Self::RuntimeUnavailable => {
+                "Runtime latar belakang tidak berjalan, jadi koneksi tidak dapat diuji"
+            }
+            Self::CopiedDetail => "Detail uji disalin",
+            Self::DefaultTestName => "uji",
+            Self::ItemConnectivity => "Konektivitas",
+            Self::ItemIdentity => "Identitas server",
+            Self::ItemLogin => "Masuk",
+            Self::StatePassed => "lolos",
+            Self::StatePending => "untuk diverifikasi",
+            Self::StateFailed => "gagal",
+            Self::IdentityMatched => "cocok dengan catatan tersimpan",
+            Self::IdentityUnconfirmed => "belum terkonfirmasi, diperiksa pada koneksi pertama",
+            Self::IdentityChanged => "berbeda dari catatan tersimpan",
+            Self::IdentityRevoked => "dicabut",
+            Self::IdentityUnreadable => "catatan kepercayaan tidak dapat dibaca",
+            Self::IdentityOtherKeyTypes => {
+                "tipe kunci berbeda dari yang tersimpan, perlu diperiksa"
+            }
+            Self::Colon => ": ",
+        }
+    }
 }
 
 #[cfg(test)]

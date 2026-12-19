@@ -182,6 +182,65 @@ impl Msg for ProxyPanelMsg {
             Self::CountSuffix => " total",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NameHostRequired => "Nama dan alamat proksi tidak boleh kosong",
+            Self::PortRange => "Port harus antara 1 dan 65535",
+            Self::DeleteDefaultMessage => {
+                "Ini proksi SSH default saat ini; host yang mengikuti default akan beralih ke koneksi langsung setelah dihapus. Proksi yang langsung dipakai host mana pun tidak dapat dihapus."
+            }
+            Self::DeleteMessage => {
+                "Proksi yang langsung dipakai host mana pun tidak dapat dihapus; alihkan host itu dulu."
+            }
+            Self::UsernameOptional => "Nama pengguna (opsional)",
+            Self::Password => "Kata Sandi",
+            Self::CantCheckTitle => "Tidak dapat memeriksa apakah ada host yang memakainya",
+            Self::ReadHostsFailedPrefix => "Tidak dapat membaca host: ",
+            Self::DeleteTitlePrefix => "Hapus proksi \"",
+            Self::DeleteTitleSuffix => "\"?",
+            Self::CantDeleteTitlePrefix => "Tidak dapat menghapus proksi \"",
+            Self::CantDeleteTitleSuffix => "\"",
+            Self::Delete => "Hapus",
+            Self::ClearTitlePrefix => "Bersihkan kata sandi yang tersimpan di proksi \"",
+            Self::ClearTitleSuffix => "\"?",
+            Self::ClearMessage => {
+                "Hanya kata sandi tersimpan yang dibersihkan; semua lain tetap. Ini tidak dapat dibatalkan."
+            }
+            Self::Clear => "Bersihkan",
+            Self::CantClearTitle => "Tidak dapat dibersihkan",
+            Self::ClearedPrefix => "Kata sandi yang tersimpan di \" dibersihkan",
+            Self::ClearedSuffix => "\"",
+            Self::NoDefaultProxy => "Tidak ada proksi default",
+            Self::ParenOpen => " (",
+            Self::ParenClose => ")",
+            Self::DefaultSectionTitle => "Proksi Default",
+            Self::DefaultNote => {
+                "Host yang mengikuti proksi default (termasuk hubungkan cepat) semua memakai ini."
+            }
+            Self::NoProxiesNote => {
+                "Belum ada proksi. Klik \"Proksi Baru\" di kanan atas untuk menambah."
+            }
+            Self::Edit => "Ubah",
+            Self::ProxyListTitle => "Daftar Proksi",
+            Self::NoProxiesTitle => "Belum ada proksi",
+            Self::NewProxy => "Proksi Baru",
+            Self::NoMatches => "Tidak ada proksi yang cocok.",
+            Self::EditTitle => "Ubah Proksi",
+            Self::NewTitle => "Proksi Baru",
+            Self::NameLabel => "Nama",
+            Self::TypeLabel => "Tipe",
+            Self::AddressLabel => "Alamat",
+            Self::PortLabel => "Port",
+            Self::PasswordStoredHint => "Kata sandi tersimpan · kosongkan untuk mempertahankan",
+            Self::PasswordKeepHint => "Kosongkan untuk tetap memakai",
+            Self::ClearPassword => "Bersihkan Kata Sandi",
+            Self::Cancel => "Batal",
+            Self::Save => "Simpan",
+            Self::PanelTitle => "Proksi",
+            Self::CountSuffix => " total",
+        }
+    }
 }
 
 pub const PROXY_KINDS: [(ProxyKind, &str); 2] = [

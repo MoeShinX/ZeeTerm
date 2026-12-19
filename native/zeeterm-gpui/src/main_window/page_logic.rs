@@ -115,6 +115,37 @@ impl Msg for PageMsg {
             Self::FieldProxy => "Proxy",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::SortManual => "Manual",
+            Self::SortRecent => "Terbaru",
+            Self::SortName => "Nama",
+            Self::SortPrefix => "Urutkan: ",
+            Self::SortCycleHint => " (klik untuk berganti: Manual / Terbaru / Nama)",
+            Self::OrderModeHint => "Beralih ke urutan Manual untuk mengurutkan ulang",
+            Self::OrderSearchHint => "Bersihkan pencarian untuk mengurutkan ulang",
+            Self::TopLevel => "Tingkat atas",
+            Self::Ungrouped => "Tanpa Grup",
+            Self::TopLevelOption => "(Tingkat atas)",
+            Self::TopLevelMove => "Tingkat atas (tanpa grup)",
+            Self::UngroupedMove => "Tanpa Grup",
+            Self::DeleteGroupTop => "Host dalam grup ini pindah ke tingkat atas dan tidak dihapus.",
+            Self::DeleteGroupUngrouped => {
+                "Host dalam grup ini menjadi tanpa grup dan tidak dihapus."
+            }
+            Self::FieldProtocol => "Protokol",
+            Self::FieldName => "Nama",
+            Self::FieldDevice => "Perangkat",
+            Self::FieldBaud => "Baud rate",
+            Self::FieldAddress => "Host",
+            Self::FieldUsername => "Nama Pengguna",
+            Self::FieldPassword => "Kata Sandi",
+            Self::FieldPort => "Port",
+            Self::FieldJump => "Jump host",
+            Self::FieldProxy => "Proksi",
+        }
+    }
 }
 
 // ---- 显示选项（本机布局设置，键名和 0.2.14 一致） ----

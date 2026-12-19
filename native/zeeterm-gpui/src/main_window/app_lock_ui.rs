@@ -144,6 +144,51 @@ impl Msg for KeyStoreMsg {
             Self::ResetDone => "Reset. Please enter the passwords you need again",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::CardTitle => "Penyimpanan kata sandi tersimpan",
+            Self::RowTitle => "Kunci enkripsi disimpan di",
+            Self::InKeyring if cfg!(target_os = "macos") => "Keychain macOS",
+            Self::InKeyring => "Keyring sistem",
+            Self::InKeyringDetail if cfg!(target_os = "macos") => {
+                "Kata sandi tersimpan dan passphrase kunci dienkripsi dengan kunci lokal. Kunci itu disimpan di Keychain macOS (keychain login), yang melindunginya."
+            }
+            Self::InKeyringDetail => {
+                "Kata sandi tersimpan dan passphrase kunci dienkripsi dengan kunci lokal. Kunci itu disimpan di keyring sistem (Secret Service), yang melindunginya."
+            }
+            Self::InFile => "Berkas lokal",
+            Self::InFileDetail if cfg!(target_os = "macos") => {
+                "Folder data berisi berkas vault.key, jadi kunci enkripsi diambil darinya. Hanya dilindungi izin berkas (hanya dapat dibaca pengguna saat ini), yang lebih lemah daripada keyring sistem. ZeeTerm tidak pernah membuat berkas ini di macOS."
+            }
+            Self::InFileDetail => {
+                "Tidak ditemukan layanan keyring sistem, jadi kunci enkripsi disimpan di berkas vault.key dalam folder data. Hanya dilindungi izin berkas (hanya dapat dibaca pengguna saat ini), yang lebih lemah daripada keyring sistem. Berkas tetap dipakai walau layanan keyring dipasang belakangan."
+            }
+            Self::Loading => "Memeriksa…",
+            Self::LoadingDetail => "Memeriksa kunci enkripsi dengan keyring sistem.",
+            Self::Failed => "Tidak dapat dibaca saat ini",
+            Self::FailedDetail if cfg!(target_os = "macos") => {
+                "Kunci enkripsi tidak dapat diperoleh (keychain terkunci, atau akses ditolak atau dibatalkan). Menyimpan dan melihat kata sandi akan gagal sampai Anda membuka kunci keychain dan mencoba lagi, memilih Allow saat macOS meminta; ZeeTerm tidak akan beralih ke berkas lokal sendiri."
+            }
+            Self::FailedDetail => {
+                "Kunci enkripsi tidak dapat diperoleh (keyring terkunci, pembukaan kunci dibatalkan, atau layanan gagal). Menyimpan dan melihat kata sandi akan gagal sampai Anda membuka kunci keyring sistem dan mencoba lagi; ZeeTerm tidak akan beralih ke berkas lokal sendiri."
+            }
+            Self::KeyMissing => "Kunci tidak ditemukan di keyring",
+            Self::KeyMissingDetail if cfg!(target_os = "macos") => {
+                "Kunci ZeeTerm tidak ada di Keychain macOS (folder data mungkin disalin ke Mac lain, pengguna mungkin berubah, atau keychain direset), jadi kata sandi tersimpan tidak dapat didekripsi. Bila kembali ke Mac atau pengguna asli memulihkannya, coba itu dulu; bila benar-benar hilang, Anda dapat mengatur ulang kata sandi tersimpan dan memasukkannya lagi."
+            }
+            Self::KeyMissingDetail => {
+                "Kunci ZeeTerm tidak ada di keyring sistem (lingkungan desktop atau pengguna mungkin berubah, atau keyring direset), jadi kata sandi tersimpan tidak dapat didekripsi. Bila kembali ke lingkungan desktop atau pengguna asli memulihkannya, coba itu dulu; bila benar-benar hilang, Anda dapat mengatur ulang kata sandi tersimpan dan memasukkannya lagi."
+            }
+            Self::ResetButton => "Atur ulang kata sandi tersimpan",
+            Self::ResetConfirmTitle => "Atur ulang kata sandi tersimpan?",
+            Self::ResetConfirmBody => {
+                "Ini menghapus semua kata sandi terenkripsi yang tersimpan lokal, passphrase kunci, private key hasil impor, kata sandi proksi, dan API key endpoint AI (kredensial, host, dan proksi itu sendiri tetap), dan Anda perlu memasukkannya lagi. Ini tidak dapat dibatalkan."
+            }
+            Self::ResetConfirmOk => "Atur Ulang",
+            Self::ResetDone => "Diatur ulang. Masukkan lagi kata sandi yang diperlukan",
+        }
+    }
 }
 
 /// 锁按钮的悬停说明。快捷键部分（Ctrl+Alt+L）两个语言下都不译，只译「锁定 ZeeTerm」。
@@ -419,6 +464,108 @@ impl Msg for LockUiMsg {
             Self::PasswordMismatch => "The two passwords do not match",
             Self::EnterOldPassword => "Enter the current password",
             Self::EnterCurrentPassword => "Enter the current password",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::LockTooltip => "Kunci ZeeTerm (Ctrl+Alt+L)",
+            Self::MenuLockNow => "Kunci Sekarang",
+            Self::MenuChangePassword => "Ganti Kata Sandi Kunci…",
+            Self::MenuSettings => "Pengaturan Kunci Aplikasi…",
+            Self::IdleNever => "Tidak pernah",
+            Self::IdleMinutesSuffix => " mnt",
+            Self::WindowsVerifyFailed => {
+                "Verifikasi akun Windows gagal; kata sandi kunci tidak diatur ulang"
+            }
+            Self::WindowsVerifyUnavailable => {
+                "Akun Windows tidak dapat diverifikasi di komputer ini; kata sandi kunci tidak dapat diatur ulang"
+            }
+            Self::DialogEnableTitle => "Atur Kata Sandi Kunci",
+            Self::DialogChangeTitle => "Ganti Kata Sandi Kunci",
+            Self::DialogDisableTitle => "Matikan Kunci Aplikasi",
+            Self::DialogResetTitle => "Atur Ulang Kata Sandi Kunci",
+            Self::DialogEnableDescription => {
+                "Selama terkunci, semua isi jendela tertutup dan koneksi tetap berjalan di latar belakang. Kata sandi hanya disimpan di komputer ini dan tidak dapat dipulihkan."
+            }
+            Self::DialogChangeDescription => {
+                "Mengganti kata sandi memerlukan kata sandi saat ini dulu."
+            }
+            Self::DialogDisableDescription => {
+                "Mematikan kunci aplikasi memerlukan kata sandi kunci saat ini."
+            }
+            Self::DialogResetDescription => {
+                "Anda sudah memverifikasi bahwa Anda pengguna Windows komputer ini. Atur kata sandi baru; yang lama berhenti bekerja."
+            }
+            Self::LabelNewPassword => "Kata sandi baru",
+            Self::LabelRepeat => "Masukkan lagi",
+            Self::LabelOldPassword => "Kata sandi saat ini",
+            Self::LabelRepeatNew => "Masukkan kata sandi baru lagi",
+            Self::LabelCurrentPassword => "Kata sandi saat ini",
+            Self::OkEnable => "Aktifkan",
+            Self::OkChange => "Ganti",
+            Self::OkDisable => "Matikan",
+            Self::OkReset => "Atur Ulang",
+            Self::SuccessEnabled => "Kunci aplikasi aktif",
+            Self::SuccessChanged => "Kata sandi kunci diubah",
+            Self::SuccessDisabled => "Kunci aplikasi dimatikan",
+            Self::SuccessReset => "Kata sandi kunci diatur ulang",
+            Self::Cancel => "Batal",
+            Self::Processing => "Memproses…",
+            Self::WrongOldPassword => "Kata sandi saat ini salah",
+            Self::WrongPassword => "Kata sandi salah",
+            Self::SentenceEnd => ". ",
+            Self::SwitchLabel => "Aktifkan kunci aplikasi",
+            Self::SwitchDescription => {
+                "Bila terkunci, semua isi jendela tertutup dan kata sandi kunci diperlukan untuk melanjutkan; koneksi, transfer, dan AI tetap berjalan di latar belakang."
+            }
+            Self::PasswordRowTitle => "Kata sandi kunci",
+            Self::PasswordReadableDescription => {
+                "Mengganti atau mematikannya memerlukan kata sandi saat ini."
+            }
+            Self::PasswordUnreadableDescription => {
+                "Catatan kata sandi tidak dapat dibaca; pakai \"Lupa kata sandi\" di bawah untuk mengaturnya ulang."
+            }
+            Self::ReadFailedDescription => {
+                "Pengaturan kunci tidak dapat dibaca sekarang, jadi tidak diketahui apakah kunci diatur. Diperlakukan sebagai aktif dan tidak dapat diubah di sini. Pilih Coba Lagi di layar kunci, atau buka lagi ZeeTerm."
+            }
+            Self::ChangePassword => "Ganti Kata Sandi…",
+            Self::DisableLock => "Matikan Kunci Aplikasi",
+            Self::IdleRowTitle => "Kunci otomatis saat idle",
+            Self::IdleRowDescription => {
+                "Aktivitas keyboard dan mouse di jendela ZeeTerm dihitung, termasuk jendela latar belakang. Memerlukan kunci aplikasi aktif."
+            }
+            Self::TrayRowTitle => "Kunci saat diminimalkan ke tray",
+            Self::TrayRowDescription => {
+                "Terkunci bila jendela diminimalkan ke tray; membuka kembali dari tray menampilkan layar kunci. Memerlukan kunci aplikasi aktif."
+            }
+            Self::StartRowTitle => "Kunci saat startup",
+            Self::StartDescriptionEnabled => {
+                "Bila aktif, ZeeTerm menampilkan layar kunci tiap startup; tidak ada host atau terminal yang terlihat dan tidak ada yang dipulihkan atau dihubungkan sebelum membuka kunci. Membuka dari tray atau klik dua kali ikon lagi juga menampilkan layar kunci."
+            }
+            Self::StartDescriptionDisabled => {
+                "Aktifkan kunci aplikasi dan atur kata sandi sebelum mengaktifkan ini."
+            }
+            Self::ForgotRowTitle => "Lupa kata sandi",
+            Self::ForgotRowDescription => {
+                "Kata sandi tidak dapat dipulihkan. Anda dapat memverifikasi bahwa Anda pengguna komputer ini dengan Windows Hello / PIN (atau kata sandi masuk Windows), lalu atur kata sandi baru."
+            }
+            Self::ForgotRowDescriptionNoOs => {
+                "Kata sandi tidak dapat dipulihkan, dan sistem ini tidak memiliki verifikasi identitas OS yang dapat mengaturnya ulang. Bila benar-benar lupa, keluar ZeeTerm, ganti nama atau hapus zeeterm.db (beserta zeeterm.db-wal dan zeeterm.db-shm) di folder data, lalu buka lagi; host tersimpan, kredensial, dan data lokal lain ikut terhapus, dan dapat dipulihkan dari sinkronisasi atau cadangan."
+            }
+            Self::ForgotBusy => "Memverifikasi…",
+            Self::ForgotRowButton => "Verifikasi Akun Windows dan Atur Ulang…",
+            Self::SectionTitle => "Kunci Aplikasi",
+            Self::AutoLockGroup => "Kunci Otomatis",
+            Self::SectionDescription => {
+                "Kata sandi kunci dan opsi ini hanya disimpan di komputer ini; tidak disinkronkan atau termasuk dalam cadangan."
+            }
+            Self::PasswordTooShortPrefix => "Kata sandi minimal ",
+            Self::PasswordTooLongPrefix => "Kata sandi maksimal ",
+            Self::PasswordLengthSuffix => " karakter",
+            Self::PasswordMismatch => "Kedua kata sandi tidak sama",
+            Self::EnterOldPassword => "Masukkan kata sandi saat ini",
+            Self::EnterCurrentPassword => "Masukkan kata sandi saat ini",
         }
     }
 }

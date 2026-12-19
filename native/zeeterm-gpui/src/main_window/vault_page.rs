@@ -97,6 +97,30 @@ impl crate::i18n::Msg for VaultMsg {
             Self::HostCountSuffix => " ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::AllHosts => "Semua host",
+            Self::Group => "Grup",
+            Self::CompactTip => "Ringkas (klik untuk nyaman)",
+            Self::ComfortableTip => "Nyaman (klik untuk ringkas)",
+            Self::GridView => "Tampilan grid",
+            Self::ListView => "Tampilan daftar",
+            Self::NoMatchPrefix => "Tidak ada host yang cocok dengan \"",
+            Self::NoMatchSuffix => "",
+            Self::NoHosts => "Belum ada host",
+            Self::AddHint => "Tambah host dan klik dua kali untuk terhubung.",
+            Self::NewHost => "Host Baru",
+            Self::ImportSsh => "Impor dari Konfigurasi SSH",
+            Self::QuickHint => {
+                "Anda juga dapat mengetik user@host:port di kotak cari dan tekan Enter untuk terhubung tanpa menyimpan."
+            }
+            Self::Properties => "Properti…",
+            Self::Connect => "Hubungkan",
+            Self::OldAlgorithm => "Algoritma legacy",
+            Self::HostCountSuffix => " ",
+        }
+    }
 }
 
 /// 网格里一张卡片的最小宽度和间距（紧凑 / 舒适，同 0.2.14 的 `minmax(210px | 240px, 1fr)`）。

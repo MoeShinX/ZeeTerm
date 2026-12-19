@@ -69,6 +69,25 @@ impl Msg for TabMsg {
             Self::SshOnlyHint => "Only available for SSH hosts",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DuplicateSession => "Gandakan Sesi",
+            Self::DuplicateSerial => "Gandakan Sesi (hanya satu sesi serial yang diizinkan)",
+            Self::CopyHostName => "Salin Nama Host",
+            Self::CopyAddress => "Salin Alamat",
+            Self::Sftp => "SFTP",
+            Self::Reconnect => "Sambungkan Kembali",
+            Self::Disconnect => "Putuskan",
+            Self::SendBreak => "Kirim Break",
+            Self::Close => "Tutup",
+            Self::CloseLeft => "Tutup Kiri",
+            Self::CloseRight => "Tutup Kanan",
+            Self::CloseOthers => "Tutup Lainnya",
+            Self::CloseAll => "Tutup Semua",
+            Self::SshOnlyHint => "Hanya tersedia untuk host SSH",
+        }
+    }
 }
 
 /// 菜单里的一项（从上到下的次序就是 [`tab_menu`] 返回的次序）。

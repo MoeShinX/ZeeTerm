@@ -111,6 +111,39 @@ impl Msg for QuickCmdMsg {
             Self::SentenceEnd => ".",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ColorRed => "Merah",
+            Self::ColorOrange => "Oranye",
+            Self::ColorYellow => "Kuning",
+            Self::ColorGreen => "Hijau",
+            Self::ColorTeal => "Teal",
+            Self::ColorBlue => "Biru",
+            Self::ColorPurple => "Ungu",
+            Self::ColorPink => "Merah muda",
+            Self::DialogEditTitle => "Ubah Perintah",
+            Self::DialogNewTitle => "Perintah Baru",
+            Self::NameEmpty => "Nama tidak boleh kosong",
+            Self::NameTooLongPrefix => "Nama maksimal ",
+            Self::NameControlChars => "Nama tidak boleh berisi karakter kontrol",
+            Self::CommandEmpty => "Perintah tidak boleh kosong",
+            Self::CommandTooLongPrefix => "Perintah maksimal ",
+            Self::CommandControlChars => {
+                "Hanya line break dan Tab yang diizinkan sebagai karakter kontrol dalam perintah"
+            }
+            Self::GroupTooLongPrefix => "Nama grup maksimal ",
+            Self::GroupControlChars => "Nama grup tidak boleh berisi karakter kontrol",
+            Self::LengthSuffix => " karakter",
+            Self::TooManyCommandsPrefix => "Maksimal ",
+            Self::TooManyCommandsSuffix => " perintah cepat",
+            Self::MultiTitlePrefix => "Kirim perintah multi-baris \"",
+            Self::MultiTitleSuffix => "\"?",
+            Self::MultiLinesSuffix => " baris, masing-masing akan dijalankan dengan Enter",
+            Self::MultiAllPanes => ", terkirim ke semua panel di tab ini",
+            Self::SentenceEnd => ".",
+        }
+    }
 }
 
 /// 预设颜色 id（固定这 8 个；存进同步配置里，别改名）。

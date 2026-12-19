@@ -74,6 +74,22 @@ impl Msg for StatusBarMsg {
             Self::CollectWaiting => "Waiting for status…",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::QuickBar => "Bilah Perintah Cepat",
+            Self::ComposeBar => "Bilah Tulis",
+            Self::Assist => "Saran Perintah",
+            Self::SelectSuggestion => {
+                "Pilih saran (tombol panah untuk memilih, Tab / Enter untuk mengisi)"
+            }
+            Self::Overview => "Ringkasan",
+            Self::UptimePrefix => "Waktu aktif ",
+            Self::DisconnectedPrefix => "Terputus: ",
+            Self::CollectFailedPrefix => "Gagal mengumpulkan status: ",
+            Self::CollectWaiting => "Menunggu status…",
+        }
+    }
 }
 
 /// 数值颜色：80% 黄、95% 红，其余用次级文字色（同 0.2.14 的 `usageClass`）。

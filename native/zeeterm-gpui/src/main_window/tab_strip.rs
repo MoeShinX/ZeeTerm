@@ -51,6 +51,16 @@ impl Msg for TabStripMsg {
             Self::CloseTab => "Close Tab",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::OverflowPrefix => "",
+            Self::OverflowSuffix => {
+                " tab lagi tidak ditampilkan penuh. Buka daftar untuk melihat semuanya."
+            }
+            Self::CloseTab => "Tutup Tab",
+        }
+    }
 }
 
 /// 标签最小宽度：缩到这里就不再缩，改成溢出。

@@ -160,6 +160,35 @@ impl Msg for SidebarMsg {
             Self::RevealFirst => "Click the eye to show",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::EmptyHint => "Belum ada host — klik + di atas untuk menambah",
+            Self::HostsTitle => "Host",
+            Self::NewHost => "Host Baru",
+            Self::NewGroup => "Grup Baru",
+            Self::ImportExport => "Impor / Ekspor",
+            Self::ImportSsh => "Impor dari Konfigurasi SSH…",
+            Self::ImportCsv => "Impor dari Berkas CSV…",
+            Self::ExportCsv => "Ekspor Host ke CSV…",
+            Self::ExportCsvTemplate => "Ekspor Template CSV…",
+            Self::ThemeLight => "Terang",
+            Self::ThemeDark => "Gelap",
+            Self::ThemeFollowSystem => "Ikuti Sistem",
+            Self::SettingsTooltip if cfg!(target_os = "macos") => "Pengaturan & Manajemen (Cmd+,)",
+            Self::SettingsTooltip => "Pengaturan & Manajemen (Ctrl+,)",
+            Self::SettingsLabel => "Pengaturan",
+            Self::NoMatch => "Tidak ada host yang cocok",
+            Self::ExpandSidebar => "Perluas Bilah Sisi",
+            Self::Properties => "Properti",
+            Self::CollapsePanel => "Ciutkan",
+            Self::AllHosts => "Semua Host",
+            Self::HidePassword => "Sembunyikan Kata Sandi",
+            Self::ShowPassword => "Tampilkan Kata Sandi",
+            Self::Copy => "Salin",
+            Self::RevealFirst => "Klik mata untuk menampilkan",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

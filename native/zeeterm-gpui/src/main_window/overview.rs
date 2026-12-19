@@ -129,6 +129,41 @@ impl Msg for OverviewMsg {
             Self::StatusWaiting => "Waiting for status collection…",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Accumulating => "Mengumpulkan data…",
+            Self::SinceBoot => "Sejak boot",
+            Self::ProcCpu => "CPU",
+            Self::ProcMem => "Memori",
+            Self::NoCpuRanking => "ps server ini tidak menyediakan peringkat pemakaian CPU",
+            Self::NoMemRanking => "Tidak ada peringkat pemakaian memori yang terbaca",
+            Self::Command => "Perintah",
+            Self::Pid => "PID",
+            Self::ViewAllProcessesTip => "Lihat semua proses dan akhiri",
+            Self::ProcessManager => "Manajer Proses",
+            Self::System => "Sistem",
+            Self::Kernel => "Kernel",
+            Self::Uptime => "Waktu Aktif",
+            Self::LoadTitle => "Load 1 / 5 / 15 mnt",
+            Self::Swap => "Tukar",
+            Self::CoresSuffix => " core",
+            Self::Memory => "Memori",
+            Self::Disk => "Disk",
+            Self::Load => "Muat",
+            Self::ViewAllConnectionsTip => "Lihat semua koneksi jaringan",
+            Self::AllConnections => "Semua Koneksi",
+            Self::Network => "Jaringan",
+            Self::Cores => "Core",
+            Self::Storage => "Penyimpanan",
+            Self::NoNicData => "Tidak ada data antarmuka jaringan yang terbaca",
+            Self::Nics => "Antarmuka",
+            Self::Processes => "Proses",
+            Self::ServerOverview => "Ringkasan Server",
+            Self::StatusFailedPrefix => "Gagal mengumpulkan status: ",
+            Self::StatusWaiting => "Menunggu pengumpulan status…",
+        }
+    }
 }
 
 /// 网速曲线最多记这么多个点（3 秒一次 ≈ 6 分钟）。

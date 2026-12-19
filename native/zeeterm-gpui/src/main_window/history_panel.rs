@@ -221,6 +221,42 @@ impl Msg for HistoryMsg {
             Self::NoMatches => "No matching commands",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Riwayat Perintah",
+            Self::ScopeHost => "Host ini",
+            Self::ScopeGlobal => "Dipakai bersama semua host",
+            Self::SearchPlaceholder => "Cari riwayat",
+            Self::SwitchTip => "Riwayat Perintah",
+            Self::Fill => "Isi",
+            Self::Run => "Jalankan",
+            Self::Copy => "Salin",
+            Self::Copied => "Perintah disalin",
+            Self::RowHint => "\nKlik untuk mengisi (tanpa Enter)",
+            Self::RunTip => "Isi dan tekan Enter",
+            Self::UsedPrefix => "\nDipakai ",
+            Self::UsedSuffix => " kali",
+            Self::AssistOffTitle => "Saran Perintah nonaktif",
+            Self::AssistOffHint => {
+                "Riwayat perintah adalah bagian dari Saran Perintah. Aktifkan di Pengaturan → Terminal → Saran Perintah; perintah yang dijalankan setelahnya akan direkam."
+            }
+            Self::HistoryOffTitle => "Riwayat perintah tidak direkam",
+            Self::HistoryOffHint => {
+                "Aktifkan \"Rekam riwayat perintah\" di Pengaturan → Terminal → Saran Perintah; perintah yang dijalankan setelahnya akan direkam."
+            }
+            Self::OpenSettings => "Buka pengaturan terminal",
+            Self::NotHostTitle => "Panel ini tidak memiliki riwayat perintah",
+            Self::NotHostHint => {
+                "Riwayat perintah hanya direkam untuk sesi terminal yang terhubung ke host (SSH, dan sebagainya), bukan untuk tab offline atau kosong. Beralih ke sesi yang terhubung."
+            }
+            Self::NoRecordsTitle => "Belum ada yang direkam",
+            Self::NoRecordsHint => {
+                "Perintah hanya direkam bila shell remote mengaktifkan integrasi shell (Saran Perintah dapat mengaktifkannya untuk sesi ini sekali klik). Riwayat hanya disimpan untuk run ini dan dibersihkan saat ZeeTerm keluar."
+            }
+            Self::NoMatches => "Tidak ada perintah yang cocok",
+        }
+    }
 }
 
 impl MainWindow {

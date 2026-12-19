@@ -233,6 +233,87 @@ impl Msg for HostCsvMsg {
             Self::UnnamedRow => "(unnamed)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Impor Host dari CSV",
+            Self::Source => "Sumber",
+            Self::SelectAll => "Pilih Semua",
+            Self::SelectNone => "Pilih Tidak Ada",
+            Self::ChooseFile => "Pilih Berkas Lain…",
+            Self::FallbackGroupLabel => "Grup untuk baris tanpa Grup",
+            Self::NoGroup => "Tanpa grup",
+            Self::Import => "Impor",
+            Self::Cancel => "Batal",
+            Self::Exists => "Sudah ada",
+            Self::HasPassword => "Punya kata sandi",
+            Self::AuthPassword => "Kata Sandi",
+            Self::AuthKey => "Kunci ",
+            Self::AuthAgent => "ssh-agent",
+            Self::Via => "via ",
+            Self::ProxyNone => "Tanpa proksi",
+            Self::ProxyNamed => "Proksi ",
+            Self::GroupPrefix => "Grup ",
+            Self::IgnoredColumnsPrefix => "Kolom yang diabaikan: ",
+            Self::EmptyTitle => "Berkas CSV ini tidak memiliki baris host",
+            Self::EmptyHint => {
+                "Baris pertama adalah header; tambahkan minimal satu baris host di bawahnya."
+            }
+            Self::SummaryPre => "",
+            Self::SummaryMid => " baris, ",
+            Self::SummaryPost => " dipilih",
+            Self::InvalidCountPre => " (",
+            Self::InvalidCountPost => " tidak valid)",
+            Self::ProblemTooLarge => "Berkas melebihi batas 1 MB dan tidak dibaca",
+            Self::ProblemTooManyRowsPre => "Berkas melebihi ",
+            Self::ProblemTooManyRowsPost => " batas baris data dan tidak dibaca",
+            Self::ProblemEmpty => "Berkas ini kosong dan tidak memiliki header atau baris",
+            Self::ProblemUnclosedQuotePre => "Kutipan belum tertutup di baris ",
+            Self::ProblemUnclosedQuotePost => "",
+            Self::ProblemBadEncoding => "Berkas bukan berkode UTF-8 atau GBK",
+            Self::ProblemUnreadablePrefix => "Tidak dapat membaca berkas ini: ",
+            Self::ProblemHint => {
+                "Pastikan berkas adalah CSV/TSV berkode UTF-8 atau GBK dalam 1 MB dan 2000 baris. Anda dapat mengekspor template CSV dari bilah sisi sebagai referensi."
+            }
+            Self::ErrMissingLabel => "Label Hilang",
+            Self::ErrMissingHostname => "Hostname Hilang",
+            Self::ErrUnsupportedProtocolPre => "Protokol tidak didukung ",
+            Self::ErrUnsupportedProtocolPost => " (hanya ssh / telnet yang diizinkan)",
+            Self::ErrInvalidPortPre => "Port ",
+            Self::ErrInvalidPortPost => " bukan bilangan bulat dari 1 sampai 65535",
+            Self::ErrMissingUsername => "Nama Pengguna Hilang untuk Host SSH",
+            Self::ErrInvalidAuthPre => "Auth tidak didukung ",
+            Self::ErrInvalidAuthPost => " (hanya password / key / agent yang diizinkan)",
+            Self::ErrTelnetPasswordOnly => "Host Telnet hanya mendukung autentikasi kata sandi",
+            Self::ErrMissingKeyPath => "KeyPath diperlukan bila Auth adalah key",
+            Self::ErrInvalidLegacyPre => "Nilai LegacyAlgorithms tidak valid ",
+            Self::ErrInvalidLegacyPost => " (diharapkan true / false / 1 / 0 / yes / no)",
+            Self::NoteProxyNotFoundPre => "Proksi ",
+            Self::NoteProxyNotFoundPost => " tidak ditemukan; memakai proksi default",
+            Self::NoteProxyIgnoredWithJump => {
+                "Jump host diatur; proksi dinonaktifkan per aturan host"
+            }
+            Self::NotePassphraseNotOverwritten => {
+                "Memakai ulang kredensial kunci yang ada; passphrase tersimpannya tidak ditimpa"
+            }
+            Self::ImportFailedPrefix => "Impor gagal: ",
+            Self::ImportedHostsPre => "Diimpor ",
+            Self::ImportedHostSuffix => " host",
+            Self::ImportedGroupsPre => ", dibuat ",
+            Self::ImportedGroupSuffix => " grup",
+            Self::ImportedIdentitiesPre => ", ",
+            Self::ImportedIdentitySuffix => " kredensial",
+            Self::ExportedHostsPre => "Diekspor ",
+            Self::ExportedHostSuffix => " host",
+            Self::ExportedSkippedSerialPre => " (dilewati ",
+            Self::ExportedSkippedSerialPost => " serial)",
+            Self::ExportTemplateDone => "Template CSV host diekspor",
+            Self::ExportFailedPrefix => "Ekspor gagal: ",
+            Self::LinePrefix => "Baris ",
+            Self::LineSuffix => "",
+            Self::UnnamedRow => "(tanpa nama)",
+        }
+    }
 }
 
 pub(super) fn summary(total: usize, selected: usize, invalid: usize) -> String {
@@ -441,6 +522,7 @@ mod tests {
         for msg in all {
             assert!(!msg.zh().is_empty(), "{msg:?} 缺中文");
             assert!(!msg.en().is_empty(), "{msg:?} 缺英文");
+            assert!(!msg.id().is_empty(), "{msg:?} 缺印尼文");
         }
     }
 
