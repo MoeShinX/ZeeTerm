@@ -35,8 +35,9 @@ pub fn no_display_message() -> &'static str {
     use zeeterm_platform_windows::locale::SystemLanguage;
     match zeeterm_platform_windows::locale::system_language() {
         SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
             "ZeeTerm 需要图形桌面才能运行：没有找到 WAYLAND_DISPLAY 或 DISPLAY。请在桌面会话里启动它（例如从应用菜单打开）。"
-        } // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+        }
         SystemLanguage::Id => {
             "ZeeTerm memerlukan desktop grafis untuk berjalan: WAYLAND_DISPLAY maupun DISPLAY tidak ditemukan. Mulai dari sesi desktop (misalnya dari menu aplikasi)."
         }

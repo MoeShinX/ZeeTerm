@@ -246,6 +246,87 @@ impl Msg for BackupViewMsg {
             Self::CreateButton => "New Backup",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::AppVersionPrefix => "Versi aplikasi ",
+            Self::VersionSeparator => " · ",
+            Self::RecordCountPrefix => " catatan (host: ",
+            Self::HostCountSeparator => ") · ",
+            Self::UnknownVersion => "tidak diketahui",
+            Self::UnreadableBackup if !cfg!(windows) => {
+                "Cadangan ini tidak dapat dibaca (mungkin disimpan pengguna atau komputer lain, atau kunci data komputer ini tidak tersedia)"
+            }
+            Self::UnreadableBackup => {
+                "Cadangan ini tidak dapat dibaca (mungkin disimpan di bawah pengguna Windows berbeda)"
+            }
+            Self::LocalCardTitle => "Cadangan Lokal",
+            Self::LocalCardDescription if !cfg!(windows) => {
+                "Terenkripsi dengan kunci data komputer ini (disimpan di keychain sistem) dan tersimpan di komputer ini. Cadangan pengaman disimpan otomatis sebelum tiap penggabungan dari cloud, sebelum tiap pemulihan, dan pada start pertama setelah upgrade (hanya bila database berisi data). Keadaan saat ini dicadangkan otomatis sebelum pemulihan. Cadangan juga membawa pengaturan akun sinkronisasi (koneksi penyimpanan, info masuk, target cadangan cloud), jadi Anda tidak perlu mengisinya lagi setelah memulihkan."
+            }
+            Self::LocalCardDescription => {
+                "Terenkripsi dengan akun Windows Anda dan tersimpan di komputer ini. Cadangan pengaman disimpan otomatis sebelum tiap penggabungan dari cloud, sebelum tiap pemulihan, dan pada start pertama setelah upgrade (hanya bila database berisi data). Keadaan saat ini dicadangkan otomatis sebelum pemulihan. Cadangan juga membawa pengaturan akun sinkronisasi (koneksi penyimpanan, info masuk, target cadangan cloud), jadi Anda tidak perlu mengisinya lagi setelah memulihkan."
+            }
+            Self::KeepTitle => "Cadangan yang Disimpan",
+            Self::KeepDescription => {
+                "Cadangan tertua di luar batas ini dibersihkan. Bila Anda menurunkannya, cadangan lama berlebih dihapus pada cadangan berikutnya; mengubah pengaturan ini tidak menghapus apa pun sendirinya."
+            }
+            Self::KeepUnit => "berkas",
+            Self::NoBackups => {
+                "Belum ada cadangan. Satu dibuat otomatis sebelum penggabungan pertama dari cloud."
+            }
+            Self::Loading => "Membaca…",
+            Self::Restore => "Pulihkan",
+            Self::ConfirmRestore => "Konfirmasi Pulihkan",
+            Self::Cancel => "Batal",
+            Self::RestoreWillPrefix => "Akan dipulihkan: ",
+            Self::OfflineCardTitle => "Berkas Cadangan Offline",
+            Self::OfflineCardDescription => {
+                "Mengekspor host, grup, kredensial (termasuk kata sandi dan private key), proksi, pengaturan yang dapat disinkronkan, dan sidik jari host tepercaya ke berkas terenkripsi kata sandi yang dapat Anda salin ke komputer lain dan impor di sana. Aturan penerusan port tidak termasuk."
+            }
+            Self::FileLabel => "Berkas",
+            Self::ChooseExportPath => "Pilih Lokasi Simpan…",
+            Self::ChooseImportFile => "Pilih Berkas…",
+            Self::PasswordLabel => "Kata Sandi",
+            Self::PasswordConfirmLabel => "Masukkan lagi (untuk ekspor)",
+            Self::OfflineHint => {
+                "Ekspor: pilih lokasi simpan dan atur kata sandi (minimal 8 karakter; bila lupa berkas tidak dapat dibuka). Impor: keadaan saat ini dicadangkan lokal dulu, jadi Anda dapat memulihkannya dari daftar di atas bila mengimpor berkas salah. Kata sandi tidak pernah disimpan."
+            }
+            Self::ExportCredentialsNote => {
+                "Berkas cadangan berisi info masuk akun sinkronisasi (S3 / WebDAV / OneDrive, dst.); simpan dengan aman"
+            }
+            Self::ImportModeLabel => "Mode Impor",
+            Self::MergeChoice => "Gabungkan",
+            Self::ReplaceChoice => "Ganti",
+            Self::BusyCannotChangeChoice => "Sedang bekerja, pilih lagi sebentar",
+            Self::MergeDescription => {
+                "Pertahankan kedua sisi. Bila catatan yang sama berubah di kedua sisi, yang lebih baru menang dan yang lain ke halaman konflik."
+            }
+            Self::ReplaceDescription => {
+                "Komputer ini menjadi identik dengan berkas; host dan kredensial yang tidak ada dalam berkas dihapus."
+            }
+            Self::ImportMerge => "Impor Gabung",
+            Self::ImportReplaceConfirm => "Konfirmasi Ganti Impor",
+            Self::ImportReplace => "Impor Ganti",
+            Self::Export => "Ekspor",
+            Self::ConfirmOverwrite => "Konfirmasi Timpa",
+            Self::NoPrimarySync => "Tidak ada sinkronisasi utama",
+            Self::AccountsPromptTitle => {
+                "Ganti pengaturan sinkronisasi komputer ini dengan yang dari cadangan?"
+            }
+            Self::AccountsPromptPrefix => {
+                "Cadangan membawa pengaturan akun sinkronisasi (sinkronisasi utama: "
+            }
+            Self::AccountsPromptMiddle => ", target cadangan cloud ",
+            Self::AccountsPromptSuffix => {
+                "), dan komputer ini sudah memiliki sinkronisasi terkonfigurasi. Mengganti menukar koneksi penyimpanan, info masuk, kata sandi utama yang diingat, dan target cadangan cloud komputer ini; mempertahankan menjaga yang sekarang di komputer ini."
+            }
+            Self::KeepLocal => "Pertahankan Komputer Ini",
+            Self::ReplaceWithBackup => "Pakai Cadangan",
+            Self::WindowTitle => "Cadangan & Pulihkan",
+            Self::CreateButton => "Cadangan Baru",
+        }
+    }
 }
 
 /// 导出界面的提醒：文件里带着同步账号的登录信息。

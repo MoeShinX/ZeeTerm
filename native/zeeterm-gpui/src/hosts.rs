@@ -291,6 +291,101 @@ impl Msg for HostsMsg {
             Self::Identities => "Credentials",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NamePlaceholder => "Nama",
+            Self::HostPlaceholder => "Nama host atau IP",
+            Self::PortPlaceholder => "Port",
+            Self::UsernamePlaceholder => "Nama pengguna",
+            Self::SearchPlaceholder => "Cari nama / alamat / pengguna",
+            Self::NewGroupPlaceholder => "Nama grup baru",
+            Self::DbOpenFailed => {
+                "Tidak dapat membuka pustaka host (apakah direktori data dapat ditulis?)"
+            }
+            Self::HostCountSuffix => " host",
+            Self::ReadHostsFailedPrefix => "Tidak dapat membaca host: ",
+            Self::ReadGroupsFailedPrefix => "Tidak dapat membaca grup: ",
+            Self::ReadProxiesFailedPrefix => "Tidak dapat membaca proksi: ",
+            Self::ReadIdentitiesFailedPrefix => "Tidak dapat membaca kredensial: ",
+            Self::QuickFilledPrefix => "Diisi ",
+            Self::QuickFilledSuffix => "; simpan untuk mengonfirmasi",
+            Self::OrderAdjustedPrefix => "Diurutkan ulang ",
+            Self::OrderAdjustedSuffix => "",
+            Self::GroupNameEmpty => "Nama grup tidak boleh kosong",
+            Self::GroupCreatedPrefix => "Grup dibuat ",
+            Self::ReadHostFailedNoSavePrefix => "Tidak dapat membaca host; tidak disimpan: ",
+            Self::SavedPrefix => "Tersimpan ",
+            Self::DeletedPrefix => "Dihapus ",
+            Self::SelectHostConnect => "Pilih host sebelum terhubung",
+            Self::SelectHostFile => "Pilih host sebelum menjelajahi berkas",
+            Self::SelectHostMemory => "Pilih host sebelum melihat memori",
+            Self::ReadMemoryFailedPrefix => "Tidak dapat membaca memori: ",
+            Self::MemoryPlaceholder => {
+                "Layanan, masalah dikenal, perubahan terbaru host ini; kata sandi dan token disembunyikan otomatis"
+            }
+            Self::EditingMemoryPrefix => "Mengubah memori untuk ",
+            Self::EditingMemorySuffix => "",
+            Self::MemoryPanelClosed => "Panel memori ditutup (input yang belum disimpan dibuang)",
+            Self::MemorySaved => "Tersimpan",
+            Self::MemoryCleared => "Dibersihkan",
+            Self::ClearedMemoryPrefix => "Memori dibersihkan untuk ",
+            Self::ClearedMemorySuffix => "",
+            Self::ClearAgainPrefix => {
+                "Klik \"Konfirmasi Bersihkan\" lagi untuk membersihkan memori untuk "
+            }
+            Self::ClearAgainSuffix => "",
+            Self::DeleteAgainPrefix => "Klik \"Konfirmasi Hapus\" lagi untuk menghapus ",
+            Self::JumpImpactPrefix => "; ",
+            Self::JumpImpactMiddle => " host yang melompat melaluinya (",
+            Self::JumpImpactSuffix => ") akan langsung terhubung ke targetnya",
+            Self::ForwardsImpactPrefix => "; ",
+            Self::ForwardsImpactSuffix => " aturan penerusan port juga akan dihapus",
+            Self::ListSeparator => ", ",
+            Self::HasMemoryMark => "Punya memori",
+            Self::NoGroup => "Tanpa grup",
+            Self::NoneLabel => "Tidak Ada",
+            Self::DefaultProxy => "Default",
+            Self::DirectProxy => "Langsung",
+            Self::ProxyFallback => "Proksi",
+            Self::AuthLabel => "Autentikasi",
+            Self::PasswordAuth => "Kata Sandi",
+            Self::KeyAuth => "Kunci",
+            Self::IdentityLabel => "Kredensial",
+            Self::GroupLabel => "Grup",
+            Self::CreateGroup => "Buat",
+            Self::ProxyLabel => "Proksi",
+            Self::JumpLabel => "Lompat",
+            Self::AuthHint => {
+                "Hanya metode autentikasi yang disimpan; kata sandi/private key tidak ditulis sampai gudang kredensial terhubung."
+            }
+            Self::MemoryPanelPrefix => "Memori · ",
+            Self::UpdatedAtPrefix => "Diperbarui ",
+            Self::JustNow => "baru saja",
+            Self::MinutesAgoSuffix => " menit lalu",
+            Self::HoursAgoSuffix => " jam lalu",
+            Self::DaysAgoSuffix => " hari lalu",
+            Self::NoMemoryYet => "Belum ada memori",
+            Self::Clear => "Bersihkan",
+            Self::ConfirmClear => "Konfirmasi Bersihkan",
+            Self::Save => "Simpan",
+            Self::Cancel => "Batal",
+            Self::MaxCharsPrefix => "Maksimal ",
+            Self::MaxCharsMiddle => {
+                " karakter; kata sandi dan token disembunyikan dan tidak pernah dikirim ke daftar"
+            }
+            Self::Title => "Pustaka Host",
+            Self::New => "Baru",
+            Self::Connect => "Hubungkan",
+            Self::Files => "Berkas",
+            Self::Memory => "Memori",
+            Self::Delete => "Hapus",
+            Self::ConfirmDelete => "Konfirmasi Hapus",
+            Self::Parse => "Urai",
+            Self::Proxies => "Proksi",
+            Self::Identities => "Kredensial",
+        }
+    }
 }
 
 /// 代理库窗口编号。

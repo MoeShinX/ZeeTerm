@@ -203,6 +203,89 @@ impl Msg for UpdateTextMsg {
             Self::PortableRestored => " (the old version was restored)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Json => "Catatan pembaruan cacat bentuk: {err}",
+            Self::BadVersion => "Nomor versi tidak valid: {version}",
+            Self::NoPlatform => "Tidak ada installer untuk platform ini",
+            Self::MissingSignature => "Installer tidak memiliki tanda tangan",
+            Self::Base64 => "Encoding tanda tangan tidak valid: {err}",
+            Self::Signature => "Pemeriksaan tanda tangan gagal: {problem}",
+            Self::MissingSignedVersion => {
+                "Tanda tangan tidak membawa versi, jadi instalasi ditolak"
+            }
+            Self::SignedVersionMismatch => {
+                "Versi bertanda tangan {signed} tidak cocok dengan versi yang diumumkan {announced}"
+            }
+            Self::MissingSignedFile => {
+                "Tanda tangan tidak membawa nama berkas installer, jadi instalasi ditolak"
+            }
+            Self::SignedFileMismatch => {
+                "Nama berkas bertanda tangan {signed} tidak cocok dengan nama berkas yang diharapkan {expected}"
+            }
+            Self::ProblemMismatch => {
+                "Installer tidak cocok dengan tanda tangannya (berkas mungkin diubah, atau unduhan tidak lengkap)"
+            }
+            Self::ProblemWrongKey => "Tanda tangan tidak dibuat dengan kunci pembaruan ZeeTerm",
+            Self::ProblemBadEncoding => "Format tanda tangan atau kunci publik tidak valid",
+            Self::ProblemUnsupportedAlgorithm => "Algoritma tanda tangan tidak didukung",
+            Self::ProblemHttpsRequired => "URL installer harus https: {url}",
+            Self::ProblemControlCharacters => "Nama berkas installer berisi karakter kontrol",
+            Self::ProblemNoExpectedFileName => {
+                "Alamat unduhan tidak memiliki nama berkas installer untuk memeriksa tanda tangannya"
+            }
+            Self::EmptyVersion => "Versi installer kosong",
+            Self::MissingInstaller => "Installer tidak ada",
+            Self::NotAFile => "Installer bukan berkas",
+            Self::NotExe => "Installer bukan .exe",
+            Self::NotLinuxPackage => "Installer bukan berkas .deb atau .tar.gz",
+            Self::WrongLinuxArchitecture => {
+                "Arsitektur installer tidak cocok dengan komputer ini, jadi tidak akan dipasang"
+            }
+            Self::CannotVerifyArchitecture => {
+                "Arsitektur installer tidak dapat diverifikasi, jadi tidak akan dipasang otomatis"
+            }
+            Self::NotZip => "Paket pembaruan bukan berkas .zip",
+            Self::OutsideCache => {
+                "Installer di luar folder cache pembaruan, jadi tidak akan dijalankan"
+            }
+            Self::Path => "Tidak dapat menyelesaikan path installer: {err}",
+            Self::Unreadable => "Gagal membaca installer: {err}",
+            Self::HashMismatch => "Isi installer berbeda dari yang diverifikasi",
+            Self::TarNotWritable => "Folder tempat ZeeTerm berjalan tidak dapat ditulis: {err}",
+            Self::TarExtractFailed => "Tidak dapat mengekstrak arsip: {err}",
+            Self::TarUnsafeEntry => "Arsip berisi entri tidak aman: {name}",
+            Self::TarMissingFile => "Arsip tidak berisi {name}",
+            Self::TarNotRegular => "{name} bukan berkas biasa, atau kosong",
+            Self::TarWrongVersion => {
+                "Program baru melaporkan versi \"{found}\" bukan \"{expected}\""
+            }
+            Self::TarWrongArchitecture => "{name} bukan program ELF untuk arsitektur ini",
+            Self::TarWrongTopDirectory => {
+                "Folder tingkat atas arsip adalah \"{found}\" bukan \"{expected}\""
+            }
+            Self::TarProbeFailed => "Program baru tidak dapat dijalankan: {err}",
+            Self::TarIoPrepare => "Tidak dapat menyiapkan berkas baru: {err}",
+            Self::TarIoBackup => "Tidak dapat mencadangkan berkas lama: {err}",
+            Self::TarIoReplace => {
+                "Tidak dapat mengganti berkas program (versi lama dipulihkan): {err}"
+            }
+            Self::TarIoMetadata => "Tidak dapat memperbarui catatan instalasi: {err}",
+            Self::PortableNotWritable => {
+                "Folder tempat ZeeTerm berjalan tidak dapat ditulis: {err}"
+            }
+            Self::PortableBadArchive => "Arsip rusak atau berformat tidak didukung: {err}",
+            Self::PortableBadFile => "{name} kosong, bukan program Windows, atau besar abnormal",
+            Self::PortableIoExtract => "Tidak dapat membongkar berkas baru: {err}",
+            Self::PortableIoClearOld => {
+                "Tidak dapat membersihkan berkas lama sisa pembaruan terakhir: {err}"
+            }
+            Self::PortableIoBackup => "Tidak dapat mencadangkan berkas lama: {err}",
+            Self::PortableIoReplace => "Tidak dapat mengganti berkas program: {err}",
+            Self::PortableRestored => " (versi lama dipulihkan)",
+        }
+    }
 }
 
 fn fill(lang: Lang, msg: UpdateTextMsg, params: &[(&str, &str)]) -> String {

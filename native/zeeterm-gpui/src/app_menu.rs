@@ -40,6 +40,15 @@ impl Msg for AppMenuMsg {
             Self::Quit => "Quit ZeeTerm",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::About => "Tentang ZeeTerm",
+            Self::Settings => "Pengaturan…",
+            Self::Hide => "Sembunyikan ZeeTerm",
+            Self::Quit => "Keluar ZeeTerm",
+        }
+    }
 }
 
 /// 菜单栏：只有应用菜单一栏（系统会把第一栏的标题换成程序名）。

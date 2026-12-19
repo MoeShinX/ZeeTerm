@@ -82,6 +82,14 @@ impl crate::i18n::Msg for BracketedMsg {
             Self::Off => "Off",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatis",
+            Self::On => "Aktif",
+            Self::Off => "Nonaktif",
+        }
+    }
 }
 
 impl BracketedPaste {
@@ -611,8 +619,9 @@ fn no_data_dir_message() -> &'static str {
     use zeeterm_platform_windows::locale::SystemLanguage;
     match zeeterm_platform_windows::locale::system_language() {
         SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
             "ZeeTerm 找不到保存数据的位置（%APPDATA% 和系统的「应用数据」文件夹都不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从开始菜单或桌面快捷方式正常启动；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
-        } // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+        }
         SystemLanguage::Id => {
             "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (%APPDATA% maupun folder Application Data sistem tidak tersedia). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nMulai secara normal dari menu Start atau pintasan desktop, atau atur variabel lingkungan ZEETERM_DATA_DIR untuk memilih lokasi."
         }
@@ -627,8 +636,9 @@ fn no_data_dir_message() -> &'static str {
     use zeeterm_platform_windows::locale::SystemLanguage;
     match zeeterm_platform_windows::locale::system_language() {
         SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
             "ZeeTerm 找不到保存数据的位置（找不到当前用户的家目录，~/Library/Application Support 不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请确认当前用户的家目录可用；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
-        } // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+        }
         SystemLanguage::Id => {
             "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (folder home pengguna saat ini tidak ditemukan, sehingga ~/Library/Application Support tidak tersedia). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nPastikan folder home Anda tersedia, atau atur variabel ZEETERM_DATA_DIR untuk memilih lokasi."
         }
@@ -643,8 +653,9 @@ fn no_data_dir_message() -> &'static str {
     use zeeterm_platform_windows::locale::SystemLanguage;
     match zeeterm_platform_windows::locale::system_language() {
         SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
             "ZeeTerm 找不到保存数据的位置（XDG_DATA_HOME 没有设置，也找不到当前用户的家目录），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从应用菜单正常启动，或检查 HOME 环境变量；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
-        } // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+        }
         SystemLanguage::Id => {
             "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (XDG_DATA_HOME tidak diatur dan folder home pengguna saat ini tidak ditemukan). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nMulai dari menu aplikasi, periksa variabel HOME, atau atur variabel ZEETERM_DATA_DIR untuk memilih lokasi."
         }

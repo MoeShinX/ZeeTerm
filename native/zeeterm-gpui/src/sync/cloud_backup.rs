@@ -442,6 +442,155 @@ impl Msg for CloudBackupMsg {
             Self::NoTarget => "There is no such backup target",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::CardTitle => "Cadangan Cloud",
+            Self::CardDescription => {
+                "Selain sinkronisasi utama, Anda dapat menambah cadangan khusus unggah: setelah tiap sinkronisasi utama berhasil, data yang sama dienkripsi dengan kata sandi utama dan diunggah ke sini, menimpa salinan sebelumnya (satu salinan, tidak pernah digabung kembali). Berkas cadangan bernama zeeterm-backup.json; dapat berbagi direktori atau bucket dengan paket sinkronisasi tanpa menimpanya. Info akun tetap di komputer ini dan bukan bagian paket sinkronisasi maupun cadangan cloud."
+            }
+            Self::EmptyTargets => "Belum ada target cadangan cloud.",
+            Self::AddTarget => "Tambah Target Cadangan",
+            Self::AddedCountPrefix => "Ditambahkan ",
+            Self::AddedCountMiddle => " / ",
+            Self::AddedCountSuffix => "",
+            Self::FullHint => "Anda dapat memiliki maksimal 5 target cadangan cloud",
+            Self::UnnamedTarget => "target cadangan ini",
+            Self::EnableLabel => "Aktif",
+            Self::EnableA11y => "Aktifkan target cadangan ini",
+            Self::DisabledHint => {
+                "Nonaktif: tidak ada yang diunggah ke sini setelah sinkronisasi utama berhasil"
+            }
+            Self::NeverBackedUp => "tidak pernah dicadangkan",
+            Self::LastOkPrefix => "Cadangan terakhir ",
+            Self::LastOkSuffix => " berhasil",
+            Self::LastFailedMiddle => " gagal: ",
+            Self::BackingUp => "Mencadangkan…",
+            Self::BackupNow => "Cadangkan Sekarang",
+            Self::RestoreHere => "Pulihkan dari Sini",
+            Self::Edit => "Ubah",
+            Self::ConfirmDelete => "Konfirmasi Hapus",
+            Self::Delete => "Hapus",
+            Self::RestoreWarningPrefix => "Memulihkan dari ",
+            Self::RestoreWarningSuffix => " menimpa data komputer ini",
+            Self::RestoreWarningBody => {
+                "Host, grup, kredensial, proksi, dan pengaturan yang dapat disinkronkan komputer ini menjadi identik dengan cadangan cloud ini, dan apa pun yang tidak ada dalam cadangan dihapus. Cadangan lokal dibuat otomatis dulu, jadi Anda dapat memulihkannya dari “Cadangan & Pulihkan”; baseline sinkronisasi tidak tersentuh, begitu juga target cadangan atau pengaturan sinkronisasi utama yang ditampilkan di sini."
+            }
+            Self::ConfirmRestore => "Konfirmasi Pulihkan",
+            Self::Cancel => "Batal",
+            Self::BackedUpPrefix => "Dicadangkan ke ",
+            Self::UpToDateSuffix => " sudah versi terbaru",
+            Self::BackupFailedPrefix => "Mencadangkan ke ",
+            Self::BackupFailedMiddle => " gagal: ",
+            Self::RestoreFailedPrefix => "Memulihkan dari ",
+            Self::RestoreFailedMiddle => " gagal: ",
+            Self::RestoreDonePrefix => "Dipulihkan dari ",
+            Self::RestoreDoneMiddle => ": host ditambahkan ",
+            Self::RestoreDoneUpdated => " / diperbarui ",
+            Self::RestoreDoneDeleted => " / dihapus ",
+            Self::RestoreDoneIdentities => ", kredensial ditambahkan ",
+            Self::RestoreDoneProxies => ", proksi ditambahkan ",
+            Self::RestoreDoneSafetyPrefix => {
+                ". Keadaan sebelum pemulihan dicadangkan otomatis sebagai "
+            }
+            Self::RestoreDoneSafetySuffix => {
+                ", yang dapat Anda pulihkan dari “Cadangan & Pulihkan”"
+            }
+            Self::SavedEdited => {
+                "Tersimpan. Hasil cadangan terakhir dibersihkan; cadangan berikutnya mengunggah lagi"
+            }
+            Self::SavedAdded => {
+                "Ditambahkan. Akan dicadangkan ke sini otomatis setelah sinkronisasi utama berhasil berikutnya, atau klik “Cadangkan Sekarang”"
+            }
+            Self::DeleteConfirmHint => {
+                "Klik “Konfirmasi Hapus” lagi untuk menghapus target cadangan yang tersimpan di komputer ini beserta info masuknya (berkas yang sudah diunggah ke cloud tidak tersentuh)"
+            }
+            Self::Deleted => {
+                "Target cadangan ini dihapus (berkas yang sudah diunggah ke cloud tidak tersentuh)"
+            }
+            Self::ResetDone => {
+                "Pengaturan cadangan cloud yang tersimpan di komputer ini dibersihkan (berkas cadangan cloud tidak tersentuh)"
+            }
+            Self::LoadErrorPrefix => {
+                "Tidak dapat membaca pengaturan cadangan cloud yang tersimpan di komputer ini: "
+            }
+            Self::LoadErrorHint if !cfg!(windows) => {
+                "Mungkin pengguna atau komputer berbeda, kunci data komputer ini mungkin tidak tersedia, atau pengaturan rusak. Bersihkan dan tambahkan lagi target cadangan (berkas cadangan cloud yang ada tidak dihapus)."
+            }
+            Self::LoadErrorHint => {
+                "Mungkin akun Windows berbeda, atau pengaturan rusak. Bersihkan dan tambahkan lagi target cadangan (berkas cadangan cloud yang ada tidak dihapus)."
+            }
+            Self::ConfirmClearAgain => "Klik “Konfirmasi Bersihkan” lagi",
+            Self::ClearSettings => "Bersihkan Pengaturan Cadangan Cloud",
+            Self::MasterPasswordLabel => "Kata Sandi Utama",
+            Self::PasswordAgainLabel => "Masukkan lagi",
+            Self::PasswordHint => {
+                "Cadangan cloud dienkripsi dengan kata sandi utama, minimal 8 karakter; lupa dan cadangan tidak dapat dibuka, tidak ada cara memulihkannya. Kata sandi tidak disimpan di sini, jadi Anda memasukkannya tiap cadangan / pemulihan. Setelah sinkronisasi utama dikonfigurasi, kata sandi tinggal di kartu “Kata Sandi Utama” di atas."
+            }
+            Self::NoPrimarySyncHint => {
+                "Tidak ada sinkronisasi utama yang dikonfigurasi, jadi cadangan otomatis setelah sinkronisasi utama berhasil tidak pernah berjalan; klik “Cadangkan Sekarang” di tiap target untuk mencadangkan manual."
+            }
+            Self::PasswordMissing => {
+                "Masukkan kata sandi utama (dipakai untuk mengenkripsi / membuka cadangan cloud)"
+            }
+            Self::PasswordMismatch => "Kedua kata sandi utama tidak sama",
+            Self::EditTarget => "Ubah Target Cadangan",
+            Self::StorageType => "Tipe Penyimpanan",
+            Self::Save => "Simpan",
+            Self::WebdavUrl => "URL WebDAV",
+            Self::DirectoryPlaceholder => "Direktori (opsional)",
+            Self::Directory => "Direktori (opsional)",
+            Self::DirectoryHint => {
+                "Berkas cadangan zeeterm-backup.json ditempatkan di direktori ini; dapat berdampingan dengan paket sinkronisasi zssh-sync.json tanpa menimpanya, dan direktori dibuat bila belum ada."
+            }
+            Self::SavedPasswordHint => "Kata sandi tersimpan; kosongkan untuk tetap memakainya",
+            Self::PlainHttpTitle => {
+                "URL adalah http://, jadi kata sandi dikirim dalam teks terbuka"
+            }
+            Self::PlainHttpCheck => {
+                "Saya memahami kata sandi dikirim dalam teks terbuka dan tetap ingin memakai http://"
+            }
+            Self::S3Prefix => "Prefiks path objek (opsional)",
+            Self::AddressStyle => "Gaya Alamat",
+            Self::PathStyle => "Gaya path (endpoint/bucket/key)",
+            Self::VirtualHostStyle => "Gaya virtual-host (bucket.endpoint/key)",
+            Self::SavedSecretHint => "Rahasia tersimpan; kosongkan untuk tetap memakainya",
+            Self::ApiBase => "URL API",
+            Self::Token => "Token Akses Pribadi",
+            Self::GithubHint => {
+                "Memerlukan scope gist. Kosongkan ID Gist untuk membuat Gist rahasia pada cadangan pertama; Anda juga dapat memakai ulang Gist sinkronisasi utama — berkas cadangan zeeterm-backup.json dan paket sinkronisasi adalah dua berkas terpisah. Siapa pun dengan tautan dapat membuka Gist rahasia, tetapi kontennya terenkripsi."
+            }
+            Self::SavedTokenHint => "Token tersimpan; kosongkan untuk tetap memakainya",
+            Self::TokenHttpTitle => "URL API adalah http://, jadi token dikirim dalam teks terbuka",
+            Self::TokenHttpCheck => {
+                "Saya memahami token dikirim dalam teks terbuka dan tetap ingin memakai http://"
+            }
+            Self::OneDriveIntro => {
+                "Masuk dengan akun Microsoft; cadangan pergi ke folder khusus aplikasi OneDrive. Anda dapat memakai akun yang sama dengan sinkronisasi utama atau yang berbeda; masuk di sini independen dari sinkronisasi utama, dan memutuskan satu tidak memengaruhi yang lain. Hanya akun Microsoft pribadi yang didukung."
+            }
+            Self::Account => "Akun",
+            Self::SignedIn => "Sudah masuk",
+            Self::NotSignedIn => "Belum masuk",
+            Self::LoggingInBrowser => "Masuk di browser…",
+            Self::LoginHint => {
+                "Masuk dan berikan akses di halaman browser yang baru saja terbuka; ini menunggu maksimal 5 menit."
+            }
+            Self::CancelLogin => "Batal Masuk",
+            Self::Relogin => "Masuk Lagi",
+            Self::SignInWithMs => "Masuk dengan Akun Microsoft",
+            Self::ClientIdInvalid => {
+                "Format ID klien salah; seharusnya seperti xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx."
+            }
+            Self::AdvancedExpanded => "Lanjutan ▾",
+            Self::AdvancedCollapsed => "Lanjutan ▸",
+            Self::OwnClientId => "ID klien sendiri",
+            Self::StartBackupFailedPrefix => "Tidak dapat memulai tugas cadangan: ",
+            Self::StartRestoreFailedPrefix => "Tidak dapat memulai tugas pemulihan: ",
+            Self::StartLoginFailedPrefix => "Tidak dapat memulai tugas masuk: ",
+            Self::ReadDeviceIdFailedPrefix => "Tidak dapat membaca ID perangkat sinkronisasi: ",
+            Self::NoTarget => "Tidak ada target cadangan seperti itu",
+        }
+    }
 }
 
 /// 在跑的后台任务；同时只允许一个。

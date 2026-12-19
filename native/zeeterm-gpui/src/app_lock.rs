@@ -154,6 +154,51 @@ impl Msg for LockMsg {
             Self::SettingsUnreadable => "The lock settings cannot be read; try again later",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::LockedSuffix => " terkunci",
+            Self::Subtitle => {
+                "Koneksi dan transfer terus berjalan di latar belakang. Masukkan kata sandi kunci untuk melanjutkan."
+            }
+            Self::PasswordPlaceholder => "Kata sandi kunci",
+            Self::EmptyPassword => "Masukkan kata sandi kunci",
+            Self::WrongPassword => "Kata sandi salah",
+            Self::WrongPasswordPrefix => "Kata sandi salah. ",
+            Self::Unlock => "Buka Kunci",
+            Self::Verifying => "Memverifikasi…",
+            Self::ForgotQuestion => "Lupa kata sandi?",
+            Self::ForgotReset => "Verifikasi akun Windows dan atur ulang…",
+            Self::ForgotText => {
+                "Kata sandi kunci hanya disimpan di komputer ini dan tidak dapat dipulihkan. Anda dapat keluar ZeeTerm (memutuskan semua sesi), membukanya lagi, dan mengatur ulang kata sandi dengan verifikasi akun Windows di Pengaturan → Keamanan & Kunci."
+            }
+            Self::ForgotTextInline => {
+                "Kata sandi kunci hanya disimpan di komputer ini dan tidak dapat dipulihkan. Anda dapat memverifikasi bahwa Anda pengguna komputer ini dengan Windows Hello / PIN (atau kata sandi masuk Windows), lalu atur kata sandi baru; sesi tidak terpengaruh."
+            }
+            Self::ForgotTextNoOs => {
+                "Kata sandi kunci hanya disimpan di komputer ini dan tidak dapat dipulihkan, dan sistem ini tidak memiliki verifikasi identitas OS yang dapat mengaturnya ulang. Bila benar-benar lupa, keluar ZeeTerm, ganti nama atau hapus zeeterm.db (beserta zeeterm.db-wal dan zeeterm.db-shm) di folder data, lalu buka lagi (host tersimpan, kredensial, dan data lokal lain ikut terhapus; pulihkan dari sinkronisasi atau cadangan)."
+            }
+            Self::WaitPrefix => "Terlalu banyak percobaan gagal. Coba lagi dalam ",
+            Self::WaitSuffix => " dtk",
+            Self::VerifyMessage => {
+                "Verifikasi identitas Anda untuk mengatur ulang kata sandi kunci ZeeTerm"
+            }
+            Self::LockNotEnabled => "Kunci aplikasi tidak aktif",
+            Self::LockAlreadyEnabled => "Kunci aplikasi sudah aktif",
+            Self::SavePasswordFailedPrefix => "Tidak dapat menyimpan kata sandi kunci: ",
+            Self::CreatePasswordFailedPrefix => "Tidak dapat membuat kata sandi kunci: ",
+            Self::DisableFailedPrefix => "Tidak dapat mematikan kunci aplikasi: ",
+            Self::SettingsDbOpenFailedPrefix => "Tidak dapat membuka database pengaturan: ",
+            Self::ReadFailedTitle => "Tidak dapat membaca pengaturan kunci",
+            Self::ReadFailedText => {
+                "Pengaturan kunci tidak dapat dibaca sekarang, jadi tidak diketahui apakah kata sandi kunci diatur. ZeeTerm tetap terkunci demi aman. Pilih Coba Lagi untuk membaca lagi; bila tetap gagal, keluar dan periksa apakah folder data dipakai program lain atau rusak."
+            }
+            Self::Retry => "Coba Lagi",
+            Self::Retrying => "Membaca…",
+            Self::QuitApp => "Keluar",
+            Self::SettingsUnreadable => "Pengaturan kunci tidak dapat dibaca; coba lagi nanti",
+        }
+    }
 }
 
 /// 锁屏页上“忘记密码”里那个按钮的回调（由主窗口给，其他窗口没有）。

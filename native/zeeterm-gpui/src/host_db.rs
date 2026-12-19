@@ -21,6 +21,12 @@ impl crate::i18n::Msg for HostDbMsg {
             Self::CreateDataDirFailedPrefix => "Could not create the data directory: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::CreateDataDirFailedPrefix => "Tidak dapat membuat direktori data: ",
+        }
+    }
 }
 
 /// 打开（必要时先建）数据目录下的 `zeeterm.db`。

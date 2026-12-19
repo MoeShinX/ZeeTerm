@@ -158,6 +158,68 @@ impl Msg for OpsMsg {
             Self::KillFailed => "Failed to end the process: {detail}",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ProtInit => "Proses init sistem",
+            Self::ProtKernelThread => "Thread kernel",
+            Self::ProtSshSession => "Sesi SSH saat ini",
+            Self::ProtSshDaemon => "Mengakhirinya akan memutuskan semua koneksi SSH",
+            Self::ProtCriticalService => "Layanan sistem kritis",
+            Self::DiscOwnConnection => "ZeeTerm sedang memakai koneksi ini",
+            Self::DiscUdp => "UDP tidak memiliki koneksi untuk diputus",
+            Self::DiscListening => {
+                "Port mendengarkan tidak punya peer; akhiri proses untuk menghentikannya"
+            }
+            Self::DiscTimeWait => "TIME-WAIT sudah menutup",
+            Self::DiscNotConnected => "Koneksi ini tidak punya peer, jadi tidak ada yang diputus",
+            Self::DiscNoSs => {
+                "Server tidak punya perintah ss, jadi satu koneksi tidak dapat diputus"
+            }
+            Self::KillBlockNoProcessInfo => {
+                "Tidak dapat melihat proses mana pemilik koneksi ini (tanpa root Anda tidak dapat melihat proses pengguna lain)"
+            }
+            Self::KillBlockProcessesUnavailable => {
+                "Daftar proses belum terbaca, jadi tidak dapat dipastikan apakah proses ini dapat diakhiri"
+            }
+            Self::KillBlockNotRunning => "Proses ini hilang",
+            Self::KillBlockProtected => "Proses sistem terlindungi tidak dapat diakhiri: {reason}",
+            Self::ShortOwnConnection => "Dipakai ZeeTerm",
+            Self::ShortNoProcessInfo => "Tidak ada info proses",
+            Self::ShortProcessesUnavailable => "Tidak ada daftar proses",
+            Self::ShortNotRunning => "Proses hilang",
+            Self::DisconnectInvalidAddress => {
+                "Alamat atau port tidak valid; tidak ada perintah yang dikirim: {detail}"
+            }
+            Self::DisconnectBlocked => "Koneksi ini tidak dapat diputus: {reason}.",
+            Self::DisconnectGone => "Koneksi ini sudah tidak ada; daftar dimuat ulang.",
+            Self::DisconnectNotSupported => {
+                "Kernel server ini tidak mendukung memutus satu koneksi; akhiri proses pemegangnya saja."
+            }
+            Self::DisconnectNoPermission => "Root diperlukan untuk memutuskan koneksi.",
+            Self::DisconnectNoSs => {
+                "Server tidak punya perintah ss, jadi satu koneksi tidak dapat diputus."
+            }
+            Self::DisconnectNoMatch => {
+                "Koneksi tidak ditemukan (mungkin sudah tertutup); bila masih ada setelah muat ulang, kernel kemungkinan besar tidak mendukung memutus satu koneksi; akhiri proses pemegangnya saja."
+            }
+            Self::DisconnectTimeout | Self::KillTimeout => "Tidak ada hasil setelah 5 detik.",
+            Self::DisconnectFailed => "Gagal memutuskan koneksi: {detail}",
+            Self::KillInvalidPid => "PID tidak valid (hanya digit, dari 1 sampai {max}).",
+            Self::KillNoPermissionOwner => {
+                "Tidak ada izin mengakhiri proses ini (milik {owner}{me}); diperlukan root atau sudo."
+            }
+            Self::KillYouAre => ", Anda adalah {user}",
+            Self::KillNoSuchProcess => "Proses ini sudah tidak ada.",
+            Self::KillChanged => {
+                "PID ini tidak lagi milik proses yang Anda pilih; daftar sudah dimuat ulang, pilih lagi."
+            }
+            Self::KillProtected => {
+                "Ini proses sistem terlindungi ({reason}) dan tidak dapat diakhiri."
+            }
+            Self::KillFailed => "Gagal mengakhiri proses: {detail}",
+        }
+    }
 }
 
 /// 把 `{name}` 占位符换成参数；模板和参数都是这里自己写的，对不上就原样留着。
@@ -453,6 +515,10 @@ impl Msg for ProtocolMsg {
     }
 
     fn en(&self) -> &'static str {
+        "Serial"
+    }
+
+    fn id(&self) -> &'static str {
         "Serial"
     }
 }

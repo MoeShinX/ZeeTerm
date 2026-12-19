@@ -601,6 +601,220 @@ impl Msg for SyncViewMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::WindowTitle => "Pengaturan Sinkronisasi",
+            Self::HeaderSubtitle => {
+                "Detail koneksi tetap di komputer ini; hanya paket sinkronisasi terenkripsi yang pergi ke cloud"
+            }
+            Self::NeverSynced => "Tidak pernah disinkronkan",
+            Self::AutoSuffix => " (otomatis)",
+            Self::UploadedVersionPrefix => ", versi terunggah ",
+            Self::SyncedOkSuffix => " berhasil disinkronkan",
+            Self::StoppedForConfirmationSuffix => " berhenti di konfirmasi penghapusan",
+            Self::CancelledSuffix => " dibatalkan",
+            Self::LocalChangedSuffix => {
+                " perubahan lokal selama sinkronisasi; akan dicoba lagi otomatis nanti"
+            }
+            Self::FailedSuffix => " gagal: ",
+            Self::ConcurrencyNotProbed => {
+                "Belum diketahui apakah penyimpanan ini mendukung perlindungan konkurensi; sinkronisasi membaca lagi sebelum menulis. Klik “Uji Koneksi” untuk memeriksa."
+            }
+            Self::ConcurrencyUnsupported => {
+                "Layanan ini tidak mendukung perlindungan konkurensi, jadi dua komputer yang sinkron bersamaan punya peluang kecil saling menimpa."
+            }
+            Self::ConcurrencySupported => {
+                "Perlindungan konkurensi didukung (dua komputer yang sinkron bersamaan tidak saling menimpa)."
+            }
+            Self::ConnectionCardTitle => "Koneksi Penyimpanan",
+            Self::ConnectionCardDescription => {
+                "Paket sinkronisasi terenkripsi disimpan di WebDAV, penyimpanan kompatibel S3, GitHub Gist, atau OneDrive Anda sendiri. Kata sandi / rahasia / token / info masuk di sini dienkripsi dengan akun Windows Anda dan tidak pernah masuk paket sinkronisasi."
+            }
+            Self::StorageType => "Tipe Penyimpanan",
+            Self::WebdavAddress => "URL WebDAV",
+            Self::WebdavAddressExample => {
+                "Misalnya https://dav.example.com/remote.php/dav/files/me/"
+            }
+            Self::Username => "Nama Pengguna",
+            Self::Password => "Kata Sandi",
+            Self::Directory => "Direktori (opsional)",
+            Self::DirectoryHint => {
+                "Paket sinkronisasi pergi ke subdirektori ini; dibuat bila belum ada."
+            }
+            Self::SavedPasswordHint => "Kata sandi tersimpan; kosongkan untuk tetap memakainya",
+            Self::PlainHttpTitle => {
+                "URL adalah http://, jadi kata sandi dikirim dalam teks terbuka"
+            }
+            Self::PlainHttpBody => {
+                "Siapa pun di jaringan yang sama dapat melihat nama pengguna dan kata sandi Anda. Paket sinkronisasi itu sendiri terenkripsi, tetapi kredensialnya tidak. Lakukan ini hanya di jaringan internal tepercaya."
+            }
+            Self::PlainHttpCheck => {
+                "Saya memahami kata sandi dikirim dalam teks terbuka dan tetap ingin memakai http://"
+            }
+            Self::S3EndpointExample => {
+                "Misalnya https://s3.us-east-1.amazonaws.com, http://127.0.0.1:9000"
+            }
+            Self::S3Prefix => "Prefiks path objek (opsional)",
+            Self::AddressStyle => "Gaya Alamat",
+            Self::PathStyle => "Gaya path (endpoint/bucket/key)",
+            Self::VirtualHostStyle => "Gaya virtual-host (bucket.endpoint/key)",
+            Self::SavedSecretHint => "Rahasia tersimpan; kosongkan untuk tetap memakainya",
+            Self::ApiBase => "URL API",
+            Self::ApiBaseHint => {
+                "Kosongkan untuk https://api.github.com (pengguna GitHub Enterprise masukkan miliknya sendiri)"
+            }
+            Self::Token => "Token Akses Pribadi",
+            Self::TokenHint if !cfg!(windows) => {
+                "Memerlukan scope gist. Token dienkripsi dengan kunci data komputer ini dan tidak pernah masuk paket sinkronisasi."
+            }
+            Self::TokenHint => {
+                "Memerlukan scope gist. Token dienkripsi dengan akun Windows Anda dan tidak pernah masuk paket sinkronisasi."
+            }
+            Self::GistIdHint => {
+                "Kosongkan untuk membuat Gist rahasia pada sinkronisasi pertama. Di komputer kedua masukkan ID Gist yang sama dan token dengan akses Gist. Siapa pun dengan tautan dapat membuka Gist rahasia, tetapi kontennya terenkripsi."
+            }
+            Self::SavedTokenHint => "Token tersimpan; kosongkan untuk tetap memakainya",
+            Self::TokenHttpTitle => "URL API adalah http://, jadi token dikirim dalam teks terbuka",
+            Self::TokenHttpCheck => {
+                "Saya memahami token dikirim dalam teks terbuka dan tetap ingin memakai http://"
+            }
+            Self::SignInWithMicrosoft => "Masuk dengan akun Microsoft",
+            Self::OneDriveIntro => {
+                "Setelah Anda klik “Masuk”, ZeeTerm membuka halaman masuk Microsoft di browser default; setelah masuk dan menyetujui, browser kembali ke sini otomatis dan Anda tidak menyalin apa pun. Paket sinkronisasi hanya disimpan di folder khusus aplikasi OneDrive (folder bernama aplikasi di Apps OneDrive), dan ZeeTerm tidak dapat melihat berkas Anda yang lain. Hanya akun Microsoft pribadi (outlook.com, hotmail.com, dst.) yang didukung; akun kerja atau sekolah belum."
+            }
+            Self::Account => "Akun",
+            Self::OneDriveTokenHint if !cfg!(windows) => {
+                "Info masuk (token) dienkripsi dengan kunci data komputer ini dan tidak pernah masuk paket sinkronisasi."
+            }
+            Self::OneDriveTokenHint => {
+                "Info masuk (token) dienkripsi dengan akun Windows Anda dan tidak pernah masuk paket sinkronisasi."
+            }
+            Self::OneDriveExpired => {
+                "Masuk OneDrive telah kedaluwarsa; masuk lagi. Sinkronisasi otomatis dijeda dan dilanjutkan setelah Anda masuk lagi."
+            }
+            Self::LoggingInBrowser => "Masuk di browser…",
+            Self::LoggingInHint => {
+                "Masuk dan berikan akses di halaman browser yang baru saja terbuka; ini menunggu maksimal 5 menit. Browser lalu kembali ke sini dan menampilkan “Otorisasi berhasil”. Langkah browser ini memakai pengaturan jaringan browser sistem sendiri; setelah masuk, ZeeTerm menukar token dan sinkron lewat proksi yang diatur di “Koneksi” → “Jaringan Aplikasi”."
+            }
+            Self::CancelLogin => "Batal Masuk",
+            Self::Relogin => "Masuk Lagi",
+            Self::ConfirmDisconnect => "Klik “Konfirmasi Putuskan” lagi",
+            Self::Disconnect => "Putuskan",
+            Self::ClientIdInvalid => {
+                "Format ID klien salah; seharusnya seperti xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx."
+            }
+            Self::DisconnectHint => {
+                "Memutuskan hanya menghapus info masuk yang tersimpan di komputer ini. Untuk mencabut otorisasi ZeeTerm sepenuhnya, hapus di halaman “Aplikasi dan layanan” akun Microsoft."
+            }
+            Self::OpenAppsPage => "Buka halaman “Aplikasi dan layanan” di browser",
+            Self::AdvancedExpanded => "Lanjutan ▾",
+            Self::AdvancedCollapsed => "Lanjutan ▸",
+            Self::OwnClientId => "ID klien sendiri",
+            Self::OwnClientIdHint => {
+                "Bila diisi, dipakai untuk masuk menggantikan bawaan. ID klien tetap di komputer ini dan tidak pernah disinkronkan."
+            }
+            Self::ConfirmClearAgain => "Klik “Konfirmasi Bersihkan” lagi",
+            Self::Clear => "Bersihkan",
+            Self::Save => "Simpan",
+            Self::Testing => "Menguji…",
+            Self::TestConnection => "Uji Koneksi",
+            Self::LastProbe => "Hasil uji koneksi terakhir:",
+            Self::ForgotWarningTitle => {
+                "Bila Anda lupa kata sandi utama, data cloud tidak dapat dipulihkan."
+            }
+            Self::ForgotWarningBody => {
+                "Kata sandi utama tidak pernah diunggah dan tidak ada pemulihan kata sandi — bila lupa, satu-satunya pilihan adalah menghapus data cloud dan mulai dari awal. Simpan di tempat aman."
+            }
+            Self::CloudHasDataHint => {
+                "Cloud sudah memiliki data sinkronisasi. Masukkan kata sandi utama yang Anda atur semula untuk membukanya (host di komputer ini digabung dengan cloud, dan tidak ada sisi yang hilang)."
+            }
+            Self::MasterPassword => "Kata Sandi Utama",
+            Self::PasswordAgain => "Masukkan lagi",
+            Self::UnderstoodCheck => {
+                "Saya memahami lupa kata sandi utama berarti data cloud tidak dapat dipulihkan"
+            }
+            Self::RememberTitle => "Ingat kata sandi utama di komputer ini",
+            Self::RememberDescriptionPrefix if !cfg!(windows) => {
+                "Terenkripsi dengan kunci data komputer ini, jadi Anda tidak perlu memasukkannya lain kali. "
+            }
+            Self::RememberDescriptionPrefix => {
+                "Terenkripsi dengan akun Windows Anda, jadi Anda tidak perlu memasukkannya lain kali. "
+            }
+            Self::RememberA11y => "Ingat kata sandi utama di komputer ini",
+            Self::MasterPasswordHint => {
+                "Kata sandi utama membuka paket sinkronisasi cloud dan memerlukan minimal 8 karakter; tidak pernah diunggah atau dicatat."
+            }
+            Self::MasterPasswordCardTitle => "Kata Sandi Utama",
+            Self::MasterPasswordCardDescription => {
+                "Paket sinkronisasi dienkripsi dengan kata sandi utama sebelum unggah, jadi cloud (dan penyedia penyimpanan) tidak dapat melihat konten Anda."
+            }
+            Self::ChangeMasterPassword => "Ganti Kata Sandi Utama",
+            Self::ChangeMasterPasswordDescription => {
+                "Kata sandi lama diperlukan. Data cloud dienkripsi ulang dengan kata sandi baru; komputer lain harus memasukkan yang baru setelahnya."
+            }
+            Self::Change => "Ganti…",
+            Self::OldMasterPassword => "Kata Sandi Utama Lama",
+            Self::NewMasterPassword => "Kata Sandi Utama Baru",
+            Self::ConfirmNewMasterPassword => "Konfirmasi Kata Sandi Utama Baru",
+            Self::ChangeWarning => {
+                "Data cloud dienkripsi ulang dengan kata sandi baru. Bila Anda lupa kata sandi utama, data cloud tidak dapat dipulihkan."
+            }
+            Self::Changing => "Mengganti…",
+            Self::ChangeAndUpload => "Ubah dan Unggah",
+            Self::Cancel => "Batal",
+            Self::Syncing => "Menyinkronkan…",
+            Self::SyncNow => "Sinkronkan Sekarang",
+            Self::EnableSync => "Aktifkan Sinkronisasi",
+            Self::EnableSyncDescription => {
+                "Bila mati, tidak ada yang tersinkron otomatis dan Sinkronkan Sekarang tidak tersedia; koneksi penyimpanan, masuk, kata sandi utama, dan target cadangan cloud semuanya dipertahankan. Mengaktifkannya lagi sinkron sekali seketika."
+            }
+            Self::EnableSyncA11y => "Aktifkan Sinkronisasi",
+            Self::SyncResults => "Hasil Sinkronisasi",
+            Self::SyncCardTitle => "Sinkronkan",
+            Self::SyncCardDescription => {
+                "Sinkronkan manual, atau biarkan berjalan otomatis di latar belakang."
+            }
+            Self::DeleteManyTitle => "Sinkronisasi ini akan menghapus banyak catatan",
+            Self::NothingChangedYet => "Belum ada yang diubah.",
+            Self::PlanChangedReconfirm => {
+                "Daftar yang Anda konfirmasi tidak lagi valid (penyimpanan diganti, atau cloud atau komputer ini berubah sementara itu), jadi tidak ada yang dilakukan. Daftar di bawah dihitung ulang; tinjau dan konfirmasi lagi."
+            }
+            Self::DeletionChoices => {
+                "· Lanjutkan: hapus catatan ini seperti kata hasil gabungan (penghapusan tersinkron ke cloud).\n· Pakai versi cloud: buang versi lokal dan ambil yang cloud.\n· Batal: tidak ada yang berubah lokal maupun di cloud."
+            }
+            Self::UseCloudVersion => "Pakai Versi Cloud",
+            Self::Continue => "Lanjutkan",
+            Self::BaselineBrokenTitle => "Baseline sinkronisasi rusak; sinkronisasi dijeda",
+            Self::BaselineBrokenBody => {
+                "Baseline adalah “keadaan saat sinkronisasi berhasil terakhir” dan dipakai untuk mengetahui sisi mana mengubah apa. Setelah dibangun ulang, sinkronisasi berikutnya diperlakukan pertama: kedua sisi mempertahankan datanya dan catatan senama tidak dideduplikasi (host duplikat mungkin muncul; hapus manual setelahnya); catatan yang dihapus di sisi lain sebelum bangun ulang mungkin kembali."
+            }
+            Self::ConfirmRebuild => "Konfirmasi Bangun Ulang",
+            Self::RebuildBaseline => "Bangun Ulang Baseline Sinkronisasi",
+            Self::AutoSync => "Sinkronisasi Otomatis",
+            Self::AutoSyncDescription => {
+                "Setelah aplikasi dimulai, sinkronkan otomatis pada interval tetap. Berhenti dan menunggu Anda bila ada yang perlu konfirmasi."
+            }
+            Self::AutoSyncA11y => "Sinkronisasi Otomatis",
+            Self::Interval => "Interval Sinkronisasi (menit)",
+            Self::IntervalDescription => {
+                "1–1440; tersimpan saat Enter atau fokus berpindah. Sinkronisasi otomatis hanya berjalan bila kata sandi utama diingat dan pengaturan penyimpanan tersimpan; setelah gagal, intervalnya mundur 1x / 2x / 4x."
+            }
+            Self::AutoSyncPausedPrefix => "Sinkronisasi otomatis dijeda: ",
+            Self::AutoSyncSkipsHint => {
+                "Tidak disinkronkan: pengaturan lokal seperti mode eksekusi, path agen, dan status jendela."
+            }
+            Self::NoConflicts => "Tidak ada konflik.",
+            Self::ConfirmUseOther => "Konfirmasi Beralih",
+            Self::RestoreThisRecord => "Pulihkan Catatan Ini",
+            Self::UseOther => "Pakai Salinan Lain",
+            Self::GotIt => "Mengerti",
+            Self::ConflictsCardTitle => "Konflik",
+            Self::ConflictsCardDescription => {
+                "Bila dua komputer mengubah catatan yang sama, modifikasi lebih baru menang secara default; bila satu sisi menghapus dan sisi lain mengubah, penghapusan menang. Salinan yang tidak dipakai tetap di sini dan dibersihkan otomatis setelah 90 hari."
+            }
+        }
+    }
 }
 
 /// 表单里标签的宽度。

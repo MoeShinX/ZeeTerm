@@ -139,7 +139,8 @@ pub(crate) fn set(lang: Lang, cx: &mut App) {
 pub(crate) trait Msg {
     fn zh(&self) -> &'static str;
     fn en(&self) -> &'static str;
-    /// 印尼文；默认回退英文是译文批次期间的临时措施，全部译完后收紧为必填。
+    /// 印尼文。默认回退英文：新加的文案忘了写印尼文时界面不会整块变中文，
+    /// 但 `scripts/check-i18n.ps1` 会把缺 `id()` 的条目报出来，不靠这个默认值蒙混。
     fn id(&self) -> &'static str {
         self.en()
     }

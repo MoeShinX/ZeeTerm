@@ -210,6 +210,54 @@ impl crate::i18n::Msg for AboutMsg {
             Self::SuggestFeature => "Suggest a Feature",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::UpdateReady => {
+                "Klik \"Periksa Pembaruan\" untuk membuka jendela pembaruan, memeriksa, mengunduh, dan memverifikasi versi baru."
+            }
+            Self::AutoCheck => {
+                "Diperiksa sekali saat startup dan tiap 6 jam selama aplikasi berjalan; bila nonaktif, hanya saat Anda klik \"Periksa Pembaruan\"."
+            }
+            Self::SaveFailedPrefix => "Gagal menyimpan: ",
+            Self::AutoCheckValuePrefix => "Periksa saat startup: ",
+            Self::On => "Aktif",
+            Self::Off => "Nonaktif",
+            Self::OpenReleases => "Buka Halaman Rilis",
+            Self::CheckUpdate => "Periksa Pembaruan",
+            Self::AutoCheckTitle => "Periksa Pembaruan saat Startup",
+            Self::OpenFolder => "Buka Folder Induk",
+            Self::DataDir => "Direktori Data",
+            Self::DataDirNote => {
+                "Pustaka host, pengaturan, dan sidik jari host dikenal semua tinggal di sini."
+            }
+            Self::KnownHostsNote => {
+                "Berkas sidik jari yang dipelihara aplikasi ini (yang di seluruh sistem read-only)."
+            }
+            Self::HideNotices => "Sembunyikan Pemberitahuan Pihak Ketiga",
+            Self::ShowNotices => "Pemberitahuan Pihak Ketiga",
+            Self::NoticesTitle => "Komponen dan Lisensi Pihak Ketiga",
+            Self::LicenseSuffix => {
+                " dirilis di bawah GPL-3.0-or-later; komponen pihak ketiga yang dipakai beserta lisensinya tercantum dalam pemberitahuan pihak ketiga."
+            }
+            Self::Tagline => {
+                if cfg!(windows) {
+                    "Klien SSH untuk Windows: terminal bertab dan terpisah, jump host dan proksi, serta asisten operasi AI."
+                } else if cfg!(target_os = "macos") {
+                    "Klien SSH untuk macOS: terminal bertab dan terpisah, jump host dan proksi, serta asisten operasi AI."
+                } else {
+                    "Klien SSH untuk Linux: terminal bertab dan terpisah, jump host dan proksi, serta asisten operasi AI."
+                }
+            }
+            Self::VersionInfo => "Info Versi",
+            Self::FeedbackTitle => "Masukan",
+            Self::FeedbackNote => {
+                "Membuka halaman issue baru GitHub di browser dengan versi dan sistem sudah terisi; Anda dapat meninjau dan mengubahnya sebelum mengirim. ZeeTerm sendiri tidak mengunggah apa pun."
+            }
+            Self::ReportBug => "Laporkan Masalah",
+            Self::SuggestFeature => "Sarankan Fitur",
+        }
+    }
 }
 
 /// 「检查更新」一行下面的说明。`signing_configured` 为假（公钥还是占位）时说明改成"更新签名未配置"。

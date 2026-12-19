@@ -60,6 +60,13 @@ impl crate::i18n::Msg for ThemeMsg {
             Self::Graphite => "Graphite",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PaperWhite => "Putih Kertas",
+            Self::Graphite => "Grapit",
+        }
+    }
 }
 
 /// 皮肤的显示名：中文名查 i18n 表，其余（拉丁名）原样。

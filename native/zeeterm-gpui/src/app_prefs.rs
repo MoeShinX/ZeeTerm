@@ -383,6 +383,17 @@ impl Msg for PrefsMsg {
             Self::NoteJoin => "; ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::UnfinishedLead => "Masih menulis saat keluar: ",
+            Self::UnfinishedTail => " log sesi (disk lambat?); akhirnya mungkin tidak lengkap",
+            Self::MoreLead => "dan ",
+            Self::MoreTail => " lagi",
+            Self::ProblemSeparator => ": ",
+            Self::NoteJoin => "; ",
+        }
+    }
 }
 
 /// 把 [`zeeterm_core::ssh::session_log::FinishReport`] 写成一句话（设置页显示）；一切正常返回空串。
