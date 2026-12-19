@@ -47,6 +47,12 @@ impl crate::i18n::Msg for TerminalsMsg {
             Self::NoConnection => "This terminal has no usable connection",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::NoConnection => "Terminal ini tidak memiliki koneksi yang dapat dipakai",
+        }
+    }
 }
 
 /// 终端编号的前缀。目标编号是 `host-<id>`，终端编号是 `term-<n>`，两者不会混。

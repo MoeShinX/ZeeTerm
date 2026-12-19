@@ -293,6 +293,65 @@ impl Msg for SetupStatusMsg {
             Self::SkippedUnsupportedSuffix => " (skipped in favor of the current version)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NotInstalled => "Tidak terpasang",
+            Self::NotLoggedIn => "Belum masuk",
+            Self::TooOld => "Versi terlalu lama",
+            Self::UnsupportedVersion => "Belum didukung",
+            Self::MissingOpenCode => {
+                "opencode tidak ditemukan. Tentukan path-nya di Pengaturan, atau pakai unduhan sekali klik."
+            }
+            Self::MissingCodex => {
+                "codex tidak ditemukan. Pasang dengan npm i -g @openai/codex (Anda juga dapat menentukan path-nya di Pengaturan)."
+            }
+            Self::MissingClaude => {
+                "Claude Code tidak ditemukan. Pasang dengan npm i -g @anthropic-ai/claude-code (Anda juga dapat menentukan path-nya di Pengaturan)."
+            }
+            Self::LoginRequiredCodexHead => "codex belum masuk.",
+            Self::LoginRequiredClaudeHead => "Claude Code belum masuk.",
+            Self::LoginCommandCodex => "jalankan `codex login` di terminal dulu",
+            Self::LoginCommandClaude => "jalankan `claude` di terminal untuk masuk dulu",
+            Self::LoginCommandCodexDone => {
+                "jalankan `codex login` di terminal untuk menyelesaikan masuk"
+            }
+            Self::LoginCommandClaudeDone => {
+                "jalankan `claude` di terminal untuk menyelesaikan masuk"
+            }
+            Self::LoggedIn => "Sudah masuk",
+            Self::LoginUnknown => "Tidak diketahui",
+            Self::UnknownLoginHead => "Status masuk tidak diketahui",
+            Self::UnknownLoginPrefix => "Tidak dapat mengonfirmasi status masuk (",
+            Self::UnknownLoginSuffix => {
+                "). Bila sudah masuk, dapat langsung dipakai; bila belum, jalankan `codex login` sekali di terminal"
+            }
+            Self::FollowupSeparator => ": ",
+            Self::CheckingPrefix => "Masih memeriksa ",
+            Self::CheckingSuffix => "; coba kirim lagi sebentar lagi.",
+            Self::TooOldOpenCode => {
+                "Versi terlalu lama; pertimbangkan upgrade (versi di bawah 1.19 memiliki masalah dikenal dengan direktori data bersama)."
+            }
+            Self::TooOldCodexPrefix => {
+                "Versi terlalu lama; pertimbangkan upgrade (codex memerlukan "
+            }
+            Self::TooOldCodexSuffix => " atau lebih baru; coba `codex update`).",
+            Self::TooOldClaudePrefix => {
+                "Versi terlalu lama; pertimbangkan upgrade (Claude Code memerlukan "
+            }
+            Self::TooOldClaudeSuffix => " atau lebih baru; coba `claude update`).",
+            Self::SourceManual => "Manual",
+            Self::SourceDownloaded => "Terunduh",
+            Self::SourceFound => "Ditemukan",
+            Self::SourceKnownLocation => "Lokasi instal umum",
+            Self::SourceDataDir => "Direktori data",
+            Self::SourcePath => "PATH",
+            Self::SkippedOlderMiddle => " juga memiliki versi lebih lama ",
+            Self::SkippedOlderSuffix => " (di bawah syarat minimum, tidak dipakai)",
+            Self::SkippedUnsupportedMiddle => " juga memiliki versi yang tidak didukung ",
+            Self::SkippedUnsupportedSuffix => " (dilewati demi versi saat ini)",
+        }
+    }
 }
 
 /// 没找到时面板里的整段说明。
@@ -1322,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn every_status_message_has_both_languages() {
+    fn every_status_message_has_all_three_languages() {
         for key in [
             SetupStatusMsg::NotInstalled,
             SetupStatusMsg::NotLoggedIn,
@@ -1363,6 +1422,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
     }
 }

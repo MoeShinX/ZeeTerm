@@ -47,6 +47,19 @@ impl Msg for UsageMsg {
             Self::Estimated => " est.",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::Window => "Terpakai / Jendela",
+            Self::Input => "Input",
+            Self::Output => "Keluaran",
+            Self::CacheRead => "Baca Cache",
+            Self::CacheWrite => "Tulis Cache",
+            Self::Model => "Model",
+            Self::Estimated => " perkiraan.",
+        }
+    }
 }
 
 /// 标题栏指示器的内容。

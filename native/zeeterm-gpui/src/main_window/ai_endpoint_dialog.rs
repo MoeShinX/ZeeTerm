@@ -486,6 +486,188 @@ impl crate::i18n::Msg for EndpointMsg {
             Self::RemappedPrefix => "Remapped to: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::KindOpenAi => "Kompatibel OpenAI",
+            Self::KeyWhitespace => {
+                "API key berisi spasi atau line break — periksa karakter berlebih"
+            }
+            Self::KeyControl => "API key berisi karakter kontrol tak terlihat",
+            Self::NameRequired => "Masukkan nama endpoint",
+            Self::NameTooLong => "Nama tidak boleh melebihi 100 karakter",
+            Self::BaseUrlScheme => {
+                "Base URL harus diawali http:// atau https:// dan tidak boleh berisi spasi"
+            }
+            Self::BaseUrlPlainHttp => {
+                "Alamat ini bukan mesin ini: http mengirim API key dan percakapan dalam teks terbuka. Utamakan https. Anda tetap dapat menyimpannya untuk layanan di jaringan yang Anda percaya."
+            }
+            Self::KeyRequiredWithHint => {
+                "Masukkan API key; untuk endpoint yang tidak memerlukannya (misalnya Ollama lokal), centang \"Tanpa API key\""
+            }
+            Self::KeyRequired => "Masukkan API key",
+            Self::ModelInvalid => "Nama model default tidak valid",
+            Self::NumberExample => "Masukkan angka, misalnya 128000 atau 128K",
+            Self::NumberZero => "Tidak boleh 0",
+            Self::NumberTooLarge => "Angka terlalu besar",
+            Self::OutputTooLarge => "Keluaran maksimum tidak boleh melebihi jendela konteks",
+            Self::NoTextButOk => {
+                "Model tidak mengembalikan teks (mungkin menghabiskan anggaran untuk penalaran), tetapi endpoint berfungsi"
+            }
+            Self::NoModelList => {
+                "Endpoint tidak menyediakan daftar model (atau tidak dapat diambil) — ketik nama model manual"
+            }
+            Self::NamePlaceholder => "Misalnya: Gateway OpenAI saya",
+            Self::ModelPlaceholder => "Misalnya: gpt-5.5",
+            Self::ExtraModelsPlaceholder => {
+                "Model yang hilang dari daftar endpoint, satu per baris"
+            }
+            Self::Auto => "Otomatis",
+            Self::Support => "Didukung",
+            Self::Unsupported => "Tidak didukung",
+            Self::On => "Aktif",
+            Self::Off => "Nonaktif",
+            Self::Switch => "Beralih",
+            Self::Level => "Tingkat",
+            Self::Budget => "Anggaran",
+            Self::SearchModelsPlaceholder => "Cari models.dev…",
+            Self::EndpointGone => "Endpoint ini sudah tidak ada",
+            Self::FetchFailed => {
+                "Tidak dapat mengambil daftar model: periksa Base URL dan API key. Bila endpoint tidak memiliki daftar, ketik nama model di Model default dan uji lagi"
+            }
+            Self::FetchedPrefix => "Diambil ",
+            Self::FetchedSuffix => {
+                ": pilih satu dari Pilih di samping Model default, lalu klik Uji"
+            }
+            Self::FetchedPickedMid => "; model default diatur ke ",
+            Self::FetchedPickedSuffix => {
+                " untuk saat ini. Untuk mengganti, pilih lain dari Pilih, lalu klik Uji"
+            }
+            Self::FetchModels => "Ambil model",
+            Self::FetchModelsHint => {
+                "Ambil daftar model dari endpoint (hanya Base URL dan API key yang diperlukan)"
+            }
+            Self::Fetching => "Mengambil daftar model…",
+            Self::RuntimeNotStarted => {
+                "Runtime latar belakang tidak berjalan, jadi uji tidak dapat dimulai"
+            }
+            Self::EditTitle => "Ubah Endpoint",
+            Self::AddTitle => "Tambah Endpoint",
+            Self::NameLabel => "Nama",
+            Self::TypeLabel => "Tipe",
+            Self::KindOpenAiNote => {
+                "Biasanya termasuk segmen versi seperti /v1; pakai ini untuk gateway, DeepSeek, OpenRouter, Ollama, dan sejenisnya."
+            }
+            Self::KindOpenAiResponsesNote => {
+                "Biasanya termasuk segmen versi seperti /v1; pakai ini untuk layanan yang membuka API /responses."
+            }
+            Self::KindAnthropicNote => "API resmi, atau gateway kompatibel Anthropic Messages.",
+            Self::HideKey => "Sembunyikan kunci",
+            Self::ShowKey => "Tampilkan kunci",
+            Self::KeyKeepHint => {
+                "Kosongkan untuk mempertahankannya; kunci disimpan terenkripsi di vault kredensial lokal dan tidak pernah ditulis ke log"
+            }
+            Self::KeyStoredHint => {
+                "Tersimpan terenkripsi di vault kredensial lokal dan tidak pernah ditulis ke log"
+            }
+            Self::NoKeyLabel => "Tanpa API key",
+            Self::NoKeyHint => {
+                "Centang untuk endpoint yang tidak memeriksa API key (Ollama, vLLM, gateway lokal); permintaan lalu tanpa header Authorization"
+            }
+            Self::NoKeyCleared => {
+                "Atur agar tidak memerlukan kunci. Menyimpan juga akan membersihkan kunci yang sebelumnya tersimpan untuk endpoint ini."
+            }
+            Self::Choose => "Pilih",
+            Self::ModelPickHint => {
+                "Pilih dari model yang dikembalikan endpoint dan yang Anda ketik"
+            }
+            Self::DefaultModelLabel => "Model default",
+            Self::DefaultModelHint => "Ketik langsung, atau pilih dari dropdown di kanan",
+            Self::ExtraModels => "Model tambahan",
+            Self::ExtraModelsHint => "Model yang hilang dari daftar endpoint; satu per baris",
+            Self::Advanced => "Lanjutan",
+            Self::TestingLong => {
+                "Menguji… (mengambil daftar model, lalu mengirim permintaan sangat singkat ke model default)"
+            }
+            Self::Testing => "Menguji…",
+            Self::Test => "Uji",
+            Self::Cancel => "Batal",
+            Self::Save => "Simpan",
+            Self::CapsHint => {
+                "Setelah model default diatur, kemampuan terdeteksi (jendela konteks, penalaran, panggilan tool, gambar) muncul di sini."
+            }
+            Self::NeedDefaultModel => "Atur model default sebelum override kemampuannya.",
+            Self::ContextWindow => "Jendela konteks",
+            Self::ContextHint => "token, misalnya 128000 atau 128K",
+            Self::MaxOutput => "Keluaran maksimum",
+            Self::Reasoning => "Penalaran",
+            Self::ReasoningHint => {
+                "Tingkat default low / medium / high; anggaran default 1024–32000 token"
+            }
+            Self::ToolCalls => "Panggilan tool",
+            Self::ImageInput => "Input gambar",
+            Self::MaxCompletionTokens => "Pakai max_completion_tokens untuk batas keluaran",
+            Self::MaxCompletionHint => {
+                "Otomatis: putuskan per endpoint dan model; mati = pakai max_tokens"
+            }
+            Self::ReasoningContent => "Kirim balik reasoning_content",
+            Self::ReasoningContentHint => {
+                "DeepSeek dan sejenisnya mengharuskan konten penalaran dikirim balik persis setelah panggilan tool"
+            }
+            Self::ThinkingSwitch => "sakelar berpikir",
+            Self::ThinkingSwitchHint => {
+                "Kirim thinking: {type} untuk mengganti penalaran (gaya DeepSeek). Otomatis hanya mengirimkannya ke API DeepSeek resmi; gateway yang tidak menerimanya mengembalikan HTTP 400"
+            }
+            Self::IncludeUsage => "Minta include_usage",
+            Self::IncludeUsageHint => {
+                "Minta endpoint melaporkan pemakaian token di akhir stream; indikator konteks bergantung padanya. Matikan untuk gateway yang menolak parameter ini."
+            }
+            Self::ManualDefaultSuffix => " (model default)",
+            Self::ManualOverrideSuffix => " · nilai manual diatur",
+            Self::OverrideModel => "Model untuk override",
+            Self::OverrideHint => {
+                "Default-nya model default di atas; Anda juga dapat override model lain dari endpoint ini"
+            }
+            Self::Remap => "Remap",
+            Self::ClearRemap => "Bersihkan remap",
+            Self::BaseUrlRequiredPrefix => "Masukkan Base URL, misalnya ",
+            Self::ContextWindowPrefix => "Jendela konteks: ",
+            Self::MaxOutputPrefix => "Keluaran maksimum: ",
+            Self::SecondsSuffix => "s",
+            Self::ReplyPrefix => "Balas \"",
+            Self::ReplyClose => "\"",
+            Self::TestPassedPrefix => "Lolos dalam ",
+            Self::TestPassedMid => " · model ",
+            Self::RecognizedPrefix => "Terdeteksi ",
+            Self::RecognizedMid => " (sumber: ",
+            Self::RecognizedClose => "): ",
+            Self::TestFailedPrefix => "Uji gagal: ",
+            Self::ServerSaidPrefix => "Server mengembalikan: ",
+            Self::ErrorCodePrefix => "Kode kesalahan: ",
+            Self::ModelsReturnedPrefix => "Endpoint mengembalikan ",
+            Self::ModelsReturnedMid => "; pilih dari dropdown di samping \"Model default\"",
+            Self::ModelCountSuffix => "model",
+            Self::SettingsDbPrefix => "Gagal membuka database pengaturan: ",
+            Self::SavedPrefix => "Endpoint tersimpan \"",
+            Self::SavedClose => "\"",
+            Self::BaseUrlFirstPrefix => {
+                "Isi Base URL dulu (harus diawali http:// atau https://, misalnya "
+            }
+            Self::BaseUrlFirstClose => ")",
+            Self::TestAbortedPrefix => "Uji tidak dapat berjalan: ",
+            Self::ExamplePrefix => "Contoh: ",
+            Self::ExampleDot => ". ",
+            Self::Recognized2Prefix => "Terdeteksi: ",
+            Self::Recognized2Close => ")",
+            Self::ManualForPrefix => "Nilai manual di bawah hanya berlaku untuk \"",
+            Self::ManualForSuffix => {
+                "\" dan didahulukan atas deteksi otomatis; kosongkan atau pilih \"Otomatis\" untuk memakai nilai terdeteksi."
+            }
+            Self::RemapPrefix => "\"",
+            Self::RemapSuffix => "\" terdeteksi salah — pilih yang benar dari models.dev",
+            Self::RemappedPrefix => "Ter-remap ke: ",
+        }
+    }
 }
 
 /// 对话框卡片宽度：和主机属性一样的单栏表单。

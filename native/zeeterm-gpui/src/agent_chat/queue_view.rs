@@ -95,6 +95,35 @@ impl Msg for QueueMsg {
             Self::MissingSuffix => " in the queue",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::Prefix => "Menunggu ",
+            Self::Suffix => " pesan",
+            Self::WindDownSuffix => " · menyela giliran saat ini; langsung mengirim",
+            Self::WaitingSuffix => " · terkirim ke AI setelah giliran saat ini berakhir",
+            Self::EditingSuffix => " · terkirim setelah Anda menyimpan atau membatalkan edit",
+            Self::StoppedSuffix => " · dihentikan; ini belum terkirim",
+            Self::InterruptAndSend => "Sela & Kirim",
+            Self::StopTurnTip => "Hentikan giliran saat ini dan kirim ini ke AI sekarang",
+            Self::SendNow => "Kirim Sekarang",
+            Self::Edit => "Ubah",
+            Self::Save => "Simpan",
+            Self::Delete => "Hapus",
+            Self::Cancel => "Batal",
+            #[cfg(debug_assertions)]
+            Self::CannotInterrupt => {
+                "Tidak dapat menyela dan mengirim sekarang (tidak ada giliran berjalan, atau antrean kosong)"
+            }
+            #[cfg(debug_assertions)]
+            Self::EditorNotOpen => "Editor tidak terbuka",
+            #[cfg(debug_assertions)]
+            Self::MissingPrefix => "Item # tidak ada",
+            #[cfg(debug_assertions)]
+            Self::MissingSuffix => " dalam antrean",
+        }
+    }
 }
 
 impl AgentChatDemo {

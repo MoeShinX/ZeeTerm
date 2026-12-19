@@ -390,6 +390,125 @@ impl Msg for ChatEmbedMsg {
             Self::AutoBackup => "Auto-backup before overwrite",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::ContextLabel => "Konteks",
+            Self::ContextTip => {
+                "Pemakaian konteks giliran terbaru (terpakai / jendela konteks model)"
+            }
+            Self::ContextUsageTitle => "Pemakaian Konteks",
+            Self::ThisTurn => "Giliran Ini",
+            Self::DefaultModel => "Model Default",
+            Self::ModelTooltipPrefix => "Model: ",
+            Self::AgentUnavailable => "Agen ini tidak tersedia sekarang",
+            Self::LoadingModels => "Memuat katalog model",
+            #[cfg(debug_assertions)]
+            Self::ModelItemMissing => "Tidak ada item seperti itu dalam daftar model",
+            #[cfg(debug_assertions)]
+            Self::ModelGroupMissing => "Tidak ada item seperti itu dalam daftar model",
+            #[cfg(debug_assertions)]
+            Self::NoCatalogYet => "Belum ada katalog model",
+            #[cfg(debug_assertions)]
+            Self::NoSuchEffort => "Model ini tidak memiliki tingkat upaya seperti itu",
+            Self::EffortTooltip => "Upaya Penalaran",
+            Self::EffortTooltipPrefix => "Upaya Penalaran: ",
+            Self::ModeTooltip => "Mode Eksekusi",
+            Self::ModeManualHint => "Setiap perintah memerlukan persetujuan Anda",
+            Self::ModeReadOnlyHint => {
+                "Perintah read-only langsung dijalankan; perubahan ke sistem memerlukan persetujuan"
+            }
+            Self::ModeAutoHint => "Semua perintah langsung dijalankan tanpa persetujuan",
+            Self::HistoryTitle => "Percakapan Tersimpan",
+            Self::NewChat => "Obrolan Baru",
+            Self::NewChatTip => "Obrolan Baru (bersihkan percakapan saat ini)",
+            Self::TargetHostsPrefix => "Host target: ",
+            Self::AddHostButton => "@ Host",
+            Self::AddTargetTip => "Tambah host lain dari pustaka host ke target",
+            Self::RemoveTargetTip => "Hapus dari target percakapan ini",
+            Self::NoHostsToAdd => "Tidak ada host yang dapat ditambah",
+            Self::UseCurrent => "Pakai Host Saat Ini",
+            Self::UseNamedPrefix => "Pakai ",
+            Self::ReconnectPrefix => "Sambungkan kembali ",
+            Self::ChipDisconnected => " (tidak terhubung)",
+            Self::ChipCurrentUnavailable => " (saat ini, tidak tersedia)",
+            Self::ChipBound => " (terikat)",
+            Self::ChipCurrent => " (saat ini)",
+            Self::ChipUnavailable => " (tidak tersedia)",
+            Self::SshOnly => " (host SSH saja)",
+            Self::NoTerminalSuffix => " tidak memiliki terminal terbuka",
+            Self::NoOpenTerminalSuffix => {
+                " tidak memiliki terminal terbuka; sambungkan kembali atau pakai host saat ini"
+            }
+            Self::BannerMismatchPrefix => "Percakapan ini terikat ke ",
+            Self::BannerMismatchMiddle => "; tab saat ini adalah ",
+            Self::BannerDanglingSuffix => {
+                " tidak memiliki terminal terbuka; percakapan dijeda di sini"
+            }
+            Self::RebindWhileRunning => {
+                "AI sedang membalas; tunggu giliran ini berakhir sebelum beralih ke host saat ini"
+            }
+            Self::ReboundPrefix => "Terikat kembali ke ",
+            Self::CornerLeft => "\"",
+            Self::CornerRight => "\"",
+            Self::CannotAddMiddle => " tidak dapat ditambahkan ke target: ",
+            Self::AlreadyPinnedSuffix => " sudah menjadi salah satu target percakapan ini",
+            Self::Stop => "Berhenti",
+            Self::SendEnter => "Kirim (Enter)",
+            Self::ResizeInputTooltip => "Seret untuk mengubah ukuran, klik dua kali untuk reset",
+            #[cfg(debug_assertions)]
+            Self::NotEmbedded => "Bukan bentuk panel",
+            #[cfg(debug_assertions)]
+            Self::UnknownAgent => "Agen tidak diketahui",
+            #[cfg(debug_assertions)]
+            Self::NoZeePilotEndpoint => {
+                "Tidak ada endpoint ZeePilot seperti itu, atau tidak ada kunci yang dikonfigurasi"
+            }
+            #[cfg(debug_assertions)]
+            Self::NotSelectablePrefix => " tidak dapat dipilih: ",
+            #[cfg(debug_assertions)]
+            Self::HistoryMissing => "Tidak ada entri seperti itu dalam riwayat",
+            #[cfg(debug_assertions)]
+            Self::NoPendingApproval => "Tidak ada kartu persetujuan yang menunggu",
+            #[cfg(debug_assertions)]
+            Self::NoMessages => "Tidak ada pesan",
+            #[cfg(debug_assertions)]
+            Self::LastNotAssistant => "Pesan terakhir bukan dari asisten",
+            #[cfg(debug_assertions)]
+            Self::NoSuchGroup => "Tidak ada grup seperti itu",
+            #[cfg(debug_assertions)]
+            Self::NoExecCard => "Tidak ada kartu dengan target eksekusi",
+            #[cfg(debug_assertions)]
+            Self::GroupPrefix => "[grup] ",
+            #[cfg(debug_assertions)]
+            Self::ViewTerminalMark => "[Lihat Terminal]",
+            #[cfg(debug_assertions)]
+            Self::TargetUnknown => "Target eksekusi belum ditentukan",
+            #[cfg(debug_assertions)]
+            Self::NeedsConfirm => "Perlu persetujuan",
+            #[cfg(debug_assertions)]
+            Self::Allowed => "Diizinkan",
+            #[cfg(debug_assertions)]
+            Self::Denied => "Ditolak",
+            #[cfg(debug_assertions)]
+            Self::Danger => "Bahaya",
+            #[cfg(debug_assertions)]
+            Self::CommandLinePrefix => "\nPerintah: ",
+            #[cfg(debug_assertions)]
+            Self::PathLinePrefix => "\nPath: ",
+            #[cfg(debug_assertions)]
+            Self::FileLinePrefix => "\nBerkas: ",
+            #[cfg(debug_assertions)]
+            Self::ErrorLinePrefix => "\nKesalahan: ",
+            #[cfg(debug_assertions)]
+            Self::OutputLinePrefix => "\nKeluaran: ",
+            #[cfg(debug_assertions)]
+            Self::NewFile => "Berkas baru",
+            #[cfg(debug_assertions)]
+            Self::AutoBackup => "Cadangan otomatis sebelum menimpa",
+        }
+    }
 }
 
 /// 主窗口每个节拍告诉面板的上下文：当前标签聚焦窗格、还开着终端的主机和终端、主机库里的主机。

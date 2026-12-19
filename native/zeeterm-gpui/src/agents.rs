@@ -364,6 +364,109 @@ impl Msg for AgentsMsg {
             Self::WindowTitle => "AI Agents",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::ExecModeManual => "Langkah demi langkah",
+            Self::ExecModeReadonly => "Otomatis Read-Only",
+            Self::ExecModeAuto => "Izinkan Semua",
+            Self::ExecModeManualHint => "Setiap perintah menunggu konfirmasi Anda.",
+            Self::ExecModeReadonlyHint => {
+                "Perintah lihat-saja (ls, cat, systemctl status, dst.) langsung dijalankan; perintah yang mengubah sistem dan penulisan berkas tetap memerlukan konfirmasi."
+            }
+            Self::ExecModeAutoHint => {
+                "Setiap perintah langsung dijalankan tanpa konfirmasi (termasuk perintah berbahaya)."
+            }
+            Self::BlockDescriptionOpenCode => {
+                "Penemuan: otomatis memeriksa tool direktori data → PATH → lokasi instal umum; Manual hanya memakai path yang Anda tentukan (error bila rusak dan tidak pernah fallback)."
+            }
+            Self::BlockDescriptionCodex => {
+                "codex tidak memiliki unduhan sekali klik: jalankan `npm i -g @openai/codex` dulu, atau tentukan path manual di sini. Penemuan bekerja sama; model dan masuk memakai konfigurasi codex sendiri."
+            }
+            Self::BlockDescriptionBuiltin => {
+                "ZeePilot tidak perlu instalasi: tambahkan endpoint di \"ZeePilot\" di atas."
+            }
+            Self::BlockDescriptionClaude => {
+                "Claude Code tidak memiliki unduhan sekali klik: jalankan `npm i -g @anthropic-ai/claude-code` dulu (atau skrip instal resmi, yang memasang ke ~/.local/bin), atau tentukan path-nya manual di sini. Penemuan bekerja sama; masuk dan model memakai konfigurasi Claude Code sendiri (CLAUDE_CONFIG_DIR / HOME dibiarkan)."
+            }
+            Self::DefaultAgentTitle => "Agen Default",
+            Self::DefaultAgentDescription => {
+                "Agen mana yang dipakai panel AI untuk memulai (Anda tetap dapat beralih per percakapan di atas panel)."
+            }
+            Self::ExecModeTitle => "Mode Eksekusi",
+            Self::BackupKeepTitle => "Salinan Cadangan Berkas",
+            Self::BackupKeepDescription => {
+                "Bila AI menimpa berkas di server, hanya cadangan .zeeterm-bak-* terbaru tiap berkas yang dipertahankan; yang lebih lama dihapus."
+            }
+            Self::BackupKeepSuffix => " salinan",
+            Self::HistoryTitle => "Riwayat AI",
+            Self::HistoryDescription => {
+                "Percakapan panel AI sebelumnya disimpan di direktori data lokal (maksimal 50 per agen) sebagai teks biasa tanpa enkripsi, termasuk ringkasan keluaran perintah (maksimal 4 KB tiap). Bila Anda membiarkan AI membaca berkas seperti .env atau berkas kunci, isinya mungkin ada di sana. Bersihkan bila tidak lagi diperlukan; riwayat yang dibersihkan tidak dapat dipulihkan."
+            }
+            Self::ClearHistory => "Bersihkan Riwayat AI",
+            Self::ConfirmClear => "Konfirmasi Bersihkan",
+            Self::Cancel => "Batal",
+            Self::AllowAllWarning => {
+                "Dengan Izinkan Semua, agen dapat menjalankan perintah apa pun di server, termasuk yang berbahaya, tanpa bertanya dulu. Izinkan?"
+            }
+            Self::AllowAllConfirm => "Izinkan Semua",
+            Self::Checking => "Memeriksa…",
+            Self::ManualPathUnavailable => "Path manual tidak tersedia",
+            Self::NotFound => "Tidak ditemukan",
+            Self::CurrentPrefix => "Saat ini: ",
+            Self::LoginSuffixPrefix => "; masuk: ",
+            Self::AutoDiscoveredPrefix => "Ditemukan otomatis: ",
+            Self::RecheckNoteSuffix => " (klik \"Periksa Lagi\" untuk mencoba lagi)",
+            Self::Recheck => "Periksa Lagi",
+            Self::Downloading => "Mengunduh…",
+            Self::DownloadOpenCode => "Unduh opencode",
+            Self::AutoLabel => "Otomatis",
+            Self::ManualLabel => "Manual",
+            Self::ManualSwitchSuffix => " path manual",
+            Self::ProbeAndSave => "Periksa dan Simpan",
+            Self::OpenParen => " (",
+            Self::CloseParen => ")",
+            Self::UnsupportedSuffix => " · Belum didukung",
+            Self::FetchingVersion => "Mencari versi terbaru…",
+            Self::SourcePrefix => "Sumber: ",
+            Self::VersionPrefix => "Versi: ",
+            Self::SizePrefix => "Ukuran: ",
+            Self::StartDownload => "Mulai Unduhan",
+            Self::DownloadProgressPrefix => "Progres unduhan ",
+            Self::DownloadFailedPrefix => "Unduh gagal: ",
+            Self::DownloadedOpenCodePrefix => "opencode terunduh ",
+            Self::UsablePrefix => "Dapat dipakai: ",
+            Self::HistoryClearedPrefix => "Riwayat AI dibersihkan (",
+            Self::HistoryClearedSuffix => " percakapan)",
+            Self::HistoryClearFailedPrefix => "Gagal membersihkan riwayat AI: ",
+            Self::PathRequired => "Masukkan path lengkap ke executable",
+            Self::BackgroundTaskFailedPrefix => "Tugas latar belakang gagal: ",
+            Self::PathReadPrefix => "Gagal membaca path untuk ",
+            Self::PathReadSuffix => ": ",
+            Self::DefaultAgentReadFailedPrefix => "Gagal membaca agen default: ",
+            Self::BackupKeepReadFailedPrefix => "Gagal membaca jumlah cadangan: ",
+            Self::ErrorJoin => "; ",
+            Self::LabelSeparator => ": ",
+            Self::DbUnavailablePrefix => "Database pengaturan tidak tersedia: ",
+            Self::DbUnavailableSuffix => "; perubahan tidak akan disimpan.",
+            Self::StorageUnavailableSuffix => {
+                "; perubahan path dan pengaturan tidak akan disimpan."
+            }
+            Self::OpenFailed => "gagal dibuka",
+            Self::SaveDefaultAgentFailedPrefix => "Gagal menyimpan agen default: ",
+            Self::SaveBackupKeepFailedPrefix => "Gagal menyimpan jumlah cadangan: ",
+            Self::CreateDataDirFailedPrefix => "Gagal membuat direktori data: ",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::PathSerializeFailedPrefix => "Gagal menyerialkan path: ",
+            Self::ClearSavedPathFailedPrefix => "Gagal membersihkan path tersimpan: ",
+            Self::SavePathFailedPrefix => "Gagal menyimpan path: ",
+            Self::SectionTitle => "Agen dan Mode Eksekusi",
+            Self::SectionDescription => {
+                "Asisten AI menjalankan perintah di server lewat agen eksternal dan mengikuti mode eksekusi di bawah."
+            }
+            Self::WindowTitle => "Agen AI",
+        }
+    }
 }
 
 /// 每个智能体块下面的"发现方式 / 安装方法"说明（0.2.14 逐字）。
@@ -2067,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn every_message_has_both_languages() {
+    fn every_message_has_all_three_languages() {
         for key in [
             AgentsMsg::ExecModeManual,
             AgentsMsg::ExecModeReadonly,
@@ -2145,6 +2248,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
     }
 }

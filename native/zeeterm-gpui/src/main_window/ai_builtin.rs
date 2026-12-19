@@ -151,6 +151,53 @@ impl crate::i18n::Msg for BuiltinMsg {
             Self::UpdateFailedPrefix => "The update failed; continuing with the current catalog: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::NoKey => "Tidak perlu kunci",
+            Self::KeyUnset => "Tidak ada kunci yang diatur",
+            Self::DefaultModelPrefix => "model default ",
+            Self::EndpointSection => "Endpoint Model",
+            Self::Intro => {
+                "Tambahkan alamat endpoint dan API key, lalu siap — tanpa tool tambahan. API kompatibel OpenAI, OpenAI Responses, dan Anthropic didukung; setelah dikonfigurasi, panel AI memakainya secara default."
+            }
+            Self::AddEndpoint => "Tambah Endpoint",
+            Self::Empty => {
+                "Belum ada endpoint. Klik \"Tambah Endpoint\" di kanan atas dan isi nama, alamat, dan kunci; lalu klik \"Uji\" untuk memastikan berfungsi."
+            }
+            Self::ModelsTitle => "Katalog Model",
+            Self::ModelsNote => {
+                "Dari models.dev; dipakai untuk mendeteksi jendela konteks, penalaran, panggilan tool, dan kemampuan lain. Bila deteksi salah, override di \"Lanjutan\" pada endpoint."
+            }
+            Self::Updating => "Memperbarui…",
+            Self::UpdateNow => "Perbarui Sekarang",
+            Self::AutoUpdateTitle => "Pembaruan otomatis (tiap 7 hari)",
+            Self::AutoUpdateNote => {
+                "Setelah diluncurkan, perbarui katalog model online di latar belakang (memakai pengaturan proksi di \"Jaringan perangkat lunak\"); bila mati, hanya snapshot bawaan dan cache yang ada dipakai. Tersimpan hanya di komputer ini."
+            }
+            Self::NotConfigured => "Asisten AI bawaan ZeeTerm.",
+            Self::DefaultBadge => "Endpoint default",
+            Self::AuthorizedBadge => "Terotorisasi",
+            Self::SetDefault => "Atur sebagai Default",
+            Self::Edit => "Ubah",
+            Self::Disconnect => "Putuskan",
+            Self::Delete => "Hapus",
+            Self::SetDefaultFailedPrefix => "Tidak dapat mengatur default: ",
+            Self::DeleteTitlePrefix => "Hapus endpoint \"",
+            Self::DeleteTitleSuffix => "\"?",
+            Self::DeleteMessage => {
+                "Konfigurasi endpoint beserta API key-nya dihapus bersama dan tidak dapat dipulihkan. Obrolan AI yang berjalan tetap bekerja, tetapi Anda perlu memilih endpoint lagi lain kali."
+            }
+            Self::DeleteFailedPrefix => "Tidak dapat menghapus endpoint: ",
+            Self::SaveFailedPrefix => "Simpan gagal: ",
+            Self::RuntimeDown => {
+                "Runtime latar belakang tidak berjalan, jadi pembaruan tidak dapat dimulai"
+            }
+            Self::Updated => "Diperbarui",
+            Self::NothingToUpdate => "Tidak ada yang diperbarui",
+            Self::UpdateFailedPrefix => "Pembaruan gagal; melanjutkan dengan katalog saat ini: ",
+        }
+    }
 }
 
 /// 列表里的一行。

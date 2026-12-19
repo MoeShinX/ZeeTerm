@@ -130,6 +130,43 @@ impl Msg for AgentToolsMsg {
             Self::RetryInHoursSuffix => " h",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::ToolListServers => "Daftar server",
+            Self::ToolRunCommand => "Jalankan perintah",
+            Self::ToolReadTerminal => "Baca terminal",
+            Self::ToolListDir => "Daftar direktori",
+            Self::ToolReadFile => "Baca berkas",
+            Self::ToolWriteFile => "Tulis berkas",
+            Self::ToolStat => "Info berkas",
+            Self::ToolRememberHost => "Ingat info host",
+            Self::ToolCall => "Panggilan tool",
+            Self::SummaryCommandsPrefix => "Dijalankan ",
+            Self::SummaryCommandsSuffix => " perintah",
+            Self::SummaryReadsPrefix => "Baca ",
+            Self::SummaryReadsSuffix => " berkas",
+            Self::SummaryWritesPrefix => "Ditulis ",
+            Self::SummaryWritesSuffix => " berkas",
+            Self::SummaryLooksPrefix => "Diperiksa ",
+            Self::SummaryLooksSuffix => " direktori atau info berkas",
+            Self::SummaryOthersSuffix => " pencarian lain",
+            Self::SummaryJoin => ", ",
+            Self::RunningPrefix => "Berjalan: ",
+            Self::ElapsedSecondsSuffix => "s",
+            Self::ElapsedMinutesSuffix => "mnt ",
+            Self::RetryHead => "Ada yang salah; mencoba lagi (percobaan ",
+            Self::RetryAttemptMiddle => " dari ",
+            Self::RetryAttemptSuffix => ")",
+            Self::RetryReasonPrefix => ": ",
+            Self::RetryInSecondsPrefix => ", mencoba lagi dalam sekitar ",
+            Self::RetryInSecondsSuffix => "s",
+            Self::RetryInMinutesPrefix => ", mencoba lagi dalam sekitar ",
+            Self::RetryInMinutesSuffix => " mnt",
+            Self::RetryInHoursPrefix => ", mencoba lagi dalam sekitar ",
+            Self::RetryInHoursSuffix => " j",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_message_has_both_languages() {
+    fn every_tool_message_has_all_three_languages() {
         use crate::i18n::Msg as _;
         for key in [
             AgentToolsMsg::ToolListServers,
@@ -1106,6 +1143,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
     }
 }

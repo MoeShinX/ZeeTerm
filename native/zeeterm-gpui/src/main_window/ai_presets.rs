@@ -207,6 +207,74 @@ impl crate::i18n::Msg for PresetMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DevicePlaceholder => "Misalnya: Laptop kantor",
+            Self::NoPreset => "Tidak ada preset Tokenway yang tersedia",
+            Self::RuntimeDownConnect => {
+                "Runtime latar belakang tidak berjalan, jadi koneksi tidak dapat dimulai"
+            }
+            Self::RuntimeDownDisconnect => {
+                "Runtime latar belakang tidak berjalan, jadi memutuskan tidak mungkin"
+            }
+            Self::Cancelled => "Koneksi dibatalkan",
+            Self::RegisterOpened => {
+                "Halaman pendaftaran Tokenway terbuka di browser; setelah mendaftar, kembali dan klik \"Hubungkan dengan Tokenway\""
+            }
+            Self::DisconnectTokenwayBody => {
+                "Ini meminta Tokenway mencabut token untuk komputer ini (bila jaringan mati, hanya salinan lokal yang dihapus, dan Anda dapat mencabutnya nanti di \"Aplikasi terotorisasi\" di situs Tokenway), lalu menghapus token dari vault terenkripsi dan menghapus endpoint ini. Komputer yang tersinkron juga akan menghapusnya."
+            }
+            Self::DisconnectKeyBody => {
+                "Ini menghapus kunci dari vault terenkripsi dan menghapus endpoint ini (Tokenway tidak diberitahu; cabut kuncinya di situsnya sendiri). Komputer yang tersinkron juga akan menghapusnya."
+            }
+            Self::DisconnectTitle => "Putuskan Tokenway?",
+            Self::DisconnectConfirm => "Putuskan",
+            Self::DisconnectedOk => "Terputus dari Tokenway",
+            Self::Recommended => "Disarankan",
+            Self::AddEndpoint => "Tambah Endpoint",
+            Self::AddIntro => {
+                "Pilih titik awal: Tokenway dapat diotorisasi sekali klik di browser tanpa kunci untuk disalin; yang lain mengisi alamat dan tipe terlebih dahulu, lalu Anda menempelkan kuncinya sendiri."
+            }
+            Self::ReconnectTokenway => "Sambungkan Tokenway Kembali",
+            Self::ConnectTokenway => "Hubungkan Tokenway",
+            Self::StaleAuth => {
+                "Otorisasi sebelumnya tidak lagi valid. Otorisasi lagi dan ZeeTerm akan menyimpan token baru, mempertahankan nama, model default, dan pengaturan lain."
+            }
+            Self::BrowserIntro => {
+                "Klik \"Hubungkan dengan Tokenway\" untuk membuka halaman otorisasi Tokenway di browser sistem: masuk dan klik Authorize, lalu ZeeTerm menerima token khusus untuk komputer ini. Tidak ada kunci untuk disalin dan tidak ada kata sandi Tokenway untuk diketik ke ZeeTerm."
+            }
+            Self::BalanceNote => {
+                "Token ini hanya dapat memakai saldo berbeli Anda, bukan kredit gratis (pakai kredit gratis di situs web atau klien lain). Anda dapat mencabut otorisasi kapan saja di \"Aplikasi terotorisasi\" di situs Tokenway."
+            }
+            Self::WaitingAuth => "Menunggu otorisasi browser…",
+            Self::ReceivingToken => "Otorisasi diterima; mengambil token…",
+            Self::BrowserOpened => {
+                "Halaman otorisasi Tokenway terbuka di browser sistem. Masuk, klik Authorize, lalu kembali; ini menunggu hingga 5 menit dan Anda dapat membatalkan."
+            }
+            Self::AlmostDone => "Hampir selesai.",
+            Self::DeviceName => "Nama perangkat",
+            Self::DeviceNameHint => {
+                "Ditampilkan di halaman otorisasi Tokenway dan di \"Aplikasi terotorisasi\"; jangan pakai nama asli Anda"
+            }
+            Self::Cancel => "Batal",
+            Self::Retry => "Coba Lagi",
+            Self::ConnectWithTokenway => "Hubungkan dengan Tokenway",
+            Self::NoAccount => "Belum punya akun? Daftar Tokenway",
+            Self::PasteKey => "Saya sudah punya kunci — tempel",
+            Self::OpenDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::DefaultModelSuffix => ", model default ",
+            Self::ConnectedPrefix => "Terhubung ke Tokenway",
+            Self::ConnectedSuffix => ". Token hanya disimpan di vault terenkripsi komputer ini",
+            Self::AuthSaveFailedPrefix => "Otorisasi berhasil, tetapi menyimpan gagal: ",
+            Self::RegisterOpenFailedPrefix => "Tidak dapat membuka halaman pendaftaran: ",
+            Self::DisconnectFailedPrefix => "Putuskan gagal: ",
+            Self::DisconnectedLocalPrefix => {
+                "Terputus dari Tokenway (token dan konfigurasi lokal dihapus, tetapi layanan tidak dapat diberitahu untuk mencabutnya: "
+            }
+            Self::DisconnectedLocalSuffix => " — cabut di \"Aplikasi terotorisasi\" di situs web)",
+        }
+    }
 }
 
 /// 「添加接口」表单的预填内容（来自某个预设）。

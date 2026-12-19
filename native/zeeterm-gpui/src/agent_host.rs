@@ -182,6 +182,51 @@ impl Msg for AgentHostMsg {
             Self::ConversationEnded => "This conversation has ended",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::OpenHostDbFailedPrefix => "Gagal membuka database host: ",
+            Self::HostTargetOnlyPrefix => {
+                "Jendela native hanya mendukung host dari database host (host-<id>) sebagai target eksekusi: "
+            }
+            Self::NoTerminal => "Host ini tidak memiliki tab terminal terbuka sekarang",
+            Self::TerminalBufferLockUnavailable => "Kunci buffer terminal tidak tersedia",
+            Self::OpenSftpChannelFailedPrefix => "Gagal membuka kanal SFTP: ",
+            Self::NoTerminalUseBackground => {
+                "Host ini belum memiliki terminal terbuka; memakai kanal latar belakang"
+            }
+            Self::CannotRememberQuickConnect => {
+                "Target ini tidak ada dalam database host (hubungkan cepat), jadi catatan tidak dapat disimpan"
+            }
+            Self::SessionNotConnectedPrefix => "Sesi tidak ada atau belum terhubung: ",
+            Self::CurrentExeFailedPrefix => "Gagal menemukan executable utama: ",
+            Self::NoExeParentDir => "Executable utama tidak memiliki direktori induk",
+            Self::ToolBridgeBindFailedPrefix => "Gagal mengikat listener tool bridge: ",
+            Self::ToolBridgeNonblockingFailedPrefix => {
+                "Gagal mengatur listener tool bridge menjadi non-blocking: "
+            }
+            Self::ToolBridgePortFailedPrefix => "Gagal membaca port tool bridge: ",
+            Self::McpBinaryMissingPrefix => {
+                if cfg!(windows) {
+                    "zeeterm-mcp.exe tidak ditemukan (seharusnya di direktori yang sama dengan executable utama: "
+                } else {
+                    "zeeterm-mcp tidak ditemukan (seharusnya di direktori yang sama dengan executable utama: "
+                }
+            }
+            Self::McpBinaryMissingSuffix => ")",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::EndpointMissing => {
+                "Endpoint ini sudah tidak ada; pilih lain dalam dropdown agen."
+            }
+            Self::ReadApiKeyFailedPrefix => "Gagal membaca API key: ",
+            Self::MissingApiKeyPrefix => "Endpoint \"",
+            Self::MissingApiKeySuffix => {
+                "\" belum memiliki API key: tambahkan di Pengaturan → Asisten AI → ZeePilot."
+            }
+            Self::ReopenFailedPrefix => "Proses agen keluar dan tidak dapat dimulai ulang: ",
+            Self::ConversationEnded => "Percakapan ini telah berakhir",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3875,7 +3920,7 @@ mod tests {
     }
 
     #[test]
-    fn every_host_message_has_both_languages() {
+    fn every_host_message_has_all_three_languages() {
         use crate::i18n::Msg as _;
         for key in [
             AgentHostMsg::OpenHostDbFailedPrefix,
@@ -3901,6 +3946,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
     }
 }

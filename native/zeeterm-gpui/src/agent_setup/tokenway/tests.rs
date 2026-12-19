@@ -298,7 +298,7 @@ fn without_the_debug_fake_the_production_policy_and_the_builtin_manifest_are_in_
 }
 
 #[test]
-fn every_tokenway_message_has_both_languages() {
+fn every_tokenway_message_has_all_three_languages() {
     use crate::i18n::Msg as _;
     for key in [
         TokenwayMsg::UrlNotAllowedPrefix,
@@ -314,5 +314,6 @@ fn every_tokenway_message_has_both_languages() {
     ] {
         assert!(!key.zh().is_empty(), "{key:?} 缺中文");
         assert!(!key.en().is_empty(), "{key:?} 缺英文");
+        assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
     }
 }
