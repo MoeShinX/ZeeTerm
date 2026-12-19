@@ -14,8 +14,10 @@
 #        - assert* / panic! / println! / eprintln! / tracing 与 log 的日志宏 的参数；
 #        - 字面量所在行（或独占一行的上一行注释）写了 `// i18n-allow: 原因`；
 #        - `scripts/i18n-allow.txt` 里列出的文件（按文件 burn-down）。
-#   2. `fn en(...)` 的表体里不能有中文字面量（"简体中文" 这个语言名除外）。
-#   3. `fn zh(...)` / `fn en(...)` 的表体里不能调用 `t(`（会递归，表里该写的是字面量）。
+#   2. `fn en(...)` / `fn id(...)` 的表体里不能有中文字面量（"简体中文" 这个语言名除外）。
+#   3. `fn zh(...)` / `fn en(...)` / `fn id(...)` 的表体里不能调用 `t(`（会递归，表里该写的是字面量）。
+#   4. 每个 `fn en(&self) -> &'static str` 都必须有同名 `fn id(...)`（印尼文覆盖，计数检查，
+#      allow 清单里的文件豁免；trait 定义里的默认回退只兜底，不算真翻译，靠这条计数卡住）。
 #
 # 扫描范围：native/zeeterm-gpui/src，以及 native/ 下其他 zeeterm-* crate 的 src（会通过 Display 上屏的错误文案）。
 #
@@ -61,6 +63,7 @@ public static class RustI18nScanner
     private const byte RegZh = 1;
     private const byte RegEn = 2;
     private const byte RegTest = 3;
+    private const byte RegId = 4;
 
     private static readonly HashSet<string> ExemptMacros = new HashSet<string>(new string[] {
         "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
@@ -418,25 +421,45 @@ public static class RustI18nScanner
             }
         }
 
-        // 第二遍：fn zh / fn en 表体。
+        // 第二遍：fn zh / fn en / fn id 表体。fn 叫 id 的函数很多（取编号之类），
+        // 只有返回 &'static str 的才算印尼文表，其余不标记（里面的中文字面量照常按写死处理）。
         for (int i = 0; i + 1 < n; i++)
         {
             if (!IsId(t, i, "fn")) continue;
             byte kind = 0;
             if (IsId(t, i + 1, "zh")) kind = RegZh;
             else if (IsId(t, i + 1, "en")) kind = RegEn;
+            else if (IsId(t, i + 1, "id")) kind = RegId;
             if (kind == 0) continue;
             if (region[i] == RegTest) continue;
             int depth = 0;
+            // 词法扫描会把生命周期（'static）直接丢掉，所以这里不找 "static" 这个标识符，
+            // 而是认参数表关闭后的 `-> &str` 形状：深度回到 0 后依次见到 >、&、str。
+            bool seenArrow = false;
+            bool seenAmp = false;
+            bool hasStr = false;
             for (int j = i + 2; j < n; j++)
             {
+                if (kind == RegId && depth == 0 && seenAmp && t[j].Kind == 'i' && t[j].Text == "str")
+                {
+                    hasStr = true;
+                }
                 if (t[j].Kind != 'p') continue;
                 char ch = t[j].Text[0];
                 if (ch == '(' || ch == '[') depth++;
                 else if (ch == ')' || ch == ']') depth--;
                 else if (depth <= 0 && ch == ';') break;
+                else if (depth <= 0 && ch == '>')
+                {
+                    if (kind == RegId) seenArrow = true;
+                }
+                else if (depth <= 0 && ch == '&')
+                {
+                    if (kind == RegId && seenArrow) seenAmp = true;
+                }
                 else if (depth <= 0 && ch == '{')
                 {
+                    if (kind == RegId && !hasStr) break;
                     Mark(region, j, MatchClose(t, j), kind, false);
                     break;
                 }
@@ -468,7 +491,7 @@ public static class RustI18nScanner
 
             if (tk.Kind == 'i')
             {
-                if ((reg == RegZh || reg == RegEn) && tk.Text == "t" && IsP(t, i + 1, '(')
+                if ((reg == RegZh || reg == RegEn || reg == RegId) && tk.Text == "t" && IsP(t, i + 1, '(')
                     && !IsP(t, i - 1, '.') && !IsId(t, i - 1, "fn"))
                 {
                     found.Add(new I18nFinding { Line = tk.Line, Rule = "t-call", Text = "t(" });
@@ -478,11 +501,11 @@ public static class RustI18nScanner
 
             if (tk.Kind != 's' && tk.Kind != 'c') continue;
             if (reg == RegZh) continue;
-            if (!HasCjk(tk.Text, reg == RegEn))
+            if (!HasCjk(tk.Text, reg == RegEn || reg == RegId))
             {
                 continue;
             }
-            if (reg == RegEn)
+            if (reg == RegEn || reg == RegId)
             {
                 found.Add(new I18nFinding { Line = tk.Line, Rule = "en-han", Text = Snippet(tk.Text) });
                 continue;
@@ -550,6 +573,36 @@ function Invoke-Scan([string[]]$roots, [string]$baseDir) {
             $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
             foreach ($f in [RustI18nScanner]::Scan($text)) {
                 $results.Add([pscustomobject]@{ File = $rel; Line = $f.Line; Rule = $f.Rule; Text = $f.Text })
+            }
+        }
+    }
+    return $results
+}
+
+# 印尼文覆盖计数：每个 fn en(&self) -> &'static str 都要有一个 fn id(&self) -> &'static str。
+# 和扫描同一套文件筛选；allow 清单里的文件豁免（还没搬完的先过这一关）。
+function Invoke-IdCoverage([string[]]$roots, [string]$baseDir, $allowSet) {
+    $results = [System.Collections.Generic.List[object]]::new()
+    $enPat = 'fn\s+en\s*\(\s*&self\s*\)\s*->\s*&''static\s+str'
+    $idPat = 'fn\s+id\s*\(\s*&self\s*\)\s*->\s*&''static\s+str'
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter *.rs)) {
+            $rel = $file.FullName.Substring($baseDir.Length).TrimStart('\', '/').Replace('\', '/')
+            $name = $file.Name
+            if (Test-IsTestFile $name) { continue }
+            if ($devOnly -contains $name) { continue }
+            if ($rel -match '/dev_acts') { continue }
+            if ($rel -match '/(tests|benches|examples)/') { continue }
+            if ($allowSet.Contains($rel)) { continue }
+            $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            $enCount = [regex]::Matches($text, $enPat).Count
+            $idCount = [regex]::Matches($text, $idPat).Count
+            if ($enCount -ne $idCount) {
+                $m = [regex]::Match($text, $enPat)
+                $line = 1
+                if ($m.Success) { $line = ($text.Substring(0, $m.Index) -split "`n").Count }
+                $results.Add([pscustomobject]@{ File = $rel; Line = $line; Rule = 'missing-id'; Text = ("en={0} id={1}" -f $enCount, $idCount) })
             }
         }
     }
@@ -684,6 +737,20 @@ fn only_in_tests_file() { let _ = "整个文件是测试"; }
                Src = @'
 #![cfg(test)]
 fn helper() { let _ = "整个文件是测试"; }
+'@ },
+            @{ Name = 'id_table.rs'; Expect = @('en-han:9', 't-call:9')
+               Src = @'
+impl Msg for M {
+    fn zh(&self) -> &'static str {
+        match self { M::A => "中文表" }
+    }
+    fn en(&self) -> &'static str {
+        match self { M::A => "English" }
+    }
+    fn id(&self) -> &'static str {
+        match self { M::A => "印尼文里混中文", M::B => t(Other::A) }
+    }
+}
 '@ }
         )
         foreach ($case in $cases) {
@@ -741,6 +808,7 @@ foreach ($crate in (Get-ChildItem -LiteralPath 'native' -Directory -Filter 'zeet
 $roots = $roots | ForEach-Object { Join-Path $repoRoot $_ }
 
 $all = Invoke-Scan $roots ($repoRoot + [System.IO.Path]::DirectorySeparatorChar)
+$missingId = @(Invoke-IdCoverage $roots ($repoRoot + [System.IO.Path]::DirectorySeparatorChar) $allow)
 
 $violations = @($all | Where-Object { $_.Rule -eq 'hardcoded' -and -not $allow.Contains($_.File) })
 $enViolations = @($all | Where-Object { $_.Rule -eq 'en-han' })
@@ -755,7 +823,8 @@ if ($List) {
     $remaining.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
         Write-Host ("{0,5}  {1}" -f $_.Value, $_.Key)
     }
-    Write-Host ("allow 清单之外：写死 {0} 处，en 表中文 {1} 处，表体 t( {2} 处。" -f $violations.Count, $enViolations.Count, $tCalls.Count)
+    Write-Host ("allow 清单之外：写死 {0} 处，en/id 表中文 {1} 处，表体 t( {2} 处，缺 id() 的文件 {3} 个。" -f $violations.Count, $enViolations.Count, $tCalls.Count, $missingId.Count)
+    $missingId | Select-Object -First 40 | ForEach-Object { Write-Host ("  missing-id {0}:{1}  {2}" -f $_.File, $_.Line, $_.Text) }
     exit 0
 }
 
@@ -767,8 +836,13 @@ if ($enViolations.Count -gt 0) {
 }
 if ($tCalls.Count -gt 0) {
     $failed = $true
-    Write-Host ("zh / en 表体里调用了 t(（会递归）：{0} 处" -f $tCalls.Count) -ForegroundColor Red
+    Write-Host ("zh / en / id 表体里调用了 t(（会递归）：{0} 处" -f $tCalls.Count) -ForegroundColor Red
     $tCalls | Select-Object -First 40 | ForEach-Object { Write-Host ("  {0}:{1}" -f $_.File, $_.Line) }
+}
+if ($missingId.Count -gt 0) {
+    $failed = $true
+    Write-Host ("缺印尼文 id() 的文件：{0} 个（fn en 和 fn id 数量不一致）" -f $missingId.Count) -ForegroundColor Red
+    $missingId | Select-Object -First 40 | ForEach-Object { Write-Host ("  {0}:{1}  {2}" -f $_.File, $_.Line, $_.Text) }
 }
 if ($violations.Count -gt 0) {
     $failed = $true
