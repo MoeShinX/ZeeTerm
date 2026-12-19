@@ -39,6 +39,12 @@ impl Msg for SidePanelMsg {
             Self::Close => "Close",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Close => "Tutup",
+        }
+    }
 }
 
 /// 面板编号。

@@ -205,6 +205,32 @@ impl Msg for BackendMsg {
             Self::CustomProxyMissingSuffix => "” uses a specific proxy, but none is selected",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::RuntimeCreateFailedPrefix => "Gagal membuat runtime SSH: ",
+            Self::RuntimeInitFailed => "Inisialisasi runtime SSH gagal",
+            Self::InputDropped => {
+                "\r\n\x1b[31m[Sisi remote saat ini tidak menerima input; beberapa ketikan terbuang]\x1b[0m\r\n"
+            }
+            Self::ConnectTaskEnded => "Tugas koneksi berakhir tak terduga",
+            Self::PrepareFailed => "Tidak dapat menyiapkan koneksi: ",
+            Self::OpenHostDbFailed => "Tidak dapat membuka database host: ",
+            Self::HopTarget => "Target ",
+            Self::HopProxy => "Proksi ",
+            Self::HopJump => "Jump host ",
+            Self::OpenShellTimeout => "Timeout membuka shell",
+            Self::OpenShellFailed => "Tidak dapat membuka shell: ",
+            Self::NotSshHostPrefix => "Ini adalah ",
+            Self::NotSshHostSuffix => " host; tidak memiliki koneksi SSH",
+            Self::ConnectFailed => "Koneksi gagal: ",
+            Self::WriteRemoteFailed => "Tidak dapat menulis ke sisi remote: ",
+            Self::CustomProxyMissingPrefix => "Host “",
+            Self::CustomProxyMissingSuffix => {
+                "” memakai proksi tertentu, tetapi tidak ada yang dipilih"
+            }
+        }
+    }
 }
 
 /// 真实会话写端：命令转给 SSH 会话任务。

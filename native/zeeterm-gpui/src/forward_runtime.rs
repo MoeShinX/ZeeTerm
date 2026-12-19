@@ -67,6 +67,16 @@ impl Msg for ForwardRuntimeMsg {
             Self::RegistryInitFailed => "Could not initialize the forwarding task registry",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::LocalPrefix => "Lokal ",
+            Self::RemotePrefix => "Remote ",
+            Self::RemoteMiddle => " → lokal ",
+            Self::LocalSuffix => " (via server)",
+            Self::RegistryInitFailed => "Tidak dapat menginisialisasi registri tugas penerusan",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

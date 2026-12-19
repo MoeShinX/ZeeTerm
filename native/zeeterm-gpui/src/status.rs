@@ -165,6 +165,53 @@ impl crate::i18n::Msg for StatusMsg {
             Self::LastUpdatedNever => "Last updated: —",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::WindowTitle => "Status Server",
+            Self::Stopped => "Berhenti",
+            Self::ConnectTimeoutPrefix => "Koneksi tidak selesai dalam ",
+            Self::ConnectTimeoutSuffix => " detik",
+            Self::NoConnection => "Tidak ada koneksi yang tersedia",
+            Self::SampleFailed => {
+                "Kali ini tidak ada yang terkumpul: tidak ada hasil dalam 5 detik, atau keluaran server tidak tampak seperti info sistem Linux"
+            }
+            Self::RunStatusFailedPrefix => "Menjalankan perintah status gagal: ",
+            Self::NoSavedHosts => "Belum ada host tersimpan — tambah satu di jendela Host dulu",
+            Self::RefreshRetrySuffix => "; muat ulang daftar dan coba lagi",
+            Self::DbOpenFailedPrefix => "Gagal membuka database host: ",
+            Self::HostListFailedPrefix => "Gagal membaca daftar host: ",
+            Self::DbNotCreated => "Database host belum dibuat",
+            Self::Avg1m => "rata-rata 1 menit",
+            Self::Load5mPrefix => "5 menit ",
+            Self::Load15mMid => " · 15 menit ",
+            Self::CoresSuffix => "core",
+            Self::UsedPrefix => "Dipakai ",
+            Self::UsedFreeMid => "% · bebas ",
+            Self::RootUsedPrefix => "Partisi root / · terpakai ",
+            Self::UptimeSecondsPrefix => "Naik untuk ",
+            Self::SecondsSuffix => "detik",
+            Self::NoHostsParen => "(belum ada host)",
+            Self::Disconnected => "Terputus",
+            Self::Refreshing => "Memuat ulang…",
+            Self::Polling => "Polling (tiap 2 detik)",
+            Self::NotPolling => "Tidak polling",
+            Self::Load => "Muat",
+            Self::Memory => "Memori",
+            Self::DiskRoot => "Disk (/)",
+            Self::Uptime => "Waktu Aktif",
+            Self::CollectFailed => "Pengumpulan gagal — lihat di bawah",
+            Self::NoData => {
+                "Belum ada data: klik Muat Ulang untuk mengumpulkan sekali, atau Mulai Polling untuk mengumpulkan tiap 2 detik"
+            }
+            Self::SwitchHost => "Beralih host",
+            Self::Refresh => "Muat Ulang",
+            Self::StopPolling => "Berhenti Polling",
+            Self::StartPolling => "Mulai Polling",
+            Self::LastUpdatedPrefix => "Terakhir diperbarui: ",
+            Self::LastUpdatedNever => "Terakhir diperbarui: —",
+        }
+    }
 }
 
 /// 轮询间隔。
@@ -284,6 +331,15 @@ fn format_uptime_in(lang: crate::i18n::Lang, seconds: u64) -> String {
                 format!("{minutes}m")
             }
         }
+        crate::i18n::Lang::Id => {
+            if days > 0 {
+                format!("{days} hari {hours} jam {minutes} menit")
+            } else if hours > 0 {
+                format!("{hours} jam {minutes} menit")
+            } else {
+                format!("{minutes} menit")
+            }
+        }
     }
 }
 
@@ -318,6 +374,26 @@ fn format_ago_in(lang: crate::i18n::Lang, elapsed: Duration) -> String {
                     format!("{h}h ago")
                 } else {
                     format!("{h}h {m}m ago")
+                }
+            }
+        },
+        crate::i18n::Lang::Id => match seconds {
+            0 => "baru saja".to_owned(),
+            1..=59 => format!("{seconds} detik lalu"),
+            60..=3599 => {
+                let (m, s) = (seconds / 60, seconds % 60);
+                if s == 0 {
+                    format!("{m} menit lalu")
+                } else {
+                    format!("{m} menit {s} detik lalu")
+                }
+            }
+            _ => {
+                let (h, m) = (seconds / 3600, (seconds % 3600) / 60);
+                if m == 0 {
+                    format!("{h} jam lalu")
+                } else {
+                    format!("{h} jam {m} menit lalu")
                 }
             }
         },
@@ -662,6 +738,15 @@ fn uptime_label_in(lang: crate::i18n::Lang, seconds: u64) -> String {
                 format!("{hours}h {minutes}m")
             } else {
                 format!("{minutes}m")
+            }
+        }
+        crate::i18n::Lang::Id => {
+            if days > 0 {
+                format!("{days} hari {hours} jam")
+            } else if hours > 0 {
+                format!("{hours} jam {minutes} menit")
+            } else {
+                format!("{minutes} menit")
             }
         }
     }

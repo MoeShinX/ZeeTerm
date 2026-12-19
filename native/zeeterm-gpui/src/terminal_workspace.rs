@@ -186,6 +186,56 @@ impl crate::i18n::Msg for TermMsg {
             Self::Reconnected => "Reconnected",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Menghubungkan…",
+            Self::Reconnecting => "Menyambungkan kembali…",
+            Self::Disconnected => "Terputus",
+            Self::NoReconnectOffline => "Tab offline ini tidak memiliki sesi untuk disambung ulang",
+            Self::ReconnectConfirmTitle => "Sambungkan kembali?",
+            Self::ReconnectConfirmBody => {
+                "Menyambungkan kembali memutuskan sesi saat ini dan menghentikan perintah yang berjalan. Tetap sambungkan kembali?"
+            }
+            Self::ReconnectConfirmOk => "Sambungkan Kembali",
+            Self::ReconnectCancelled => "Sesi berubah; sambung ulang dibatalkan",
+            Self::PasteNoPane => "Tidak ada panel terhubung — tidak dapat menempel",
+            Self::PasteCancelled => "Sesi berubah; tempel dibatalkan — tempel lagi",
+            Self::PasteTargetBroadcastPrefix => "Ini akan dikirim ke ",
+            Self::PasteTargetBroadcastSuffix => " panel (broadcast)",
+            Self::PasteTargetCurrent => "Ini akan dikirim ke panel aktif",
+            Self::PasteConfirmPrefix => "Tempel ",
+            Self::PasteConfirmSuffix => " baris?",
+            Self::PasteWarning => {
+                "Konten berisi line break; bila shell remote tidak mengaktifkan bracketed paste, akan langsung dijalankan."
+            }
+            Self::PasteMorePrefix => "Total ",
+            Self::PasteMoreSuffix => " baris — hanya bagian pertama yang ditampilkan",
+            Self::PasteStripFence => "Hapus pagar kode",
+            Self::PasteEditHint => {
+                "Dapat diubah sebelum dikirim; Ctrl+Enter untuk menempel, Esc untuk membatalkan"
+            }
+            Self::Cancel => "Batal",
+            Self::Paste => "Tempel",
+            Self::UnknownReason => "Alasan tidak diketahui",
+            Self::DisconnectedBadge => "Terputus",
+            Self::ReconnectHint => "Tekan R untuk menyambung kembali, atau klik di sini",
+            Self::AutoInLead => "Menyambungkan kembali dalam ",
+            Self::AutoInMid => " dtk (percobaan ",
+            Self::AutoInTail => ")",
+            Self::AutoConnecting => "Menyambungkan kembali…",
+            Self::AutoStopped => "Penyambungan ulang otomatis berhenti",
+            Self::AutoCancel => "Batal",
+            Self::TabTitlePrefix => "Terminal #",
+            Self::NewTab => "Tab baru",
+            Self::OfflineDemo => "Demo offline",
+            Self::SettingsSaveFailedPrefix => {
+                "Pengaturan tidak dapat disimpan (akan dicoba lagi otomatis): "
+            }
+            Self::HiddenPassword => "<tersembunyi>",
+            Self::Reconnected => "Terhubung kembali",
+        }
+    }
 }
 
 /// 每个窗格四周的内边距（0.2.14 的 `p-2`）：文字和光标不贴边，焦点线也不压在字上。
@@ -337,6 +387,26 @@ impl Msg for ConnMsg {
             Self::LogAutoPrefix => "Recording (automatic): ",
             Self::LogAutoSuffix => "; turn off \"Session logging\" in Settings to stop",
             Self::LogFailedPrefix => "Could not start logging: ",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ManualNotice => "Terputus (manual)",
+            Self::ManualReason => "Terputus manual",
+            Self::NoticeHead => "Terputus",
+            Self::NoticeReasonPrefix => ": ",
+            Self::NoticeExitPrefix => " (kode keluar ",
+            Self::NoticeExitSuffix => ")",
+            Self::NoticeRemoteClosed => " (ditutup sisi remote)",
+            Self::ReasonExitPrefix => "Kode keluar ",
+            Self::ReasonRemoteClosed => "Remote menutup koneksi",
+            Self::LogStartedPrefix => "Merekam. Berkas log: ",
+            Self::LogStoppedPrefix => "Pencatatan berhenti: ",
+            Self::LogStopped => "Pencatatan berhenti",
+            Self::LogAutoPrefix => "Merekam (otomatis): ",
+            Self::LogAutoSuffix => "; matikan \"Pencatatan sesi\" di Pengaturan untuk berhenti",
+            Self::LogFailedPrefix => "Tidak dapat memulai pencatatan: ",
         }
     }
 }

@@ -194,6 +194,16 @@ impl Msg for SearchMsg {
             Self::Close => "Close (Esc)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Placeholder => "Cari",
+            Self::Previous => "Sebelumnya (Shift+Enter)",
+            Self::Next => "Berikutnya (Enter)",
+            Self::CaseSensitive => "Cocokkan huruf besar/kecil",
+            Self::Close => "Tutup (Esc)",
+        }
+    }
 }
 
 impl TerminalWorkspace {

@@ -86,12 +86,45 @@ impl Msg for ReasonMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::SensitiveRead => "Membaca berkas sensitif: ",
+            Self::SensitiveWildcard => {
+                " (berisi wildcard atau variabel, jadi berkas pastinya tidak dapat ditentukan; diperlakukan sebagai sensitif)"
+            }
+            Self::SystemPath => "Menulis ke path sistem: ",
+            Self::DirConfig => "direktori konfigurasi sistem",
+            Self::DirBoot => "direktori boot",
+            Self::DirPrograms => "direktori program sistem",
+            Self::DirDevices => "direktori perangkat",
+            Self::DirKernel => "direktori antarmuka kernel",
+            Self::DirCron => "direktori tugas terjadwal",
+            Self::DirPackageDb => "database paket",
+            Self::DirLibraries => "direktori pustaka sistem",
+            Self::AuthorizedKeys => {
+                "Menulis berkas otorisasi masuk SSH authorized_keys (mengubah siapa yang dapat masuk ke server ini)"
+            }
+            Self::Sudoers => "Menulis konfigurasi privilege sudoers",
+            Self::Crontab => "Menulis tugas terjadwal crontab",
+            Self::ParentEscape => {
+                "Path berisi \"..\" dan titik awalnya tidak dapat ditentukan; mungkin mendarat di direktori sistem"
+            }
+            Self::ParentUnresolved => {
+                "Tidak dapat menyelesaikan path asli direktori induk (mungkin melibatkan symbolic link)"
+            }
+            Self::Locked => {
+                "Aplikasi terkunci: yang ingin AI lakukan di server memerlukan konfirmasi Anda setelah membuka kunci"
+            }
+        }
+    }
 }
 
 fn pick(lang: Lang, key: ReasonMsg) -> &'static str {
     match lang {
         Lang::Zh => key.zh(),
         Lang::En => key.en(),
+        Lang::Id => key.id(),
     }
 }
 
@@ -137,6 +170,9 @@ pub(super) fn reason_text_in(lang: Lang, reason: &ApprovalReason) -> String {
         ApprovalReason::Command { rule, text } => match lang {
             Lang::En => {
                 crate::reason_text::english(rule).map_or_else(|| text.clone(), str::to_owned)
+            }
+            Lang::Id => {
+                crate::reason_text::indonesian(rule).map_or_else(|| text.clone(), str::to_owned)
             }
             Lang::Zh => text.clone(),
         },

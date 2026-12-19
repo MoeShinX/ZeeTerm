@@ -46,6 +46,16 @@ impl Msg for IdentityKindMsg {
             Self::NameRequired => "Credential name cannot be empty",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::Password => "Kata Sandi",
+            Self::KeyFile => "Berkas kunci",
+            Self::KeyInline => "Kunci diimpor",
+            Self::Agent => "ssh-agent",
+            Self::NameRequired => "Nama kredensial tidak boleh kosong",
+        }
+    }
 }
 
 pub fn kind_label(kind: IdentityKind) -> &'static str {

@@ -252,6 +252,97 @@ impl crate::i18n::Msg for ViewMsg {
             Self::CharSuffix => "characters",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PhaseConnecting => "Menghubungkan",
+            Self::PhaseLoading => "Memuat",
+            Self::PhaseFailed => "Muat gagal",
+            Self::WrapOn => "Pembungkus kata: aktif",
+            Self::Wrap => "Pembungkus kata",
+            Self::NoWrap => "Tanpa wrap",
+            Self::Undo => "Urungkan",
+            Self::Redo => "Ulangi",
+            Self::Find => "Temukan",
+            Self::Replace => "Ganti",
+            Self::Goto => "Ke baris",
+            Self::SaveAs => "Simpan sebagai",
+            Self::Saving => "Menyimpan…",
+            Self::Save => "Simpan",
+            Self::Reconnecting => "Menyambungkan kembali…",
+            Self::DisconnectedKeep => {
+                "Koneksi ke host ini hilang; konten Anda masih di sini — sambungkan kembali sebelum menyimpan"
+            }
+            Self::Reconnect => "Sambungkan Kembali",
+            Self::ConflictPending => {
+                "Konflik simpan masih belum selesai: edit Anda dipertahankan dan menekan Simpan lagi memeriksa ulang berkas remote"
+            }
+            Self::HandleConflict => "Selesaikan konflik",
+            Self::RemoteDeleted => "Berkas remote terhapus",
+            Self::RemoteChanged => "Berkas remote berubah setelah Anda membukanya",
+            Self::SaveAsNew => "Simpan sebagai (berkas baru di folder yang sama)",
+            Self::DiscardMine => "Buang perubahan saya",
+            Self::OverwriteRemote => "Timpa remote",
+            Self::Later => "Tangani nanti",
+            Self::WriteInPlace => "Tulis langsung ke berkas asli",
+            Self::SaveAnyway => "Tetap simpan (pemilik berubah)",
+            Self::Cancel => "Batal",
+            Self::CloseTip => "Tutup",
+            Self::Discard => "Buang",
+            Self::Recover => "Pulihkan",
+            Self::CopyToClipboard => "Salin ke clipboard",
+            Self::SaveAsLocal => "Simpan ke berkas lokal",
+            Self::UnsavedKept => {
+                "Perubahan belum disimpan (disimpan sebagai draf; dapat dipulihkan pada peluncuran berikutnya)"
+            }
+            Self::SaveAndClose => "Simpan dan Tutup",
+            Self::DontSave => "Jangan Simpan",
+            Self::GotoTitle => "Ke Baris",
+            Self::GotoHint => {
+                "Baris, atau baris:kolom; tekan Enter untuk melompat, Esc untuk menutup"
+            }
+            Self::SavingAs => "Menyimpan…",
+            Self::SaveAsHint => {
+                "Path relatif diselesaikan terhadap folder berkas saat ini; salinan ditulis dan Anda terus mengedit aslinya"
+            }
+            Self::Unsaved => "Belum disimpan",
+            Self::RemoteChangedSizePrefix => {
+                "Berkas remote berubah setelah Anda membukanya (sekarang "
+            }
+            Self::RemoteChangedSizeClose => ")",
+            Self::SaveNotWrittenSuffix => {
+                "; jadi kali ini tidak ada yang ditulis. Edit Anda dipertahankan — pilih cara melanjutkan:"
+            }
+            Self::OwnerPrefix => "Menyimpan akan mengubah pemilik dari ",
+            Self::OwnerMid => " ke ",
+            Self::OwnerTail => {
+                " (server tidak mengizinkannya berubah kembali), dan berkas remote belum diganti. \"Tetap Simpan\" menggantinya lewat berkas sementara: koneksi putus di tengah penulisan tidak akan merusak aslinya, tetapi pemilik berubah. \"Tulis langsung ke asli\" menjaga pemilik dan izin tetap sama, tetapi koneksi putus di tengah penulisan dapat meninggalkan berkas sebagian."
+            }
+            Self::ServerChangedPrefix => {
+                "Server yang tersambung kembali bukan server tempat berkas ini dibuka, jadi tidak ada yang disimpan. "
+            }
+            Self::ServerChangedSuffix => {
+                ". Untuk menulis ke server saat ini di path yang sama, pilih \"Tulis ke server saat ini\" (penyimpanan tetap memeriksa berkas di sana cocok dengan yang Anda buka); bila tidak, batalkan — konten dan draf Anda dipertahankan"
+            }
+            Self::WriteToCurrentServer => "Tulis ke server saat ini",
+            Self::DraftFoundPrefix => "Draf belum tersimpan ditemukan (",
+            Self::DraftFoundSuffix => "). Pulihkan atau buang?",
+            Self::DraftOldPrefix => "Draf berdasarkan versi lebih lama (",
+            Self::DraftOldSuffix => {
+                "); tidak dapat dipulihkan otomatis — salin atau simpan keluar, lalu buang"
+            }
+            Self::DraftUnknownPrefix => "Draf format lama ditemukan (",
+            Self::DraftUnknownSuffix => {
+                "; tidak termasuk host yang dikenal dan dipertahankan apa adanya) — salin atau simpan keluar"
+            }
+            Self::LineColPrefix => "Baris ",
+            Self::LineColMid => ", kolom ",
+            Self::SelectedPrefix => " (",
+            Self::SelectedClose => ")",
+            Self::ByteSuffix => "byte",
+            Self::CharSuffix => "karakter",
+        }
+    }
 }
 
 /// 把「在编辑器上做一件事」包成按钮要的点击回调。

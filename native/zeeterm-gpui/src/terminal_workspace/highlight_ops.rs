@@ -20,6 +20,12 @@ impl crate::i18n::Msg for HighlightOpsMsg {
             Self::RuleErrorPrefix => "Rule error: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::RuleErrorPrefix => "Kesalahan aturan: ",
+        }
+    }
 }
 
 impl TerminalWorkspace {

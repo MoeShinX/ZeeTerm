@@ -312,6 +312,104 @@ impl Msg for BackupMsg {
             Self::OpenDatabaseFailedPrefix => "Could not open the database: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::WindowTitle => "Cadangan & Pulihkan",
+            Self::BusyList => "Membaca daftar cadangan…",
+            Self::BusyCreate => "Membuat cadangan…",
+            Self::BusyRestore => "Memulihkan cadangan…",
+            Self::BusyExport => "Mengekspor paket offline…",
+            Self::BusyImport => "Mengimpor paket offline…",
+            Self::PasswordPlaceholder => {
+                "Kata sandi utama (khusus paket offline, tidak pernah disimpan)"
+            }
+            Self::PasswordConfirmPlaceholder => "Masukkan lagi untuk mengekspor",
+            Self::PackagePathPlaceholder => "Path paket offline",
+            Self::KeepRangePrefix => "Masukkan 1–",
+            Self::KeepRangeSuffix => " sebagai bilangan bulat",
+            Self::StartLoadFailedPrefix => "Tidak dapat memulai tugas daftar cadangan: ",
+            Self::StartCreateFailedPrefix => "Tidak dapat memulai tugas cadangan: ",
+            Self::StartRestoreFailedPrefix => "Tidak dapat memulai tugas pemulihan: ",
+            Self::StartExportFailedPrefix => "Tidak dapat memulai tugas ekspor: ",
+            Self::StartImportFailedPrefix => "Tidak dapat memulai tugas impor: ",
+            Self::OverwriteExistsPrefix => "Paket offline sudah ada: ",
+            Self::OverwriteExistsSuffix => ". Klik “Konfirmasi Timpa” lagi untuk menimpanya",
+            Self::CreatedPrefix => "Cadangan dibuat: ",
+            Self::ExportedPrefix => "Paket offline diekspor: ",
+            Self::ExportedBytesOpen => " (",
+            Self::ExportedBytesSuffix => " byte)",
+            Self::AccountsAppliedLine => {
+                "\nPengaturan akun sinkronisasi dari cadangan ini (koneksi penyimpanan, info masuk, target cadangan cloud) juga ditulis kembali; tidak perlu mengisinya lagi"
+            }
+            Self::AccountsNeedsConfirmationLine => {
+                "\nCadangan ini membawa pengaturan akun sinkronisasi dan komputer ini sudah memiliki sinkronisasi terkonfigurasi; menunggu keputusan Anda apakah akan menggantinya"
+            }
+            Self::AccountsWriteBackFailedPrefix => {
+                "\nPengaturan akun sinkronisasi dalam cadangan ini tidak dapat ditulis kembali: "
+            }
+            Self::AccountsReplaced => {
+                "Pengaturan akun sinkronisasi komputer ini diganti dengan yang dari cadangan"
+            }
+            Self::AccountsReplaceFailedPrefix => {
+                "Tidak dapat mengganti pengaturan akun sinkronisasi: "
+            }
+            Self::AccountsKept => {
+                "Mempertahankan pengaturan akun sinkronisasi komputer ini saat ini"
+            }
+            Self::ConfirmWarning => {
+                "Cadangan pengaman dibuat dulu, lalu host/kredensial/pengaturan saat ini ditimpa."
+            }
+            Self::ReplaceWarning => {
+                "Mengganti membuat komputer ini identik dengan paket offline: host, kredensial, grup, dan proksi yang tidak ada dalam paket dihapus. Cadangan dibuat otomatis sebelum impor; klik “Konfirmasi Ganti Impor” lagi untuk melanjutkan"
+            }
+            Self::PasswordEmpty => "Kata sandi tidak boleh kosong",
+            Self::PasswordTooShortPrefix => "Kata sandi minimal ",
+            Self::PasswordTooShortSuffix => " karakter",
+            Self::PasswordMismatch => "Kedua kata sandi tidak sama",
+            Self::PackagePathEmpty => "Path paket tidak boleh kosong",
+            Self::ImportSummaryPrefix => "Diimpor: host ditambahkan ",
+            Self::ImportSummaryUpdated => " / diperbarui ",
+            Self::ImportSummaryDeleted => " / dihapus ",
+            Self::ImportSummaryIdentities => ", kredensial ditambahkan ",
+            Self::ImportSummaryProxies => ", proksi ditambahkan ",
+            Self::ImportSummarySuffix => ".",
+            Self::ConflictsKeptNewerPrefix => "",
+            Self::ConflictsKeptNewerSuffix => {
+                " catatan berubah di kedua sisi; yang lebih baru dipertahankan dan yang lain ada di halaman konflik."
+            }
+            Self::NulledReferencesPrefix => "",
+            Self::NulledReferencesSuffix => {
+                " referensi menunjuk catatan yang sudah tidak ada dan telah dibersihkan."
+            }
+            Self::SafetyBackupPrefix => "Keadaan sebelum impor dicadangkan otomatis sebagai ",
+            Self::AppliedPrefix => "Diterapkan: host ditambahkan ",
+            Self::AppliedUpdated => "/diperbarui",
+            Self::AppliedDeleted => "/dihapus",
+            Self::AppliedIdentitiesPrefix => "; kredensial ditambahkan",
+            Self::AppliedGroupsPrefix => "; grup ditambahkan",
+            Self::AppliedProxiesPrefix => "; proksi ditambahkan",
+            Self::AppliedSettingsPrefix => "; pengaturan ",
+            Self::AppliedKnownHostsPrefix => " item; known_hosts ",
+            Self::AppliedConflictsPrefix => " entri; konflik ",
+            Self::AppliedSuffix => " entri",
+            Self::SkippedHostKeysPrefix => "\nDilewati ",
+            Self::SkippedHostKeysInlinePrefix => "; dilewati ",
+            Self::SkippedHostKeysSuffix => " catatan host key yang mencurigakan",
+            Self::RestoreSummaryPrefix => "Pemulihan selesai: host ditambahkan",
+            Self::RestoreSummaryHostMemory => "; memori host ",
+            Self::RestoreSummaryForwards => " entri; penerusan port ",
+            Self::RestoreSummarySafetyBackupPrefix => {
+                " entri\nCadangan pengaman sebelum memulihkan: "
+            }
+            Self::SaveKeepFailedPrefix => "Tidak dapat menyimpan jumlah cadangan yang disimpan: ",
+            Self::ReadDeviceIdFailedPrefix => "Tidak dapat membaca ID perangkat sinkronisasi: ",
+            Self::CreatePackageDirFailedPrefix => "Tidak dapat membuat direktori paket offline: ",
+            Self::WritePackageFailedPrefix => "Tidak dapat menulis paket offline: ",
+            Self::CreateDataDirFailedPrefix => "Tidak dapat membuat direktori data: ",
+            Self::OpenDatabaseFailedPrefix => "Tidak dapat membuka database: ",
+        }
+    }
 }
 
 /// 备份与恢复窗口的编号；IME 按窗口 key 管理。

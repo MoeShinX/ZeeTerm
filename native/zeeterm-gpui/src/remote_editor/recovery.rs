@@ -337,6 +337,38 @@ impl crate::i18n::Msg for RecoveryMsg {
             Self::ByteSuffix => " bytes",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::UnknownFileLineSuffix => " (berkas server yang cocok tidak dapat dikenali)",
+            Self::TitlePrefix => "Sesi terakhir meninggalkan ",
+            Self::UnsavedCountSuffix => " berkas dengan edit yang belum disimpan",
+            Self::UnknownServerFile => {
+                "Perubahan ini tidak dapat dicocokkan ke berkas server; simpan lokal atau buang"
+            }
+            Self::ConnectFailedPrefix => {
+                "Tidak dapat terhubung ke host ini; tidak ada yang diunggah (perubahan tetap dipertahankan): "
+            }
+            Self::SaveFailedPrefix => {
+                "Simpan gagal (perubahan masih di sini, Anda dapat mencoba lagi): "
+            }
+            Self::NeedsServer => "Tindakan ini memerlukan koneksi server",
+            Self::UnknownHostDraft => {
+                "Draf ini tidak dapat dicocokkan ke host; simpan lokal atau buang"
+            }
+            Self::OpenFailedPrefix => "Tidak dapat membuka",
+            Self::RemoteDeleted => "Berkas di server sudah dihapus; tidak ada yang diunggah",
+            Self::RemoteChanged => {
+                "Berkas di server berubah saat Anda pergi; tidak ada yang diunggah"
+            }
+            Self::OwnerChangePrefix => "Mengunggah ulang akan mengubah pemilik berkas dari ",
+            Self::OwnerChangeMid => " ke ",
+            Self::OwnerChangeSuffix => {
+                "; tidak ada yang diunggah. Buka berkas, simpan lagi di editor, lalu pilih cara melanjutkan."
+            }
+            Self::ByteSuffix => " byte",
+        }
+    }
 }
 
 #[cfg(test)]

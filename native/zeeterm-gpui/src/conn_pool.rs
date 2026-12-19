@@ -50,6 +50,12 @@ impl crate::i18n::Msg for ConnPoolMsg {
             Self::DialTaskEnded => "The connection task ended unexpectedly",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DialTaskEnded => "Tugas koneksi berakhir tak terduga",
+        }
+    }
 }
 
 /// 关闭一条空闲连接最多等多久：对端不回应也不能拖住后面的巡查。

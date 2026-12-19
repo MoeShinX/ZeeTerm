@@ -383,6 +383,139 @@ impl Msg for SettingsViewMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::Theme => "Tema & Skin",
+            Self::Light => "Terang",
+            Self::Dark => "Gelap",
+            Self::FollowSystem => "Ikuti Sistem",
+            Self::AppearanceTitle => "Tampilan Aplikasi",
+            Self::AppearanceDescription if !cfg!(windows) => {
+                "Bila “Ikuti Sistem” dipilih, antarmuka mengikuti sistem saat berganti mode terang dan gelap."
+            }
+            Self::AppearanceDescription => {
+                "Bila “Ikuti Sistem” dipilih, antarmuka mengikuti Windows saat berganti mode terang dan gelap."
+            }
+            Self::SkinsDescription => {
+                "Skin terang dan gelap disimpan terpisah dan berlaku mengikuti mode terang/gelap."
+            }
+            Self::LightSkin => "Skin Terang",
+            Self::DarkSkin => "Skin Gelap",
+            Self::UiTextSizeTitle => "Ukuran Teks Antarmuka",
+            Self::UiTextSizeDescription => {
+                "Hanya mengubah ukuran teks antarmuka; ukuran font terminal diatur terpisah di Terminal."
+            }
+            Self::UiTextSizeSmall => "Kecil",
+            Self::UiTextSizeNormal => "Default",
+            Self::UiTextSizeLarge => "Besar",
+            Self::TranslucencyTitle => "Transparansi Terminal",
+            Self::OpacityTitle => "Opasitas Latar Belakang Terminal",
+            Self::OpacityDescription => {
+                "Turunkan agar latar belakang terminal tembus pandang sehingga desktop terlihat; bilah sisi, bilah judul, dan dialog tetap solid. Pada 100% jendela sepenuhnya opak."
+            }
+            Self::BackdropTitle => "Efek Latar Belakang",
+            Self::BackdropDescription if cfg!(windows) => "Berlaku bila opasitas di bawah 100%.",
+            Self::BackdropDescription => {
+                "Berlaku bila opasitas di bawah 100%; blur bekerja atau tidak bergantung sistem dan lingkungan desktop Anda."
+            }
+            Self::BackdropBlur => "Blur",
+            Self::BackdropTransparent => "Transparan",
+            Self::BackdropMica => "Mica",
+            Self::TerminalColorsTitle => "Warna Terminal",
+            Self::FollowSkinNowPrefix => "Ikuti skin (saat ini ",
+            Self::OpenParen => " (",
+            Self::CloseParen => ")",
+            Self::SchemeTitle => "Skema Warna",
+            Self::SchemeDescription => "Bila mengikuti skin, warna terminal berubah mengikuti skin",
+            Self::MismatchLead => "Warna terminal ditetapkan ke ",
+            Self::MismatchMid => ", tetapi aplikasi saat ini dalam ",
+            Self::MismatchEnd => " mode, jadi terminal dan antarmuka berbeda terang/gelap.",
+            Self::FollowSkinButton => "Ikuti Skin Lagi",
+            Self::ResetPageButton => "Pulihkan Default Halaman",
+            Self::ResetRowTitle => "Pulihkan Default",
+            Self::ResetAppearanceScope => {
+                "Hanya memulihkan tema, skin aplikasi, ukuran teks antarmuka, dan warna terminal di halaman ini. Opsi pohon host, bahasa, font terminal, dan semua pengaturan lain tetap apa adanya."
+            }
+            Self::ResetTerminalScope => {
+                "Hanya memulihkan font & tata letak, overlay, kursor, input & clipboard, bracketed paste, dan sakelar sorot di halaman ini. Aturan sorot, log sesi, tema, dan pengaturan di halaman lain (termasuk konfirmasi tutup tab dan sambung ulang otomatis, sekarang di Umum dan Koneksi) tetap apa adanya."
+            }
+            Self::ResetSftpScope => {
+                "Hanya memulihkan pengaturan Panel Berkas di halaman ini (lokasi buka, posisi dock, panel lokal, tata letak, folder lokal default, ikuti direktori terminal). Transfer bersamaan, atribut yang dipertahankan, tampilkan berkas tersembunyi, dan pengaturan lain tetap apa adanya."
+            }
+            Self::ShowLatencyTitle => "Tampilkan latensi di pojok kanan atas terminal",
+            Self::ShowLatencyDescription => {
+                "Tab SSH menampilkan latensi pulang-pergi ke server (tidak ditampilkan untuk Telnet atau serial). Bila mati, permintaan pengukuran pun tidak dikirim."
+            }
+            Self::ShowLineNumbersTitle => "Tampilkan nomor baris",
+            Self::ShowLineNumbersDescription => {
+                "Menampilkan nomor baris (baris keberapa keluaran sesi ini) di kiri tiap panel terminal. Selokan tetap kosong selama program layar penuh (vim, top, …) berjalan; mengaktifkannya menyisakan beberapa kolom lebih sedikit untuk teks."
+            }
+            Self::MarkAiCommandsTitle => "Tandai perintah yang dijalankan AI",
+            Self::MarkAiCommandsDescription => {
+                "Bila agen AI menjalankan perintah di terminal Anda, tampilkan baris \"▍AI\" sebelumnya dan baris kode keluar serta durasi setelah keluarannya. Hanya tampil lokal: tidak ada yang dikirim ke server dan keluaran yang dibaca AI tidak berubah. Berlaku untuk perintah yang dimulai setelahnya."
+            }
+            Self::ShowTimestampsTitle => "Tampilkan stempel waktu",
+            Self::ShowTimestampsDescription => {
+                "Menampilkan, di kiri tiap panel terminal, waktu lokal (HH:MM:SS) saat tiap baris pertama diterima. Selokan tetap kosong selama program layar penuh berjalan; mengaktifkannya menyisakan beberapa kolom lebih sedikit untuk teks."
+            }
+            Self::FontDisplayTitle => "Font & Tata Letak",
+            Self::OverlaysTitle => "Overlay Terminal",
+            Self::CustomOption => "Kustom…",
+            Self::FontFamilyTitle => "Font",
+            Self::FontFamilyDescription => {
+                "Pilih dari font monospace umum yang terpasang di komputer ini; untuk stack font lain, pilih “Kustom” dan masukkan sendiri"
+            }
+            Self::FontSizeTitle => "Ukuran Font",
+            Self::FontSizeDescription => "10–24, atau tekan Ctrl+= / Ctrl+- / Ctrl+0 di terminal",
+            Self::LineHeightTitle => "Tinggi Baris",
+            Self::LineHeightDescription => "1.0–1.6",
+            Self::ScrollbackTitle => "Baris Scrollback",
+            Self::ScrollbackDescription => {
+                "1000–100000; berlaku untuk terminal terbuka dan baru saat Anda melepas slider; menurunkannya membuang baris tertua"
+            }
+            Self::CursorTitle => "Kursor",
+            Self::CursorBlinkTitle => "Kursor berkedip",
+            Self::CursorBlinkDescription => {
+                "Kursor berkedip saat terminal fokus dan tetap menyala saat Anda mengetik."
+            }
+            Self::CursorShapeTitle => "Gaya Kursor",
+            Self::CursorBlock => "Blok",
+            Self::CursorUnderline => "Garis Bawah",
+            Self::CursorBar => "Bilah",
+            Self::InputTitle => "Input & Clipboard",
+            Self::ImeTitle => "Beralih ke input Inggris otomatis di terminal",
+            Self::ImeDescription => {
+                "Matikan IME saat terminal fokus (agar Anda mengetik Inggris langsung) dan aktifkan lagi saat meninggalkan terminal ke kolom input lain (kotak obrolan AI, kolom cari, editor, dan sebagainya); untuk mengetik Mandarin di terminal, tekan Ctrl+Space atau aktifkan IME dari ikonnya."
+            }
+            Self::CopyOnSelectTitle => "Salin saat memilih",
+            Self::CopyOnSelectDescription => "Salin teks terpilih ke clipboard otomatis.",
+            Self::RightClickPasteTitle => "Tempel saat klik kanan",
+            Self::RightClickPasteDescription => {
+                "Bila aktif, klik kanan langsung menempel (klik kanan tautan tetap membuka menu tautan); bila mati, klik kanan membuka menu."
+            }
+            Self::Osc52WriteTitle => "Izinkan program remote menulis clipboard (OSC 52)",
+            Self::Osc52WriteDescription => {
+                "Memungkinkan Codex, vim, tmux, dan program sejenis menyalin ke clipboard Anda. Program remote tidak pernah dapat membacanya."
+            }
+            Self::ConfirmMultilineTitle => "Konfirmasi sebelum menempelkan banyak baris",
+            Self::ConfirmMultilineDescription => {
+                "Tanya dulu bila teks tempelan berisi line break: bila shell remote belum mengaktifkan bracketed paste, line break menjalankan perintah seketika."
+            }
+            Self::BracketedPasteTitle => "Bracketed paste",
+            Self::BracketedPasteDescription => {
+                "Otomatis: ikuti pengaturan terminal remote; Aktif/Nonaktif: paksa"
+            }
+            Self::ConfirmCloseTitle => "Konfirmasi sebelum menutup tab",
+            Self::ConfirmCloseDescription => {
+                "Tanya dulu bila menutup koneksi yang sedang dipakai, agar tidak tertutup tak sengaja."
+            }
+            Self::AutoReconnectTitle => "Sambung ulang otomatis",
+            Self::AutoReconnectDescription => {
+                "Sambungkan kembali otomatis bila koneksi putus tak terduga; keluar normal shell remote (misalnya mengetik exit) tidak menyambung kembali."
+            }
+        }
+    }
 }
 
 /// 明暗两色在句子里的说法（「深色」/「浅色」）。

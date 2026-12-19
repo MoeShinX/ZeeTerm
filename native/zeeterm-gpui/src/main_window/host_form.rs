@@ -91,6 +91,30 @@ impl Msg for HostFormMsg {
             Self::PasswordNameSuffix => " (password)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::AuthPassword => "Kata Sandi",
+            Self::AuthKey => "Private Key",
+            Self::RequiredSsh => "Nama, alamat, dan nama pengguna diperlukan",
+            Self::RequiredTelnet => "Nama dan alamat diperlukan",
+            Self::RequiredSerial => "Nama diperlukan",
+            Self::PortRange => "Port harus antara 1 dan 65535",
+            Self::ChooseSerialDevice => "Pilih atau masukkan perangkat serial",
+            Self::ConnDirect => "Langsung",
+            Self::ConnJump => "Lompatan SSH",
+            Self::ConnProxy => "Via Proksi",
+            Self::MismatchPrefix => "Kredensial “",
+            Self::MismatchSuffix => "” tidak cocok dengan metode autentikasi; pilihan dibersihkan",
+            Self::PasswordKeep => "Kosongkan untuk mempertahankan kata sandi di vault",
+            Self::PasswordNew => {
+                "Kosongkan untuk tidak menyimpan kata sandi; Anda akan diminta saat terhubung"
+            }
+            Self::SecretHidden => "<tersembunyi>",
+            // 只被 `zh()` 读到（存进库里的凭据名），英文界面下不会用到。
+            Self::PasswordNameSuffix => " (kata sandi)",
+        }
+    }
 }
 
 /// 这种凭据能不能配这种认证方式（同 `identityFitsAuth`，和后端 `check_identity_matches` 一致）。

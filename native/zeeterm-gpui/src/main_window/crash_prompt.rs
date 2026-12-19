@@ -68,6 +68,19 @@ impl crate::i18n::Msg for CrashMsg {
             Self::OpenLogsFailedPrefix => "Could not open the log folder: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TitleSuffix => " keluar tak terduga terakhir kali",
+            Self::Body => {
+                "Kirim catatan crash ke pengembang? Ini membuka halaman masukan GitHub di browser. Alamat server, nama pengguna, dan detail serupa sudah dihapus dari catatan, dan Anda dapat meninjau serta mengubahnya sebelum mengirim."
+            }
+            Self::Report => "Laporkan Masalah",
+            Self::OpenLogs => "Buka Folder Log",
+            Self::Dismiss => "Nanti Saja",
+            Self::OpenLogsFailedPrefix => "Tidak dapat membuka folder log: ",
+        }
+    }
 }
 
 impl MainWindow {

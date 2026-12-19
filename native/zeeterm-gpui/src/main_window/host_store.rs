@@ -84,6 +84,22 @@ impl Msg for StoreMsg {
             Self::HostGone => "The host is no longer in the database",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::OpenFailedPrefix => "Gagal membuka database host: ",
+            Self::ReadPrefix => "Gagal membaca ",
+            Self::ReadFailedSuffix => ": ",
+            Self::HostsWhat => "host",
+            Self::GroupsWhat => "grup",
+            Self::IdentitiesWhat => "kredensial",
+            Self::ProxiesWhat => "proksi",
+            Self::ForwardsWhat => "penerusan port",
+            Self::HostOsWhat => "info OS host",
+            Self::DbNotOpen => "Database host tidak terbuka",
+            Self::HostGone => "Host tidak lagi ada di database",
+        }
+    }
 }
 
 /// 主机页右边卡片 / 列表的显示选项（本机布局，不同步）。

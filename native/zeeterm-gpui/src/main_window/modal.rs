@@ -134,6 +134,24 @@ impl crate::i18n::Msg for QuickMsg {
             Self::Connect => "Connect",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Empty => "Masukkan user@host",
+            Self::Format => "Pakai user@host, misalnya user@host:22",
+            Self::Title => "Hubungkan Cepat",
+            Self::Hint => {
+                "Masukkan user@host (opsional dengan :port), atau tempel ssh user@host -p port. Langkah berikutnya membiarkan Anda memilih apakah akan menyimpannya ke pustaka host."
+            }
+            Self::To => "Hubungkan ke",
+            Self::NotePrefix => "Hubungkan langsung ke ",
+            Self::NoteSuffix => " — tidak disimpan ke pustaka host.",
+            Self::Password => "Kata Sandi",
+            Self::Cancel => "Batal",
+            Self::Next => "Berikutnya",
+            Self::Connect => "Hubungkan",
+        }
+    }
 }
 
 /// 删除确认、分组对话框的文案。
@@ -235,6 +253,39 @@ impl crate::i18n::Msg for ModalMsg {
             Self::ViaJumpSuffix => ") will connect to their targets directly.",
             Self::ForwardPrefix => "\nIts ",
             Self::ForwardSuffix => " will be deleted too.",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DeleteHostTitlePrefix => "Hapus host \"",
+            Self::DeleteHostTitleSuffix => "\"?",
+            Self::DeleteGroupTitlePrefix => "Hapus grup \"",
+            Self::DeleteGroupTitleSuffix => "\"?",
+            Self::DeleteHostBody => "Catatan host akan dihapus.",
+            Self::DeleteConfirm => "Hapus",
+            Self::GroupNameEmpty => "Nama grup tidak boleh kosong",
+            Self::FlatFailedPrefix => "Tidak dapat menyimpan pengaturan \"tata letak datar\": ",
+            Self::Cancel => "Batal",
+            Self::GotIt => "Mengerti",
+            Self::RenameGroup => "Ganti Nama Grup",
+            Self::RenameUngrouped => "Ganti nama \"Tanpa Grup\"",
+            Self::NewGroup => "Grup Baru",
+            Self::TopLevel => "(Tingkat atas)",
+            Self::UngroupedNotePrefix => {
+                "\"Tanpa Grup\" bukan grup sungguhan — di sanalah host tanpa grup terdaftar. Membuat grup dengan nama ini akan memindahkan semua "
+            }
+            Self::UngroupedNoteMid => " tanpa grup ",
+            Self::UngroupedNoteSuffix => " ke dalamnya.",
+            Self::NameLabel => "Nama",
+            Self::ParentLabel => "Grup induk",
+            Self::Save => "Simpan",
+            Self::HostCountSuffix => " ",
+            Self::ForwardCountSuffix => " ",
+            Self::ViaJumpMid => " yang memakainya sebagai jump host (",
+            Self::ViaJumpSuffix => ") akan terhubung langsung ke targetnya.",
+            Self::ForwardPrefix => "\n",
+            Self::ForwardSuffix => " juga akan dihapus.",
         }
     }
 }
@@ -1131,6 +1182,14 @@ impl MainWindow {
                         crate::i18n::t(ModalMsg::UngroupedNotePrefix),
                         crate::i18n::t(ModalMsg::UngroupedNoteMid),
                         crate::i18n::plural(n as u64, "host", "hosts"),
+                        crate::i18n::t(ModalMsg::UngroupedNoteSuffix)
+                    )
+                } else if crate::i18n::is_id() {
+                    // 印尼文是「名词 + 形容词」语序：`3 host tanpa grup`，不能套英文的 mid 前置。
+                    format!(
+                        "{}{n} host{}{}",
+                        crate::i18n::t(ModalMsg::UngroupedNotePrefix),
+                        crate::i18n::t(ModalMsg::UngroupedNoteMid),
                         crate::i18n::t(ModalMsg::UngroupedNoteSuffix)
                     )
                 } else {

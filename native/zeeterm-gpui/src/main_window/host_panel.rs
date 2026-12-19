@@ -125,6 +125,44 @@ impl Msg for HostPanelMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::MemoryPlaceholder => {
+                "Belum ada catatan. Saat Anda mengobrol dengan AI tentang host ini, fakta berguna dicatat di sini."
+            }
+            Self::DevicePlaceholder => {
+                if cfg!(windows) {
+                    "misalnya COM3"
+                } else {
+                    "misalnya /dev/ttyUSB0"
+                }
+            }
+            Self::CannotSwitchSerial => {
+                "Host serial dan host jaringan tidak dapat diubah satu sama lain; buat host baru untuk mengganti tipenya"
+            }
+            Self::FingerprintsClearedPrefix => "Dibersihkan ",
+            Self::FingerprintsClearedSuffix => {
+                " catatan sidik jari; Anda akan ditanya lagi pada koneksi berikutnya"
+            }
+            Self::NoFingerprints => "Tidak ada sidik jari yang tersimpan untuk host ini",
+            Self::ChooseJump => "Pilih jump host",
+            Self::ReadHostFailedPrefix => "Gagal membaca host; tidak ada yang disimpan: ",
+            Self::HostSavedPrefix => "Host tersimpan “",
+            Self::HostSavedSuffix => "”",
+            Self::HostDeletedPrefix => "Dihapus “",
+            Self::HostDeletedSuffix => "”",
+            Self::PasswordNamesPrefix => "; juga menghapus kata sandinya ",
+            Self::NameSeparator => ", ",
+            Self::QuoteOpen => "“",
+            Self::QuoteClose => "”",
+            Self::DeleteFailedPrefix => "Hapus gagal: ",
+            Self::InvalidInputPrefix => "Input tidak valid: ",
+            Self::MemoryConflict => {
+                "AI baru saja memperbarui catatan host ini. Edit Anda tidak ditimpa; menyimpan akan mengganti tulisan AI."
+            }
+        }
+    }
 }
 
 /// AI 记忆小节的状态。

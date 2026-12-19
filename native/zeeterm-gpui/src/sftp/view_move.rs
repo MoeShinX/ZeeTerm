@@ -101,6 +101,33 @@ impl Msg for SftpMoveViewMsg {
             Self::GotIt => "Got It",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::ThisComputer => "PC Ini",
+            Self::UpLevel => "Naik Satu Tingkat",
+            Self::NewFolder => "Folder Baru",
+            Self::Reading => "Membaca…",
+            Self::NoSubfolders => "Tidak ada subfolder di sini",
+            Self::Create => "Buat",
+            Self::Cancel => "Batal",
+            Self::TargetFolder => "Folder target",
+            Self::Checking => "Memeriksa…",
+            Self::Move => "Pindahkan",
+            Self::CancelMove => "Batalkan Pindah",
+            Self::Skip => "Lewati",
+            Self::Replace => "Ganti",
+            Self::ConflictTitle => "Target sudah berisi item dengan nama yang sama",
+            Self::ExistsPrefix => "\"",
+            Self::ExistsMiddle => "\" sudah ada di folder target.",
+            Self::ApplyRestPrefix => "Lakukan sama untuk konflik tersisa (",
+            Self::ApplyRestSuffix => " lagi)",
+            Self::SummaryTitle => "Hasil Pindah",
+            Self::MorePrefix => "…dan ",
+            Self::MoreSuffix => " lagi",
+            Self::GotIt => "Mengerti",
+        }
+    }
 }
 
 /// 面包屑最多显示几级（再长的前面折成 …）。

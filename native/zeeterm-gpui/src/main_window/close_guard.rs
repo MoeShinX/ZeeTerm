@@ -72,6 +72,27 @@ impl Msg for CloseMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::SessionCountSuffix => " ",
+            Self::TransferCountSuffix => " ",
+            Self::TransferUnitSuffix => " ",
+            Self::AiTurnCountSuffix => " ",
+            Self::Sync => "sinkronisasi",
+            Self::Restore => "cadangan pulihkan",
+            Self::QuitTitlePrefix => "Keluar ",
+            Self::QuitTitleSuffix => "?",
+            Self::QuitBodyPrefix => "Ini masih berjalan: ",
+            Self::QuitBodySuffix => ". Keluar sekarang akan menyela mereka.",
+            Self::CloseTitlePrefix => "Tutup tampilan berkas untuk “",
+            Self::CloseTitleSuffix => "”?",
+            Self::TransferBodyPrefix => "",
+            Self::TransferBodySuffix => {
+                " belum selesai; menutup akan membatalkan pekerjaan transfer tersisa (byte yang sudah terkirim tetap ada dan dapat dilanjutkan nanti)."
+            }
+        }
+    }
 }
 
 /// 列表的连接符跟着语言走（中文用顿号）。

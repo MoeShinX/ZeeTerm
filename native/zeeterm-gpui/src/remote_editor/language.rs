@@ -60,6 +60,13 @@ impl crate::i18n::Msg for LanguageMsg {
             Self::ConfigFile => "Config File",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PlainText => "Teks Biasa",
+            Self::ConfigFile => "Berkas Konfigurasi",
+        }
+    }
 }
 
 impl Lang {

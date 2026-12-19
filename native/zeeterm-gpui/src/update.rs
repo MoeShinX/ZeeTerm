@@ -577,6 +577,177 @@ impl Msg for UpdateMsg {
             Self::PortableInstallFailedPrefix => "Could not update the portable version: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::WindowTitle => "Periksa Pembaruan",
+            Self::CheckingTitle => "Memeriksa pembaruan…",
+            Self::CheckFailedTitle => "Pemeriksaan pembaruan gagal",
+            Self::LatestVersion => "Anda sudah versi terbaru",
+            Self::FoundVersionPrefix => "Versi baru tersedia: ",
+            Self::DownloadingTitlePrefix => "Mengunduh ",
+            Self::VerifyingSignature => "Memverifikasi tanda tangan…",
+            Self::ReadyToInstallPrefix => "Siap pasang ",
+            Self::UpdateToVersionPrefix => "Memperbarui ke ",
+            Self::UpdateToVersionSuffix => " gagal",
+            Self::CurrentVersionPrefix => "Versi saat ini ",
+            Self::PublishedSuffix => " · Diterbitkan ",
+            Self::CloseButton => "Tutup",
+            Self::RetryButton => "Coba Lagi",
+            Self::SkipVersionButton => "Lewati Versi Ini",
+            Self::LaterButton => "Nanti",
+            Self::DownloadAndInstallButton => "Unduh dan Pasang",
+            Self::CancelButton => "Batal",
+            Self::InstallNowButton => "Pasang Sekarang",
+            Self::UpdateSourceTooltipPrefix => "Pembaruan berasal dari ",
+            Self::UpdateSourceTooltipSuffix => {
+                ". Paket diperiksa tanda tangannya setelah diunduh dan hanya dipasang bila pemeriksaan lolos; pemeriksaan gagal tidak pernah memasang."
+            }
+            Self::RecheckTooltip => "Periksa Lagi",
+            Self::CheckingMessage => "Meminta versi terbaru dari halaman rilis…",
+            Self::LatestMessage => "Anda sudah pada versi terbaru. Tidak perlu pembaruan.",
+            Self::DownloadCompleteVerifying => "Unduhan selesai, memverifikasi tanda tangan…",
+            Self::SignatureVerifiedLabel => "Tanda tangan terverifikasi",
+            Self::InstallerStartedNotice => "Installer sudah mulai; aplikasi akan keluar",
+            Self::NotesHeading => "Yang Baru",
+            Self::RestartAfterInstallCheckbox => "Mulai ulang ZeeTerm setelah memasang",
+            Self::EmptyNotes => "Versi ini tidak memiliki catatan rilis",
+            Self::ImagePlaceholder => "(gambar)",
+            Self::DownloadedPrefix => "Diunduh ",
+            Self::UnknownFile => "(berkas tidak diketahui)",
+            Self::FileSummaryPrefix => "Berkas: ",
+            Self::FileSizeSuffix => " byte",
+            Self::OpenParen => " (",
+            Self::CloseParen => ")",
+            Self::SignatureCheckPassed => "Pemeriksaan tanda tangan lolos",
+            Self::DownloadCancelled => "Unduhan dibatalkan",
+            Self::QueuedMessage => "Dalam antrean: installer akan mulai setelah Anda keluar",
+            Self::CheckFailedPrefix => "Pemeriksaan pembaruan gagal: ",
+            Self::StartDownloadFailedPrefix => "Gagal memulai unduhan: ",
+            Self::PrepareInstallFailedPrefix => "Gagal menyiapkan instalasi: ",
+            Self::LaunchInstallerFailedPrefix => "Gagal meluncurkan installer: ",
+            Self::UpdateUrlInvalidPrefix => "Alamat pembaruan tidak valid: ",
+            Self::UpdateUrlNotLocalFile => "Alamat pembaruan bukan path berkas lokal",
+            Self::UpdateUrlNoOtherHosts => {
+                "Alamat pembaruan tidak boleh menunjuk berkas di host lain"
+            }
+            Self::UpdateUrlMustBeHttpsPrefix => "Alamat pembaruan harus https, tetapi ini adalah ",
+            Self::TooManyRedirects => "Alamat pembaruan terlalu banyak kali mengalir",
+            Self::RedirectToNonHttps => "Alamat pembaruan mengalir ke alamat non-https; ditolak",
+            Self::HttpNotFound => {
+                "Unduhan gagal: berkas tidak ditemukan di server (HTTP 404); mungkin belum dirilis atau sudah ditarik"
+            }
+            Self::HttpForbiddenPrefix => "Unduhan gagal: server menolak akses (HTTP ",
+            Self::HttpTooManyRequests => {
+                "Unduhan gagal: terlalu banyak permintaan, server membatasi kecepatan (HTTP 429); coba lagi nanti"
+            }
+            Self::HttpServerErrorPrefix => "Unduhan gagal: server mengalami kesalahan (HTTP ",
+            Self::HttpServerErrorSuffix => "); coba lagi nanti",
+            Self::DownloadFailedHttpPrefix => "Unduhan gagal: HTTP ",
+            Self::DownloadFailedPrefix => "Unduh gagal: ",
+            Self::ErrorChainSeparator => ": ",
+            Self::TooLargePrefix => "Berkas pembaruan melebihi batas ukuran (",
+            Self::TooLargeSuffix => " MiB), dibatalkan",
+            Self::ReadLocalPackageFailedPrefix => "Gagal membaca paket pembaruan lokal: ",
+            Self::DebugSourceLabel => "Catatan pembaruan dari debug",
+            Self::OfficialSourceLabel => "Halaman rilis resmi",
+            Self::CancelledShort => "Dibatalkan",
+            Self::NotesNotUtf8 => "Catatan rilis bukan teks UTF-8 yang valid",
+            Self::NoUpdateSource => "Tidak ada sumber pembaruan yang dikonfigurasi",
+            Self::ReadManifestFailedPrefix => "Gagal membaca manifest pembaruan: ",
+            Self::VerifyPackageFailedPrefix => "Gagal memverifikasi paket pembaruan: ",
+            Self::CreateCacheDirFailedPrefix => "Gagal membuat direktori cache pembaruan: ",
+            Self::CleanOldPackageFailedPrefix => "Gagal menghapus paket pembaruan lama: ",
+            Self::WritePackageFailedPrefix => "Gagal menulis paket pembaruan: ",
+            Self::RememberSkipFailedPrefix => "Tidak dapat mengingat lewati: ",
+            Self::PackageChangedRefusedPrefix => {
+                "Paket tidak lagi cocok dengan byte terverifikasi; peluncuran ditolak: "
+            }
+            Self::ShellExecuteErrorPrefix => "ShellExecuteW mengembalikan kode kesalahan ",
+            #[cfg(not(windows))]
+            Self::InstallerWindowsOnly => "Installer hanya dapat diluncurkan di Windows",
+            Self::UnsupportedUrlSchemePrefix => "Skema alamat pembaruan tidak didukung: ",
+            Self::UrlWithoutFileName => {
+                "Alamat pembaruan tidak memiliki nama berkas yang dapat dipakai"
+            }
+            Self::InvalidFileNamePrefix => "Nama berkas paket pembaruan tidak valid: ",
+            Self::EmptyFileName => "Nama berkas paket pembaruan kosong",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::ProxySettingsProblemPrefix => {
+                "Pengaturan proksi jaringan perangkat lunak bermasalah: "
+            }
+            Self::UpdateProxyConfigErrorPrefix => "Konfigurasi proksi pembaruan buruk: ",
+            Self::CreateDownloadClientFailedPrefix => "Gagal membuat klien unduhan: ",
+            Self::PubkeyUnavailable => {
+                "Kunci publik pembaruan bawaan tidak dapat dipakai, jadi paket pembaruan tidak dapat diverifikasi"
+            }
+            Self::SigningUnconfigured => {
+                "Penandatanganan pembaruan belum dikonfigurasi: build ini belum memiliki kunci publik penandatanganan pembaruan, jadi pembaruan online tidak tersedia (tidak ada pembaruan yang akan diunduh atau dipasang). Unduh installer terbaru dari halaman rilis."
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Self::MacosNoAutoUpdate => {
+                "Pembaruan otomatis belum didukung di macOS: bila versi baru keluar Anda diarahkan ke halaman rilis untuk mengunduhnya, lalu ganti ZeeTerm di folder Applications. ZeeTerm tidak akan mengunduh atau menjalankan installer apa pun."
+            }
+            Self::MacosManualMessage => {
+                "Pembaruan otomatis belum didukung di macOS. Unduh versi baru dan ganti ZeeTerm di folder Applications Anda."
+            }
+            Self::NoReleaseNotes => "(tidak ada catatan rilis)",
+            Self::PackageLabel => "Paket: ",
+            Self::PlatformLabel => "Platform: ",
+            Self::RestartNowButton => "Mulai ulang sekarang",
+            Self::RestartLaterButton => "Mulai ulang nanti",
+            Self::OpenReleasePageButton => "Buka halaman rilis",
+            Self::RevealFileButton => "Tampilkan di manajer berkas",
+            Self::InstallingTitle => "Memasang pembaruan…",
+            Self::InstalledTitlePrefix => "Terpasang ",
+            Self::ManualTitlePrefix => "Diunduh ",
+            Self::InstallingDebMessage => {
+                "Memasang lewat manajer paket sistem. Konfirmasi di prompt otorisasi sistem."
+            }
+            Self::InstallingTarMessage => "Mengganti berkas program…",
+            Self::InstalledMessage => "Pembaruan terpasang. Mulai ulang ZeeTerm untuk memakainya.",
+            Self::NoPackageMessage => {
+                "Rilis ini tidak memiliki paket untuk cara ZeeTerm dipasang di sini. Unduh dari halaman rilis."
+            }
+            Self::LinuxUnsupportedArchManualMessage => {
+                "Pembaruan otomatis tidak tersedia untuk arsitektur Linux ini: manifest pembaruan hanya menyediakan paket x86_64 / aarch64. Unduh paket untuk arsitektur ini dari halaman rilis dan pasang manual."
+            }
+            Self::ManualReasonNoPkexec => {
+                "pkexec tidak tersedia di komputer ini, jadi prompt otorisasi sistem tidak dapat ditampilkan."
+            }
+            Self::ManualReasonNotAuthorized => {
+                "Otorisasi sistem tidak diberikan (prompt dibatalkan, atau tidak ada agen autentikasi)."
+            }
+            Self::ManualReasonNotWritable => {
+                "Folder instalasi ZeeTerm tidak dapat ditulis, jadi berkas program tidak dapat diganti langsung."
+            }
+            Self::ManualDebHowTo => {
+                "Paket terunduh dan terverifikasi. Klik dua kali untuk memasang, atau jalankan di terminal:"
+            }
+            Self::ManualTarHowTo => {
+                "Paket terunduh dan terverifikasi. Ekstrak dan jalankan install.sh-nya, atau ganti berkas program sendiri:"
+            }
+            Self::LinuxInstallFailedPrefix => "Gagal memasang pembaruan: ",
+            Self::DebInstallFailedPrefix => "Instalasi gagal. apt berkata:\n",
+            Self::DebHashChanged => {
+                "Paket diubah setelah diverifikasi, jadi instalasi ditolak (tidak ada yang dipasang). Unduh lagi."
+            }
+            Self::DebWrongPackage => {
+                "Berkas ini bukan paket ZeeTerm, jadi instalasi ditolak (tidak ada yang dipasang). Unduh lagi."
+            }
+            Self::DebNotRegularFile => {
+                "Paket cache bukan berkas biasa (mungkin sudah diganti tautan atau lainnya), jadi instalasi ditolak (tidak ada yang dipasang). Unduh lagi."
+            }
+            Self::DebTooLarge => {
+                "Paket cache terlalu besar, jadi instalasi ditolak (tidak ada yang dipasang). Unduh lagi."
+            }
+            Self::RestartFailedPrefix => "Tidak dapat memulai ulang: ",
+            Self::PortableManualMessage => {
+                "Folder tempat ZeeTerm berjalan tidak dapat ditulis, jadi tidak dapat memperbarui diri. Unduh zip portabel baru dari halaman rilis dan ekstrak menimpa berkas program lama (pertahankan berkas portabel dan folder data, dan data tersimpan Anda tetap utuh)."
+            }
+            Self::PortableInstallFailedPrefix => "Tidak dapat memperbarui versi portabel: ",
+        }
+    }
 }
 
 /// 一次检查的结论。

@@ -116,6 +116,40 @@ impl Msg for EditorTabMsg {
             Self::Save => "Save",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ReasonCloseTab => "Menutup tab ini",
+            Self::ReasonQuit => "Keluar dari aplikasi",
+            Self::ExtraPrefix => "\n\n",
+            Self::ExtraMiddle => "\n",
+            Self::ExtraSuffix => {
+                "Memilih “Simpan” atau “Jangan Simpan” melanjutkan keluar; memilih “Batal” tetap di sini."
+            }
+            Self::QuoteOpen => "“",
+            Self::QuoteClose => "”",
+            Self::TitleSuffix => " — perubahan belum disimpan",
+            Self::SingleSavePrompt => {
+                " — simpan sebelum melanjutkan? Memilih “Jangan Simpan” membuang perubahan ini."
+            }
+            Self::MultiSavePrompt => {
+                " — simpan sebelum melanjutkan? Memilih “Jangan Simpan” membuang perubahan ini."
+            }
+            Self::NameSeparator => ", ",
+            Self::EtcPrefix => "",
+            Self::FileCountSuffix => " berkas",
+            Self::Ellipsis => "",
+            Self::SentenceEnd => ". ",
+            Self::SaveFailedSuffix => " tidak disimpan: ",
+            Self::PathSeparator => ": ",
+            Self::CloseTab => "Tutup Tab",
+            Self::Close => "Tutup",
+            Self::Cancel => "Batal",
+            Self::DontSave => "Jangan Simpan",
+            Self::Saving => "Menyimpan…",
+            Self::Save => "Simpan",
+        }
+    }
 }
 
 /// 主视图里的一个编辑器标签。

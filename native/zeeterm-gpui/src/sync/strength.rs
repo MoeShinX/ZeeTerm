@@ -30,6 +30,15 @@ impl Msg for SyncStrengthMsg {
             Self::Strong => "Strong",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::TooWeak => "Terlalu lemah",
+            Self::Weak => "Lemah",
+            Self::Fair => "Sedang",
+            Self::Strong => "Kuat",
+        }
+    }
 }
 
 /// 评分和文字。`score`：0 空 · 1 太弱 · 2 弱 · 3 一般 · 4 强。

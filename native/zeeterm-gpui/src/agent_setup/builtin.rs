@@ -359,6 +359,45 @@ impl Msg for BuiltinMsg {
             Self::SourceEstimated => "Estimated",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::MissingText => {
+                "ZeePilot belum dikonfigurasi: buka Pengaturan → Asisten AI → ZeePilot, tambah endpoint dan isi API key (layanan lokal seperti Ollama dapat ditandai \"Tidak perlu kunci\") untuk mulai mengobrol tanpa memasang apa pun lagi."
+            }
+            Self::RequiresTopup => {
+                "ZeePilot memerlukan isi ulang sebelum dapat dipakai; kredit bonus dapat dicoba di web dan klien lain"
+            }
+            Self::AuthorizationInvalid => {
+                "Otorisasi Tokenway tidak lagi valid (kata sandi mungkin diubah atau otorisasi dinonaktifkan di situs web). Sambungkan kembali"
+            }
+            Self::CatalogUpdatedPrefix => "Info model: diperbarui pada ",
+            Self::CatalogSnapshotPrefix => "Info model: snapshot bawaan ",
+            Self::CatalogSnapshot => "Info model: snapshot bawaan",
+            Self::CatalogUpdated => "Info model: diperbarui",
+            Self::CatalogEmpty => "Info model: belum dimuat (diperkirakan dari nama model)",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::ProxySettingsProblemPrefix => "Pengaturan proksi jaringan aplikasi bermasalah: ",
+            Self::CapsContextWindow => "Jendela konteks",
+            Self::CapsMaxOutput => "Keluaran maksimum",
+            Self::CapsThinking => "Berpikir",
+            Self::CapsToolCall => "Panggilan tool",
+            Self::CapsImageInput => "Input gambar",
+            Self::TokenSuffix => " token",
+            Self::ThinkingNone => "Tidak dapat disesuaikan",
+            Self::ThinkingToggle => "Alihkan",
+            Self::ThinkingLevelsPrefix => "Tingkat: ",
+            Self::ThinkingBudgetPrefix => "Anggaran ",
+            Self::ThinkingBudgetMiddle => " ke ",
+            Self::ThinkingBudgetSuffix => " token",
+            Self::Supported => "Didukung",
+            Self::NotSupported => "Tidak didukung",
+            Self::SourceManual => "Manual",
+            Self::SourceEndpoint => "Endpoint",
+            Self::SourceBuiltinSnapshot => "Snapshot bawaan",
+            Self::SourceEstimated => "Perkiraan",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_message_has_both_languages() {
+    fn every_builtin_message_has_all_three_languages() {
         use crate::i18n::Msg as _;
         for key in [
             BuiltinMsg::MissingText,
@@ -1068,6 +1107,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
         // 英文表里不能漏进中文。
         for key in [

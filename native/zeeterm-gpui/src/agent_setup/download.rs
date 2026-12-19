@@ -48,6 +48,16 @@ impl Msg for DownloadMsg {
             Self::UnknownSize => "Unknown",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::CreateDirFailedPrefix => "Gagal membuat direktori: ",
+            Self::ProbeAfterDownloadFailedPrefix => {
+                "Unduhan selesai tetapi menjalankan --version gagal: "
+            }
+            Self::UnknownSize => "Tidak diketahui",
+        }
+    }
 }
 
 /// 软件网络代理的 URL（带账号密码，**不能打印**）；没有设置或读不出来就是直连。
@@ -424,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn every_download_message_has_both_languages() {
+    fn every_download_message_has_all_three_languages() {
         use crate::i18n::Msg as _;
         for key in [
             DownloadMsg::CreateDirFailedPrefix,
@@ -433,6 +443,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
         assert_eq!(format_bytes(0), DownloadMsg::UnknownSize.zh());
     }

@@ -118,6 +118,24 @@ impl crate::i18n::Msg for ProtocolMsg {
             Self::BadBaudPrefix => "invalid baud rate: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DbOpenFailedPrefix => "Gagal membuka pustaka host: ",
+            Self::NoSerialSettings => "Host serial ini tidak memiliki pengaturan serial",
+            Self::NoSerialDevice => "Tidak ada perangkat serial yang dipilih untuk host ini",
+            Self::DirectConnectPrefix => "Gagal terhubung ke ",
+            Self::ConnectFailSuffix => ": ",
+            Self::ProxyConnectPrefix => "Gagal terhubung lewat proksi ke ",
+            Self::JumpConnectPrefix => "Gagal terhubung lewat jump host ke ",
+            Self::SerialTaskEnded => "Tugas port serial berakhir tak terduga",
+            Self::HiddenSecret => "<tersembunyi>",
+            Self::MissingAddress => "alamat / nama perangkat hilang",
+            Self::BadAddressPort => "diharapkan <address>:<port>",
+            Self::BadPortPrefix => "port tidak valid: ",
+            Self::BadBaudPrefix => "baud rate tidak valid: ",
+        }
+    }
 }
 
 pub(crate) fn plan_from_db(db: &Database, host_id: i64) -> Result<HostPlan, String> {

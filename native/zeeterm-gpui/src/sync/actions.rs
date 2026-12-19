@@ -74,6 +74,27 @@ impl Msg for SyncActionsMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::OldPasswordPlaceholder => "Kata sandi utama lama",
+            Self::NewPasswordPlaceholder => "Kata sandi utama baru (minimal 8 karakter)",
+            Self::ConfirmPasswordPlaceholder => "Masukkan kata sandi utama baru lagi",
+            Self::OldPasswordRequired => "Masukkan kata sandi utama lama",
+            Self::NewPasswordMismatch => "Kedua kata sandi utama baru tidak sama",
+            Self::NewPasswordSameAsOld => {
+                "Kata sandi utama baru sama dengan yang lama; tidak ada yang diubah"
+            }
+            Self::ReadDeviceIdFailedPrefix => "Tidak dapat membaca ID perangkat sinkronisasi: ",
+            Self::StartTaskFailedPrefix => "Tidak dapat memulai tugas: ",
+            Self::PasswordChanged => {
+                "Kata sandi utama diubah: data cloud dienkripsi ulang dengan kata sandi baru, dan komputer lain sekarang harus memasukkan yang baru"
+            }
+            Self::PasswordChangedButRememberFailedPrefix => {
+                "Kata sandi utama diubah, tetapi memperbarui kata sandi utama yang diingat di komputer ini gagal: "
+            }
+        }
+    }
 }
 
 /// 「修改主密码」表单的状态。

@@ -83,6 +83,14 @@ impl crate::i18n::Msg for ComposeMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Placeholder => {
+                "Ketik perintah. Enter mengirim ke panel aktif, Ctrl+Enter ke semua panel terpisah, Shift+Enter untuk baris baru"
+            }
+        }
+    }
 }
 
 /// 快捷命令栏和撰写栏的界面文案（展开面板 `quick_expand` 共用其中的按钮提示）。
@@ -249,6 +257,76 @@ impl crate::i18n::Msg for BarsMsg {
             Self::SaveFailedPrefix => "Failed to save settings: ",
             Self::NoLivePane => "No connected pane in this tab yet",
             Self::PaneNotConnected => "The active pane is not connected yet",
+        }
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ComposerName => "Penulis",
+            Self::Send => "Kirim",
+            Self::GroupAll => "Semua",
+            Self::Ungrouped => "Tanpa Grup",
+            Self::ExpandTip => {
+                "Perluas menjadi panel: grup di kiri, perintah di kanan, dengan pencarian"
+            }
+            Self::CollapseTip => "Ciutkan kembali ke bilah perintah",
+            Self::SearchPlaceholder => "Cari nama atau perintah",
+            Self::NoMatches => "Tidak ada perintah yang cocok",
+            Self::ManageTip => "Kelola perintah cepat",
+            Self::CreateTip => "Perintah cepat baru",
+            Self::GroupTip => "Grup",
+            Self::EmptyHint => {
+                "Belum ada perintah cepat — klik untuk menambah perintah sering (misalnya cek port atau pembaruan sistem)"
+            }
+            Self::BroadcastOn => "Broadcasting",
+            Self::BroadcastOff => "Broadcast",
+            Self::BroadcastDisabledTip if cfg!(target_os = "macos") => {
+                "Broadcast input: pisahkan panel dulu (Cmd+D / E); ketukan tombol lalu pergi ke semua panel terpisah"
+            }
+            Self::BroadcastDisabledTip => {
+                "Broadcast input: pisahkan panel dulu (Ctrl+Shift+D / E); ketukan tombol lalu pergi ke semua panel terpisah"
+            }
+            Self::BroadcastOnTip if cfg!(target_os = "macos") => {
+                "Broadcasting: ketukan tombol pergi ke semua panel terpisah di tab ini (klik untuk mematikan, Cmd+B)"
+            }
+            Self::BroadcastOnTip => {
+                "Broadcasting: ketukan tombol pergi ke semua panel terpisah di tab ini (klik untuk mematikan, Ctrl+Shift+B)"
+            }
+            Self::BroadcastOffTip if cfg!(target_os = "macos") => {
+                "Broadcast input: kirim ketukan tombol ke semua panel terpisah di tab ini (Cmd+B)"
+            }
+            Self::BroadcastOffTip => {
+                "Broadcast input: kirim ketukan tombol ke semua panel terpisah di tab ini (Ctrl+Shift+B)"
+            }
+            Self::EnterSuffix => "\n(mengisi tanpa menekan Enter)",
+            Self::CtrlClickHint => "\nCtrl+Klik: kirim ke semua panel terpisah",
+            Self::SendAll => "Kirim ke semua panel terpisah di tab ini",
+            Self::Edit => "Ubah",
+            Self::Delete => "Hapus",
+            Self::ComposeBroadcastTip => {
+                "Tab ini sedang broadcast input; Enter dan tombol kirim pergi ke semua panel terpisah (matikan broadcast untuk mengirim hanya ke panel aktif)"
+            }
+            Self::ComposeDisabledTip if cfg!(target_os = "macos") => {
+                "Target kirim: pisahkan panel dulu (Cmd+D / E) untuk memilih “Semua panel”"
+            }
+            Self::ComposeDisabledTip => {
+                "Target kirim: pisahkan panel dulu (Ctrl+Shift+D / E) untuk memilih “Semua panel”"
+            }
+            Self::ComposeAllTip => {
+                "Enter dan tombol kirim sekarang pergi ke semua panel terpisah di tab ini (klik untuk kembali ke panel aktif)"
+            }
+            Self::ComposePaneTip => {
+                "Enter dan tombol kirim sekarang pergi ke panel aktif (klik untuk mengirim ke semua panel terpisah)"
+            }
+            Self::AllPanes => "Semua panel",
+            Self::ThisPane => "Panel aktif",
+            Self::SendAllTip => "Kirim ke semua panel terpisah (Enter)",
+            Self::SendPaneTip => {
+                "Kirim ke panel aktif (Enter); Ctrl+Enter mengirim ke semua panel terpisah"
+            }
+            Self::SaveFailedPrefix => "Gagal menyimpan pengaturan: ",
+            Self::NoLivePane => "Belum ada panel terhubung di tab ini",
+            Self::PaneNotConnected => "Panel aktif belum terhubung",
         }
     }
 }

@@ -130,6 +130,41 @@ impl Msg for HighlightMsg {
             Self::ErrTimedOut => "Compiling the regex timed out",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::PatternPlaceholder => "Kata kunci atau regex, mis. error|fail",
+            Self::Enable => "Aktifkan penyorotan",
+            Self::CardTitle => "Penyorotan Kata Kunci",
+            Self::CardDescription => {
+                "Mewarnai kata kunci yang terlihat di terminal (seperti error atau warning). Hanya puluhan baris di layar yang disorot; keluaran tidak diubah dan keluaran berat tidak diperlambat. Program layar penuh seperti vim atau less tidak disorot."
+            }
+            Self::DisableRule => "Nonaktifkan aturan ini",
+            Self::EnableRule => "Aktifkan aturan ini",
+            Self::Regex => "Regex",
+            Self::RegexTooltip => {
+                "Cocokkan sebagai regex; tidak dicentang mencocokkan kata kunci literal"
+            }
+            Self::CaseSensitive => "Peka huruf besar/kecil",
+            Self::Background => "Latar Belakang",
+            Self::BackgroundTooltip => {
+                "Isi latar belakang (tidak dicentang hanya mengubah warna teks)"
+            }
+            Self::Delete => "Hapus",
+            Self::NotEffectiveSuffix => " (aturan ini belum berlaku untuk saat ini)",
+            Self::AddRule => "Tambah Aturan",
+            Self::AddSamples => "Tambah Aturan Umum",
+            Self::AddSamplesTooltipPrefix => "Tambah aturan umum yang hilang: ",
+            Self::MaxRulesPrefix => "Maksimal ",
+            Self::MaxRulesSuffix => " aturan",
+            Self::ErrEmptyPattern => "Tidak boleh kosong",
+            Self::ErrTooLong => "Aturan terlalu panjang",
+            Self::ErrMatchesEmpty => {
+                "Regex ini dapat mencocokkan string kosong dan akan menyorot seluruh layar"
+            }
+            Self::ErrTimedOut => "Kompilasi regex timeout",
+        }
+    }
 }
 
 pub struct HighlightEditor {

@@ -257,6 +257,96 @@ impl Msg for AssistMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Saran Perintah",
+            Self::NoSession => {
+                "Panel ini tidak memiliki sesi aktif; saran perintah tidak tersedia."
+            }
+            Self::Disabled => "Saran perintah nonaktif; input tidak dilacak.",
+            Self::MarksPresent => {
+                "Sesi ini menyediakan tanda baris input, jadi posisi input dapat dikonfirmasi."
+            }
+            Self::NoMarks => {
+                "Sesi ini tidak menyediakan tanda baris input. Tab bawaan tetap bekerja."
+            }
+            Self::InputPrefix => "Status input: ",
+            Self::PhaseUnknown => "belum yakin",
+            Self::PhaseInput => "di baris input",
+            Self::PhaseAwaitingEcho => "menunggu echo",
+            Self::PhaseRunning => "perintah sedang berjalan",
+            Self::PhaseDesynced => "tidak sinkron dengan layar, menunggu prompt berikutnya",
+            Self::PhaseSuspended => "dijeda (kunci, broadcast, program layar penuh, ...)",
+            Self::ShellBash => "Bash",
+            Self::ShellZsh => "Zsh",
+            Self::Handshaking => "Mengaktifkan ",
+            Self::HandshakeWait => " integrasi, menunggu siap...",
+            Self::ActiveSuffix => " integrasi aktif untuk sesi ini.",
+            Self::FailedPrefix => "",
+            Self::FailedMid => " integrasi gagal: tidak ada tanda baris input yang datang dalam ",
+            Self::FailedTail => {
+                " detik, jadi saran lokal dihentikan. Pastikan panel berada di prompt idle lalu coba lagi, atau jalankan perintah pembersihan ini di shell itu secara manual: "
+            }
+            Self::NativeKeys => {
+                "Penyelesaian Tab bawaan, tombol panah, dan Enter selalu pergi ke shell apa adanya; saran tidak pernah mengubahnya."
+            }
+            Self::EnableBash => "Aktifkan integrasi Bash untuk sesi ini",
+            Self::EnableZsh => "Aktifkan integrasi Zsh untuk sesi ini",
+            Self::Disable => "Matikan integrasi",
+            Self::CopyHeading => "Salin skrip untuk mengaktifkannya manual",
+            Self::CopyBash => "Salin skrip Bash",
+            Self::CopyZsh => "Salin skrip Zsh",
+            Self::Close => "Tutup",
+            Self::ConfirmTitle => "Konfirmasi panel berada di prompt idle",
+            Self::ConfirmBody => {
+                "Konfirmasi panel ini berada di prompt shell idle: tidak ada perintah berjalan, tidak ada editor atau program interaktif terbuka, dan baris input kosong. Setelah Anda konfirmasi, skrip yang hanya berlaku sesi ini dikirim ke panel. Skrip tidak mengubah berkas rc, mempertahankan prompt dan hook Anda, dan berhenti bekerja saat koneksi berakhir."
+            }
+            Self::ConfirmHistory => {
+                "Skrip dikirim dengan spasi di awal: apakah masuk riwayat shell bergantung shell (HISTCONTROL dengan ignorespace di Bash, HIST_IGNORE_SPACE di Zsh)."
+            }
+            Self::ConfirmCancel => "Batal",
+            Self::ConfirmGoBash => "Konfirmasi dan aktifkan integrasi Bash",
+            Self::ConfirmGoZsh => "Konfirmasi dan aktifkan integrasi Zsh",
+            Self::ErrNoSession => "Panel ini tidak memiliki sesi aktif.",
+            Self::ErrDisabled => "Saran perintah nonaktif.",
+            Self::ErrLocked => "Aplikasi terkunci.",
+            Self::ErrHandshaking => "Percobaan sebelumnya masih menunggu siap.",
+            Self::ErrRunning => "Perintah sedang berjalan di panel; skrip tidak dikirim.",
+            Self::ErrLineNotEmpty => {
+                "Baris input sudah berisi teks yang belum dijalankan; skrip tidak dikirim. Bersihkan baris dulu."
+            }
+            Self::ErrWrite => "Skrip tidak dapat dikirim: input ditolak atau koneksi hilang.",
+            Self::StoppedSent => "Perintah pembersihan dikirim ke panel.",
+            Self::StoppedManual => {
+                "Tidak ada prompt idle yang andal, jadi tidak ada yang dikirim ke sisi remote. Jalankan ini manual di shell itu: "
+            }
+            Self::Copied => {
+                "Skrip disalin. Tempel di prompt idle shell target untuk menjalankannya."
+            }
+            Self::AutoEnabled => "Integrasi otomatis aktif setelah terhubung.",
+            Self::AutoSkippedShellUnknown => {
+                "Tidak otomatis aktif: login shell tidak dapat terdeteksi."
+            }
+            Self::AutoSkippedNotBashOrZsh => {
+                "Tidak otomatis aktif: login shell bukan Bash atau Zsh."
+            }
+            Self::AutoSkippedUserTyped => {
+                "Tidak otomatis aktif: Anda sudah mulai mengetik setelah terhubung."
+            }
+            Self::AutoSkippedNoIdlePrompt => {
+                "Tidak otomatis aktif: tidak ada prompt idle yang muncul dalam 15 detik setelah terhubung (keluaran terus datang, atau baris terakhir tidak tampak seperti prompt)."
+            }
+            Self::AutoSkippedAiBusy => "Tidak otomatis aktif: AI sedang memakai terminal ini.",
+            Self::AutoSkippedLocked => "Tidak otomatis aktif: aplikasi terkunci.",
+            Self::AutoSkippedHasMarks => {
+                "Tidak otomatis aktif: sesi ini sudah menyediakan tanda baris input."
+            }
+            Self::AutoSendFailed => {
+                "Skrip tidak dapat dikirim untuk aktivasi otomatis: input ditolak atau koneksi hilang."
+            }
+        }
+    }
 }
 
 fn shell_name(kind: ShellKind) -> &'static str {
@@ -861,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn every_message_has_both_languages() {
+    fn every_message_has_all_three_languages() {
         use AssistMsg::*;
         for msg in [
             Title,
@@ -917,7 +1007,10 @@ mod tests {
             AutoSkippedHasMarks,
             AutoSendFailed,
         ] {
-            assert!(!msg.zh().is_empty() && !msg.en().is_empty(), "{msg:?}");
+            assert!(
+                !msg.zh().is_empty() && !msg.en().is_empty() && !msg.id().is_empty(),
+                "{msg:?}"
+            );
             assert!(
                 !msg.en()
                     .chars()

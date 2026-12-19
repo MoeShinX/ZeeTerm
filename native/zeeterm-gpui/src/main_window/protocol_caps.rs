@@ -37,6 +37,14 @@ impl Msg for ProtocolCapsMsg {
             Self::Close => " host)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Open => " (\"",
+            Self::Is => "\" adalah ",
+            Self::Close => " host)",
+        }
+    }
 }
 
 impl MainWindow {

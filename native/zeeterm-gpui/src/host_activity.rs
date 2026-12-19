@@ -80,6 +80,12 @@ impl crate::i18n::Msg for ActivityMsg {
             Self::AiInUse => "AI in use",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::AiInUse => "AI sedang dipakai",
+        }
+    }
 }
 
 /// AI 改了哪台主机的长期记忆（0.2.14 的 `host-memory-changed` 事件）：主机详情里开着的记忆框要刷新。

@@ -203,6 +203,22 @@ impl crate::i18n::Msg for TerminalMenuMsg {
             Self::ClosePane => "Close Pane",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::OpenLink => "Buka Tautan",
+            Self::CopyLink => "Salin Tautan",
+            Self::Copy => "Salin",
+            Self::AskAi => "Tanya AI",
+            Self::Paste => "Tempel",
+            Self::SelectAll => "Pilih Semua",
+            Self::Search => "Cari",
+            Self::Clear => "Bersihkan Layar",
+            Self::SplitRight => "Pisahkan ke Kanan",
+            Self::SplitDown => "Pisahkan ke Bawah",
+            Self::ClosePane => "Tutup Panel",
+        }
+    }
 }
 
 /// 菜单从上到下的内容：

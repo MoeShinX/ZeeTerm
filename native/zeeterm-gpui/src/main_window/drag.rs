@@ -75,6 +75,22 @@ impl Msg for DragMsg {
             Self::MovedMid => "” was moved to ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ReorderSuffix => " (urutkan ulang)",
+            Self::SameLevelSuffix => " (seret dalam tingkat yang sama untuk mengurutkan ulang)",
+            Self::DropOnGroupSuffix => " (jatuhkan ke grup di sebelah kiri)",
+            Self::GroupFallback => "Grup",
+            Self::QuoteOpen => "“",
+            Self::QuoteClose => "”",
+            Self::SwitchToManualHint => "Beralih mode urut ke \"Manual\" sebelum menyeret",
+            Self::ReorderFailedPrefix => "Gagal mengurutkan ulang: ",
+            Self::MoveFailedPrefix => "Gagal memindahkan: ",
+            Self::MovedPrefix => "“",
+            Self::MovedMid => "” dipindahkan ke ",
+        }
+    }
 }
 
 /// 正在拖的主机。

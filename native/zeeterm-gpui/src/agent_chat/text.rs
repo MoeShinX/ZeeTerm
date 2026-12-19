@@ -586,4 +586,210 @@ impl Msg for ChatMsg {
             Self::BackToBottom => "Back to Bottom",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::WindowTitle => "Obrolan AI",
+            Self::OfflineDemo => "Demo Offline",
+            Self::RealAgent => "Agen Nyata",
+            Self::MarkdownSample => "Contoh Markdown",
+            Self::NewConversation => "Obrolan Baru",
+            Self::HistoryTab => "Riwayat",
+            Self::Send => "Kirim",
+            Self::Stop => "Berhenti",
+            Self::AgentPrefix => "Agen: ",
+            Self::ModePrefix => "Mode: ",
+            Self::TargetHostPrefix => "Host target: ",
+            Self::NoHostsInLibrary => "Belum ada host di pustaka host: tambah satu dulu.",
+            Self::NoHostHint => {
+                "Tidak ada host target yang dipilih: AI dapat mengobrol, tetapi tidak dapat menjalankan perintah di server mana pun."
+            }
+            Self::ModeManual => "Konfirmasi Tiap",
+            Self::ModeReadOnly => "Otomatis Read-Only",
+            Self::ModeAuto => "Izinkan Semua",
+            Self::AssistantRole => "Asisten",
+            Self::BodyRaw => "Mentah",
+            Self::BodyRendered => "Terender",
+            Self::StopBadge => "Berhenti",
+            Self::ReasoningExpanded => "Berpikir ▾",
+            Self::ReasoningCollapsed => "Berpikir ▸",
+            Self::Thinking => "Berpikir",
+            Self::NoBody => "(tidak ada konten)",
+            Self::StatusAwaitingApproval => "Menunggu Persetujuan",
+            Self::StatusRunning => "Berjalan…",
+            Self::StatusAnswered => "Disetujui",
+            Self::StatusDone => "Selesai",
+            Self::StatusFailed => "Gagal",
+            Self::StatusStopped => "Berhenti",
+            Self::ExitCodePrefix => "Kode keluar ",
+            Self::WroteSystemPathPrefix => "Ditulis ke path sistem: ",
+            Self::BackupPathPrefix => "Berkas asli dicadangkan di server: ",
+            Self::OwnerChangedPrefix => "Pemilik berubah dari ",
+            Self::OwnerChangedMiddle => " ke ",
+            Self::OwnerChangedSuffix => " (izin tidak cukup untuk mengembalikannya)",
+            Self::RanInTerminal => "Dijalankan di terminal",
+            Self::RanInBackground => "Dijalankan di latar belakang",
+            Self::ParenLeft => " (",
+            Self::ParenRight => ")",
+            Self::TargetUnknown => "Target eksekusi belum ditentukan",
+            Self::ViewTerminal => "Lihat Terminal",
+            Self::ParamsPrefix => "Argumen: ",
+            Self::PathPrefix => "Path: ",
+            Self::ErrorPrefix => "Kesalahan: ",
+            Self::DeniedByUser => "Ditolak pengguna",
+            Self::HiddenSecret => "[tersembunyi]",
+            Self::NeedsConfirm => {
+                "Perlu persetujuan: tinjau konten penuh di atas sebelum memutuskan"
+            }
+            Self::Allow => "Izinkan",
+            Self::Deny => "Tolak",
+            Self::Allowed => "Diizinkan",
+            Self::Denied => "Ditolak",
+            Self::DangerBadge => "Bahaya",
+            Self::HostPrefix => "Host: ",
+            Self::SeqSeparator => ", ",
+            Self::ReasonSeparator => "; ",
+            Self::NewFile => "Berkas baru",
+            Self::AutoBackup => "Cadangan otomatis sebelum menimpa",
+            Self::ExpandAll => "Perluas Semua",
+            Self::Collapse => "Ciutkan",
+            Self::ExpandAllPrefix => "Perluas Semua (",
+            Self::ExpandAllSuffix => " baris)",
+            Self::ShowAll => "Tampilkan Semua",
+            Self::OutputExpanded => "Keluaran ▾",
+            Self::OutputCollapsed => "Keluaran ▸",
+            Self::DiffMorePrefix => "Tampilkan ",
+            Self::DiffMoreSuffix => " baris lagi",
+            Self::DiffOmittedPrefix => "Diff terlalu panjang; ",
+            Self::DiffOmittedSuffix => " baris lagi disembunyikan",
+            Self::BodyLongPrefix => "Pesan ini panjang (",
+            Self::BodyLongAllSuffix => " karakter); semuanya ditampilkan.",
+            Self::BodyLongPartialMiddle => " karakter); hanya ",
+            Self::BodyLongPartialSuffix => " dirender.",
+            Self::AllLinesPrefix => "Menampilkan semua ",
+            Self::AllLinesSuffix => " baris",
+            Self::OutputLongPrefix => "Keluaran panjang; hanya menampilkan awalnya (",
+            Self::OutputLongMiddle => " baris, ",
+            Self::OutputLongSuffix => " karakter)",
+            Self::OutputLongShortPrefix => "Keluaran panjang (",
+            Self::OutputLongShortMiddle => " baris, ",
+            Self::OutputLongShortSuffix => " karakter)",
+            Self::Copy => "Salin",
+            Self::CopySelected => "Salin Pilihan",
+            Self::CopyTable => "Salin Tabel",
+            Self::SaveQuick => "Simpan Perintah Cepat",
+            Self::Copied => "Disalin",
+            Self::HistoryPanelTitle => "Percakapan Tersimpan",
+            Self::Refresh => "Muat Ulang",
+            Self::Close => "Tutup",
+            Self::HistoryEmpty => "Belum ada percakapan tersimpan",
+            Self::Resumable => "Dapat dilanjutkan",
+            Self::ConfirmDelete => "Klik \"Hapus\" lagi untuk mengonfirmasi",
+            Self::ResumeSelected => {
+                "Percakapan tersimpan dibuka; kirim pesan untuk melanjutkan. Pilih host target lagi."
+            }
+            Self::ResumeAnchored => {
+                "Percakapan tersimpan dibuka; kirim pesan untuk melanjutkan. Target tetap host tempat ia terikat."
+            }
+            Self::ResumeUnanchored => {
+                "Percakapan tersimpan dibuka; kirim pesan untuk melanjutkan. Host target diambil dari tab saat ini."
+            }
+            Self::NoSession => {
+                "Percakapan tersimpan ini tidak dapat dilanjutkan: tidak memiliki id sesi agen."
+            }
+            Self::NoMessages => "Percakapan tersimpan ini tidak memiliki pesan.",
+            Self::SavedToHistory => "Tersimpan ke riwayat",
+            Self::SaveHistoryFailedPrefix => "Gagal menyimpan ke riwayat: ",
+            Self::Delete => "Hapus",
+            Self::Cancel => "Batal",
+            Self::View => "Lihat",
+            Self::Continue => "Lanjutkan",
+            Self::BackToList => "Kembali ke Daftar",
+            Self::ShowEarlier => "Tampilkan Pesan Sebelumnya",
+            Self::EarlierPrefix => "Paling awal ",
+            Self::EarlierSuffix => " pesan disembunyikan",
+            Self::JustNow => "Baru saja",
+            Self::MinutesAgoSuffix => " menit lalu",
+            Self::HoursAgoSuffix => " jam lalu",
+            Self::DaysAgoSuffix => " hari lalu",
+            Self::MessageCountSuffix => " pesan",
+            Self::Untitled => "(Tanpa Judul)",
+            Self::HistoryRunning => "Berjalan",
+            Self::HistoryUnknown => "Tidak diketahui",
+            Self::ResumeFailedNewSession => {
+                "Gagal melanjutkan sesi sebelumnya; melanjutkan di sesi baru: konteks sebelumnya tidak diberikan ke AI."
+            }
+            Self::LinkCopiedPrefix => "Tautan disalin: ",
+            Self::LinkCopyFailedPrefix => "Tautan tidak disalin: ",
+            Self::SendFailedPrefix => "Kirim gagal: ",
+            Self::StartFailedPrefix => "Gagal memulai ",
+            Self::StartFailedMiddle => ": ",
+            Self::AgentNotFoundPrefix => "Tidak dapat menemukan ",
+            Self::AgentNotFoundSuffix => ".",
+            Self::BackgroundTaskFailedPrefix => "Tugas latar belakang gagal: ",
+            Self::CloseSessionFailedPrefix => "Gagal menutup ",
+            Self::CloseSessionFailedMiddle => " sesi: ",
+            Self::StopFailedPrefix => "Gagal berhenti: ",
+            Self::ReadHistoryFailedPrefix => "Gagal membaca riwayat: ",
+            Self::OpenHistoryFailedPrefix => "Gagal membuka percakapan tersimpan: ",
+            Self::DeleteHistoryFailedPrefix => "Gagal menghapus percakapan tersimpan: ",
+            Self::ReadExecModeFailedPrefix => "Gagal membaca mode eksekusi: ",
+            Self::SaveExecModeFailedPrefix => "Gagal menyimpan mode eksekusi: ",
+            Self::CreateDataDirFailedPrefix => "Gagal membuat direktori data: ",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            Self::ReadHostsFailedPrefix => "Gagal membaca daftar host: ",
+            Self::ReadModelListFailedPrefix => "Gagal membaca daftar model: ",
+            Self::ReadModelListFailedMiddle => "; mengirim dengan \"",
+            Self::ReadModelListFailedSuffix => "\" juga.",
+            Self::SettingsUnavailablePrefix => "Database pengaturan tidak tersedia: ",
+            Self::SettingsUnavailableNoSaveSuffix => {
+                "; perubahan mode eksekusi tidak akan disimpan."
+            }
+            Self::SettingsUnavailableModeSuffix => "; mode eksekusi tidak akan disimpan.",
+            Self::SettingsOpenFailed => "gagal dibuka",
+            Self::SwitchedToPrefix => "Dialihkan ke ",
+            Self::SwitchedToNewSuffix => " dan memulai percakapan baru",
+            Self::AllowAllTitle => "Beralih ke \"Izinkan Semua\"",
+            Self::AllowAllMessage => {
+                "Dengan Izinkan Semua, AI menjalankan perintah apa pun di server tanpa bertanya lagi. Lanjutkan?"
+            }
+            Self::InputPlaceholder => {
+                "Ketik pesan; Enter untuk mengirim, Shift+Enter untuk baris baru"
+            }
+            Self::InputPlaceholderRunning => {
+                "AI sedang membalas: Enter menambah pesan Anda ke antrean kirim"
+            }
+            Self::EmptyRealPrefix => "Ketik pesan untuk mulai mengobrol dengan ",
+            Self::EmptyRealSuffix => ".",
+            Self::EmptyDemo => "Ketik pesan untuk memulai demo offline.",
+            Self::TopUp => "Isi Ulang",
+            Self::Reconnect => "Sambungkan Kembali",
+            Self::TopUpOpened => {
+                "Halaman isi ulang dibuka di browser; Anda dapat melanjutkan beberapa detik setelah isi ulang"
+            }
+            Self::TopUpOpenFailedPrefix => "Tidak dapat membuka halaman isi ulang: ",
+            Self::FooterRealIntro => {
+                "Agen mulai saat Anda mengirim pesan pertama. Perintah yang memerlukan persetujuan muncul dalam percakapan; tinjau teks penuh, lalu klik Izinkan atau Tolak."
+            }
+            Self::FooterRealModes => {
+                "Tool bridge membaca mode eksekusi dari database pengaturan: Konfirmasi Tiap = tiap perintah memerlukan persetujuan; Otomatis Read-Only = perintah read-only langsung dijalankan; Izinkan Semua = tidak ada persetujuan lagi."
+            }
+            Self::FooterDemoIntro => {
+                "Demo skrip offline (build debug): tidak memulai agen, tidak memanggil model, tidak membuat permintaan jaringan."
+            }
+            Self::FooterDemoModes => {
+                "Mode eksekusi hanya memengaruhi skrip demo jendela ini dan tidak pernah ditulis ke database pengaturan: Konfirmasi Tiap = tiap tool memerlukan persetujuan; Otomatis Read-Only = perintah read-only langsung dijalankan; Izinkan Semua = tidak ada persetujuan lagi."
+            }
+            Self::TurnEnded => "Giliran berakhir",
+            Self::ApprovalExpired => "Tidak disetujui saat giliran berakhir",
+            Self::ApprovalGone => "Persetujuan ini tidak lagi valid; tidak ada yang dijalankan",
+            Self::ProcessedApprovalsSuffix => " persetujuan diproses",
+            Self::GroupFailedPrefix => " (",
+            Self::GroupFailedSuffix => " gagal)",
+            Self::ModelPrefix => "Model: ",
+            Self::DefaultModel => "Default",
+            Self::BackToBottom => "Ke Bawah",
+        }
+    }
 }

@@ -224,6 +224,79 @@ impl Msg for KeychainMsg {
             Self::KeyPathPlaceholder => "Full path to the private key file",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::HostsPrefix => " · Host: ",
+            Self::ListSeparator => ", ",
+            Self::OthersMiddle => " dan ",
+            Self::OthersSuffix => " total",
+            Self::BadgeStored => "Tersimpan",
+            Self::BadgeNoSecret => "Tidak ada rahasia",
+            Self::EmptyListTitle => "Belum ada kredensial",
+            Self::EmptyListDetail => {
+                "Kata sandi yang disimpan dari properti host dengan \"Simpan sebagai kredensial\" juga muncul di sini."
+            }
+            Self::EmptyNewPassword => "Kata Sandi Baru",
+            Self::NoMatches => "Tidak ada kredensial yang cocok.",
+            Self::NameLabel => "Nama",
+            Self::KindLabel => "Tipe",
+            Self::KeyPathLabel => "Path berkas kunci",
+            Self::KeyBodyLabel => "Isi kunci",
+            Self::PassphraseLabel => "Passphrase kunci",
+            Self::PasswordLabel => "Kata Sandi",
+            Self::KeepExisting => "Kosongkan untuk tetap memakai",
+            Self::PasteKey => "Tempel private key",
+            Self::EmptyPassphrase => "Kosongkan bila kunci tanpa passphrase",
+            Self::KindClearedPrefix => "Tipe berubah: yang sebelumnya tersimpan ",
+            Self::KindClearedSuffix => {
+                " tidak akan dibawa dan dibersihkan saat menyimpan; masukkan lagi di bawah bila perlu."
+            }
+            Self::ClearPassphraseRow => {
+                "Bersihkan passphrase tersimpan (untuk kunci tanpa passphrase)"
+            }
+            Self::Browse => "Jelajahi…",
+            Self::EditTitle => "Ubah Kredensial",
+            Self::NewTitle => "Kredensial Baru",
+            Self::DeleteButton => "Hapus",
+            Self::ClearSecretButton => "Bersihkan Rahasia",
+            Self::CopyPublicKey => "Salin Kunci Publik",
+            Self::ResetForm => "Bersihkan",
+            Self::Save => "Simpan",
+            Self::PanelTitle => "Kredensial",
+            Self::ItemCountSuffix => " item",
+            Self::NewPassword => "Kata Sandi Baru",
+            Self::Cancel => "Batal",
+            Self::KeyFile => "Berkas Kunci",
+            Self::ImportKey => "Impor Kunci",
+            Self::GenerateKey => "Buat Kunci",
+            Self::CantCheckHostsTitle => "Tidak dapat memeriksa apakah ada host yang memakainya",
+            Self::ReadHostsFailedPrefix => "Tidak dapat membaca host: ",
+            Self::IdentityGone => {
+                "Kredensial ini sudah dihapus, jadi tidak ada yang disimpan. Bersihkan formulir untuk membuat baru"
+            }
+            Self::DeleteTitlePrefix => "Hapus kredensial \"",
+            Self::DeleteTitleSuffix => "\"?",
+            Self::CantDeleteTitlePrefix => "Tidak dapat menghapus kredensial \"",
+            Self::CantDeleteTitleSuffix => "\"",
+            Self::DeleteConfirmMessage => {
+                "Kata sandi atau private key yang tersimpan dalam kredensial juga dihapus dan tidak dapat dipulihkan."
+            }
+            Self::Delete => "Hapus",
+            Self::CantClearTitle => "Tidak dapat dibersihkan",
+            Self::ClearTitlePrefix => "Bersihkan rahasia yang tersimpan di \"",
+            Self::ClearTitleSuffix => "\"?",
+            Self::ClearConfirmMessage => {
+                "Hanya kata sandi / passphrase tersimpan yang dibersihkan; nama, tipe, dan path tetap. Ini tidak dapat dibatalkan."
+            }
+            Self::Clear => "Bersihkan",
+            Self::ClearedSecretPrefix => "Rahasia yang tersimpan di \" dibersihkan",
+            Self::ClearedSecretSuffix => "\"",
+            Self::CopiedPublicKey => "Kunci publik disalin",
+            Self::ReadPublicKeyFailedPrefix => "Tidak dapat membaca kunci publik: ",
+            Self::KeyPathPlaceholder => "Path lengkap berkas private key",
+        }
+    }
 }
 
 /// 凭据面板的界面状态。

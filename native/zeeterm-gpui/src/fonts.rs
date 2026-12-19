@@ -163,6 +163,14 @@ impl crate::i18n::Msg for FontsMsg {
             Self::FallbackSuffix => "” instead.",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::FallbackPrefix => "Komputer ini tidak memiliki “",
+            Self::FallbackMid => "”; memakai “",
+            Self::FallbackSuffix => "” sebagai gantinya.",
+        }
+    }
 }
 
 /// 设置的字体和实际用的字体不一样时给用户的一句话（栈里第一个字体本机没有）。

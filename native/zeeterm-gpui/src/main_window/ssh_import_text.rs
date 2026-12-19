@@ -212,6 +212,85 @@ impl Msg for SshImportMsg {
             Self::SummaryPost => " selected",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Impor dari Konfigurasi SSH",
+            Self::Source => "Sumber",
+            Self::SelectAll => "Pilih Semua",
+            Self::SelectNone => "Pilih Tidak Ada",
+            Self::GroupLabel => "Tambah ke grup",
+            Self::NoGroup => "Tanpa grup",
+            Self::Import => "Impor",
+            Self::Cancel => "Batal",
+            Self::ChooseFile => "Pilih Berkas…",
+            Self::Exists => "Sudah ada",
+            Self::AuthPassword => "Kata sandi (ditanyakan saat terhubung)",
+            Self::AuthKey => "Kunci ",
+            Self::Via => "via ",
+            Self::NotFoundDefault => "~/.ssh/config tidak ditemukan",
+            Self::NotFoundPicked => "Berkas itu tidak ditemukan",
+            Self::NotFoundHint => {
+                "ZeeTerm hanya membaca berkas konfigurasi OpenSSH dan tidak pernah mengubahnya. Bila milik Anda di tempat lain, pilih manual."
+            }
+            Self::UnreadablePrefix => "Tidak dapat membaca berkas ini: ",
+            Self::TooLargePrefix => "Berkas ini terlalu besar untuk menjadi konfigurasi SSH: ",
+            Self::EmptyTitle => "Konfigurasi ini tidak memiliki host untuk diimpor",
+            Self::EmptyHint => {
+                "Bagian yang hanya memakai wildcard, seperti Host *, tidak membuat host."
+            }
+            Self::SkippedTitle => "Entri dilewati",
+            Self::NoticesTitle => "Catatan lain tentang konfigurasi",
+            Self::ImportFailedPrefix => "Impor gagal: ",
+            Self::ImportedPrefix => "Diimpor ",
+            Self::HostSuffix => " host",
+            Self::UnsupportedLabel => "Pengaturan tidak diimpor",
+            Self::DefaultUserPre => "Tidak ada User yang ditulis; memakai ",
+            Self::DefaultUserPost => " sebagai nama pengguna",
+            Self::PercentInHostName => "HostName memiliki escape %; dipertahankan apa adanya",
+            Self::PercentInIdentityFile => {
+                "IdentityFile memiliki token %, yang tidak diperluas; periksa path kunci setelah impor"
+            }
+            Self::ExtraKeysPre => "",
+            Self::ExtraKeysPost => " baris IdentityFile lagi diabaikan; hanya yang pertama dipakai",
+            Self::JumpPre => "Jump host ",
+            Self::JumpNotFoundPost => {
+                " tidak ada dalam konfigurasi maupun di antara host yang ada; tidak ada jump host yang diatur"
+            }
+            Self::JumpNotSelectedPost => {
+                " tidak diimpor dan tidak ada host yang ada dengan nama itu; tidak ada jump host yang diatur"
+            }
+            Self::HopMissingPre => "Hop lompatan ",
+            Self::HopMissingPost => {
+                " tidak ditemukan atau tidak diimpor; hanya hop terakhir yang dipakai"
+            }
+            Self::ConflictPost => " sudah memiliki jump host lain; hanya hop terakhir yang dipakai",
+            Self::WiredPre => {
+                "Untuk merantai ProxyJump multi-hop, host ini sekarang terhubung via "
+            }
+            Self::WiredPost => "",
+            Self::JumpDisabled => "ProxyJump none; tidak ada jump host",
+            Self::JumpLoop => "Jump host membentuk loop; tidak ada jump host yang diatur",
+            Self::JumpTooDeepPre => "Rantai lompatan terlalu dalam (maksimal ",
+            Self::JumpTooDeepPost => " hop termasuk target); tidak ada jump host yang diatur",
+            Self::PortWord => "Port",
+            Self::BadPortPost => " bukan bilangan bulat dari 1 sampai 65535",
+            Self::HostNameWord => "HostName",
+            Self::BadAddressPost => " bukan alamat yang valid",
+            Self::MatchPre => "Blok Match di ",
+            Self::MatchMid => " (baris ",
+            Self::MatchPost => ") dilewati; kondisi Match tidak didukung",
+            Self::IncludeLoopPre => "Include berputar ke dirinya sendiri dan tidak diperluas: ",
+            Self::IncludeTooDeepPre => {
+                "Sarang Include terlalu dalam (maksimal 16 tingkat); tidak diperluas: "
+            }
+            Self::IncludeUnreadablePre => "Tidak dapat membaca berkas yang disertakan: ",
+            Self::FileTooLargePre => "Berkas terlalu besar; tidak dibaca: ",
+            Self::SummaryPre => "",
+            Self::SummaryMid => " host, ",
+            Self::SummaryPost => " dipilih",
+        }
+    }
 }
 
 /// 「共 N 台，已选 M 台」。
@@ -368,7 +447,7 @@ mod tests {
 
     /// 每条提示都有中英两个说法，而且英文里没有中文（i18n 检查之外再兜一道：拼句子的片段也要走表）。
     #[test]
-    fn every_message_has_both_languages_and_the_english_has_no_han() {
+    fn every_message_has_all_three_languages_and_the_english_has_no_han() {
         use SshImportMsg::*;
         for key in [
             Title,
@@ -427,6 +506,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
             assert!(
                 key.en()
                     .chars()

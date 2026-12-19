@@ -60,6 +60,21 @@ impl Msg for QuickSaveMsg {
             Self::SavedSuffix => "”",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Save => "Simpan ke pustaka host",
+            Self::SaveHint => {
+                "Menyimpannya sebagai host baru dulu, lalu terhubung dengannya; lain kali hubungkan dari daftar host."
+            }
+            Self::NameLabel => "Nama",
+            Self::NameEmpty => "Nama tidak boleh kosong",
+            Self::NoteSavePrefix => "Simpan ke pustaka host dan hubungkan ke ",
+            Self::NoteSaveSuffix => ".",
+            Self::SavedPrefix => "Host tersimpan “",
+            Self::SavedSuffix => "”",
+        }
+    }
 }
 
 /// 保存名称的默认值：主机地址（IPv6 不带方括号，`QuickTarget::host` 本来就是裸地址）。

@@ -181,6 +181,67 @@ impl Msg for IdentitiesMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::DbOpenFailed => {
+                "Tidak dapat membuka pustaka kredensial (apakah direktori data dapat ditulis?)"
+            }
+            Self::IdentityCountSuffix => " kredensial",
+            Self::ReadIdentitiesFailedPrefix => "Tidak dapat membaca kredensial: ",
+            Self::SavedPrefix => "Tersimpan ",
+            Self::ReadHostsCheckFailedPrefix => {
+                "Tidak dapat membaca host untuk memeriksa pemakaiannya: "
+            }
+            Self::DeletedPrefix => "Dihapus ",
+            Self::SelectIdentityFirst => "Pilih kredensial dalam daftar dulu",
+            Self::ClearAgainPrefix => {
+                "Klik \"Konfirmasi Bersihkan\" lagi untuk membersihkan rahasia tersimpan di \""
+            }
+            Self::ClearAgainSuffix => "\" (tidak dapat dibatalkan)",
+            Self::ClearedPrefix => "Rahasia tersimpan di \" dibersihkan",
+            Self::ClearedSuffix => "\"",
+            Self::DeleteAgainPrefix => "Klik \"Konfirmasi Hapus\" lagi untuk menghapus ",
+            Self::InUsePrefix => "",
+            Self::InUseNameStart => " host masih memakai \"",
+            Self::InUseListStart => "\": ",
+            Self::InUseSuffix => ". Ganti ke kredensial lain sebelum menghapus",
+            Self::ListSeparator => ", ",
+            Self::KindPassword => "Kata Sandi",
+            Self::KindKeyFile => "Berkas kunci",
+            Self::KindKeyInline => "Kunci inline",
+            Self::KindAgent => "Agen",
+            Self::SecretStoredSuffix => " · Rahasia tersimpan",
+            Self::NamePlaceholder => "Nama",
+            Self::KeyPathPlaceholder => "Path private key (diperlukan untuk berkas kunci)",
+            Self::SecretPlaceholder => "Kata sandi / passphrase (kosongkan untuk mempertahankan)",
+            Self::InlineNoReplace => {
+                "Private key inline tidak dapat diganti di sini (yang Anda ketik tidak disimpan); hanya nama yang dapat berubah. Untuk mengganti kunci, hapus kredensial ini dan impor lagi"
+            }
+            Self::InlineCannotClear => {
+                "Rahasia private key inline adalah kunci utuhnya; tidak dapat dibersihkan sendiri. Hapus kredensial untuk membuangnya"
+            }
+            Self::NoSecretStoredPrefix => "\"",
+            Self::NoSecretStoredSuffix => "\" tidak memiliki rahasia tersimpan",
+            Self::Title => "Pustaka Kredensial",
+            Self::New => "Baru",
+            Self::Save => "Simpan",
+            Self::Delete => "Hapus",
+            Self::ConfirmDelete => "Konfirmasi Hapus",
+            Self::NameLabel => "Nama",
+            Self::KindLabel => "Tipe",
+            Self::KeyPathLabel => "Private key",
+            Self::SecretLabel => "Rahasia",
+            Self::ConfirmClear => "Konfirmasi Bersihkan",
+            Self::ClearSecret => "Bersihkan Rahasia Tersimpan",
+            Self::InlineHint => {
+                "Private key inline hanya dapat diganti namanya; kotak rahasia tidak berpengaruh di sini. Untuk mengganti kunci, hapus dan impor lagi."
+            }
+            Self::SecretHint => {
+                "Rahasia dienkripsi dengan DPAPI dan hanya ditulis ke secret_blob; kosongkan untuk mempertahankan yang sekarang, atau klik \"Bersihkan Rahasia Tersimpan\" untuk menghapusnya."
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

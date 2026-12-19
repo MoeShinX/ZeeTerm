@@ -62,6 +62,16 @@ impl Msg for ChatBuiltinMsg {
             Self::NoToolsHint => "This model does not support tool calls; it can only chat",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::Reconnect => "Sambungkan Kembali",
+            Self::TopUp => "Isi Ulang",
+            Self::StartFailedPrefix => "Gagal memulai ZeePilot: ",
+            Self::NoToolsHint => "Model ini tidak mendukung panggilan tool; hanya dapat mengobrol",
+        }
+    }
 }
 
 /// 面板里内置助手的状态。

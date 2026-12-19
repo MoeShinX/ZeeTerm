@@ -52,6 +52,21 @@ impl Msg for PresetsMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::Custom => "Kustom",
+            Self::TaglineOpenAi => "API OpenAI Resmi",
+            Self::TaglineAnthropic => "API Claude Resmi (Messages)",
+            Self::TaglineDeepSeek => "API DeepSeek Resmi",
+            Self::TaglineOpenRouter => "Model banyak penyedia dengan satu kunci",
+            Self::TaglineOllama => "Model yang berjalan lokal; tidak perlu kunci",
+            Self::TaglineCustom => "API kompatibel OpenAI atau Anthropic dengan URL Anda sendiri",
+            Self::TaglineTokenwayFallback => {
+                "Otorisasi sekali klik di browser; tidak ada kunci untuk disalin"
+            }
+        }
+    }
 }
 
 /// 非 Tokenway 的预设：预填表单用。
@@ -250,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn every_preset_message_has_both_languages() {
+    fn every_preset_message_has_all_three_languages() {
         use crate::i18n::Msg as _;
         for key in [
             PresetsMsg::Custom,
@@ -264,6 +279,7 @@ mod tests {
         ] {
             assert!(!key.zh().is_empty(), "{key:?} 缺中文");
             assert!(!key.en().is_empty(), "{key:?} 缺英文");
+            assert!(!key.id().is_empty(), "{key:?} 缺印尼文");
         }
     }
 }

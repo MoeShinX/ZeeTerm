@@ -114,6 +114,36 @@ impl Msg for TokenwayMsg {
             Self::RuntimeUnavailable => "the background runtime did not start",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::UrlNotAllowedPrefix => "Alamat ini tidak ada dalam daftar izin (",
+            Self::UrlNotAllowedSuffix => ")",
+            Self::NoTopupUrl => "Manifest tidak memiliki URL isi ulang",
+            Self::NoRegisterUrl => "Manifest tidak memiliki URL pendaftaran",
+            Self::NoOneClickAuth => "Preset ini tidak mendukung otorisasi sekali klik",
+            Self::OpenSettingsDbFailedPrefix => "Gagal membuka database pengaturan: ",
+            // 标题栏里和「重新连接」按钮、上下文指示器挤在一行，英文要短。
+            Self::AuthorizationInvalidLabel => "Auth tidak valid",
+            Self::AuthorizationInvalidDetail => {
+                "Otorisasi Tokenway tidak lagi valid (kata sandi mungkin diubah atau otorisasi dinonaktifkan di situs web). Sambungkan kembali."
+            }
+            Self::BalanceNeedsTopup => "Perlu isi ulang",
+            Self::BalancePrefix => "Saldo ",
+            Self::BalanceDetail => {
+                "Dapat dipakai di ZeeTerm: {usable}; saldo akun: {total} (di antaranya berbayar: {paid})"
+            }
+            Self::BalanceLimitDetail => {
+                "; batas otorisasi perangkat ini: {limit}, terpakai: {used}"
+            }
+            Self::BalanceTopupNote => {
+                ". ZeePilot hanya dapat memakai saldo berbayar; kredit bonus dapat dicoba di web dan klien lain"
+            }
+            Self::NotAuthorizedToken => "Endpoint ini bukan token Tokenway hasil otorisasi browser",
+            Self::NoStatusUrl => "Manifest tidak memiliki URL saldo",
+            Self::RuntimeUnavailable => "runtime latar belakang tidak dimulai",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

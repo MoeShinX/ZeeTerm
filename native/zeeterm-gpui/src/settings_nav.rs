@@ -379,6 +379,38 @@ impl Msg for ShortcutMsg {
             Self::CommandPalette => "Open Command Palette (also Ctrl+K outside terminals)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NewTab => "Tab baru",
+            Self::ClosePane => "Tutup panel saat ini (menutup seluruh tab bila ini yang terakhir)",
+            Self::SplitRight => "Pisahkan kiri/kanan (pakai ulang koneksi)",
+            Self::SplitDown => "Pisahkan atas/bawah",
+            Self::SwitchTabs => "Beralih tab",
+            Self::OpenSettings => "Buka / tutup Pengaturan & Kelola",
+            Self::ReconnectPane => "Sambungkan kembali panel yang terputus",
+            Self::ToggleBroadcast => "Alihkan broadcast input",
+            Self::ToggleAiPanel => "Alihkan panel AI",
+            Self::ToggleFilePanel => "Alihkan panel berkas (SFTP) (host SSH saja)",
+            Self::SendBreak => "Kirim Break (tab serial; juga di menu klik kanan tab)",
+            Self::FontZoom => "Perbesar / perkecil / reset ukuran font terminal",
+            Self::CopyPaste if cfg!(target_os = "macos") => {
+                "Salin bila ada pilihan; tempel (juga Shift+Insert)"
+            }
+            Self::CopyPaste => "Salin bila ada pilihan; tempel (juga Ctrl+Shift+V, Shift+Insert)",
+            Self::ScrollPages => {
+                "Telusuri terminal (Shift+Home / End untuk melompat ke atas / bawah)"
+            }
+            Self::CloseSettings => "Tutup Pengaturan & Kelola dan kembali ke halaman sebelumnya",
+            Self::LockApp => {
+                "Kunci ZeeTerm (aktifkan dan atur kata sandi di Pengaturan → Keamanan & Kunci dulu)"
+            }
+            Self::CommandPalette if cfg!(target_os = "macos") => {
+                "Buka Palet Perintah (juga Cmd+K di luar terminal)"
+            }
+            Self::CommandPalette => "Buka Palet Perintah (juga Ctrl+K di luar terminal)",
+        }
+    }
 }
 
 /// 快捷键行在界面上直接当文字用（`main_window::settings_page` 里 `.child(shortcut.what)`）：

@@ -101,6 +101,32 @@ impl crate::i18n::Msg for RemoteMsg {
             Self::ByteSuffix => "bytes",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::OpenFailedPrefix => "Tidak dapat membuka: ",
+            Self::OpenFailedMid => " (",
+            Self::OpenFailedClose => ")",
+            Self::NotRegular => "Ini bukan berkas biasa dan tidak dapat diubah",
+            Self::ReadFailedPrefix => "Baca gagal: ",
+            Self::ChannelFailedPrefix => "Tidak dapat membuka kanal SFTP: ",
+            Self::TooLargePrefix => "Konten terlalu besar (",
+            Self::TooLargeMid => ", batas ",
+            Self::TooLargeSuffix => "); penyimpanan ditolak",
+            Self::SaveFailedPrefix => "Simpan gagal: ",
+            Self::ReadRemoteFailedPrefix => {
+                "Simpan gagal: tidak dapat membaca konten remote saat ini: "
+            }
+            Self::ExistsSuffix => " sudah ada — pilih nama lain",
+            Self::SaveAsFailedPrefix => "Simpan sebagai gagal: ",
+            Self::SaveAsExists => "Target sudah ada; Simpan sebagai tidak menimpa",
+            Self::SaveAsEmpty => "Path simpan-sebagai tidak boleh kosong",
+            Self::SaveAsNoExclusive => {
+                "Simpan sebagai gagal: server tidak dapat membuat berkas secara eksklusif, jadi berkas senama yang ada dapat tertimpa; dibatalkan"
+            }
+            Self::ByteSuffix => "byte",
+        }
+    }
 }
 
 /// 外部修改轮询间隔：只发一次 `stat`，不读内容；2 秒一次够用，也不会压服务器。

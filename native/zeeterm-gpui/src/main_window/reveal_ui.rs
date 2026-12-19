@@ -406,6 +406,27 @@ impl Msg for RevealMsg {
             Self::Verifying => "Verifying…",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::ViewSavedPassword => "lihat kata sandi tersimpan",
+            Self::CopySavedPassword => "salin kata sandi tersimpan",
+            Self::CopyConnectionInfo => "salin info koneksi (termasuk kata sandi tersimpan)",
+            Self::AskTitle => "Verifikasi Kata Sandi Layar Kunci",
+            Self::DescriptionMid => {
+                " memerlukan kata sandi layar kunci Anda dulu. Setelah itu Anda tidak akan ditanya lagi untuk "
+            }
+            Self::DescriptionTail => ".",
+            Self::MinutesSuffix => " menit",
+            Self::EnterPassword => "Masukkan kata sandi layar kunci Anda",
+            Self::WrongPassword => "Kata sandi salah",
+            Self::WrongPasswordPrefix => "Kata sandi salah. ",
+            Self::PasswordLabel => "Kata sandi layar kunci",
+            Self::Cancel => "Batal",
+            Self::Verify => "Verifikasi",
+            Self::Verifying => "Memverifikasi…",
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

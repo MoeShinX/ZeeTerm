@@ -116,6 +116,14 @@ impl crate::i18n::Msg for PrivacyMsg {
             Self::UserHomePath => "User home directory path",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PublicIp => "Alamat IP publik",
+            Self::LoginBanner => "Banner masuk (Last login)",
+            Self::UserHomePath => "Path direktori home pengguna",
+        }
+    }
 }
 
 #[cfg(test)]

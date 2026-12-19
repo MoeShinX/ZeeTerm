@@ -67,6 +67,22 @@ impl Msg for SuggestMsg {
             Self::ExitSelect => "Exit",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Saran",
+            Self::SourceHistory => "Riwayat",
+            Self::SourceQuick => "Perintah cepat",
+            Self::Fill => "Isi",
+            Self::FillTip => "Hanya mengisi sisa perintah; tidak dijalankan",
+            Self::SelectButton => "Pilih",
+            Self::SelectTip => {
+                "Pilih saran: tombol panah untuk memilih, Tab atau Enter untuk mengisi"
+            }
+            Self::SelectHint => "↑↓ pilih · Tab / Enter isi · Esc tutup",
+            Self::ExitSelect => "Keluar",
+        }
+    }
 }
 
 /// 浮层里的一行（纯数据，测试用它断言"画什么"）。

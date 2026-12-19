@@ -608,6 +608,222 @@ impl Msg for SettingsMsg {
             Self::ShortcutsFixed => "Shortcuts cannot be customized yet.",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NavBackTooltip => "Kembali ke Aplikasi (Esc)",
+            Self::NavBack => "Kembali ke Aplikasi",
+            Self::NavGroupManage => "Sumber Daya",
+            Self::NavGroupPreferences => "Pengaturan",
+            Self::PageGeneral => "Bahasa, perilaku startup dan keluar, pembaruan, dan lokasi data.",
+            Self::PageAppearance => "Tema dan skin, warna terminal, dan tampilan pohon host.",
+            Self::PageTerminal => {
+                "Font & tampilan, kursor, input & clipboard, penyorotan kata kunci, dan log sesi."
+            }
+            Self::PageConnection => {
+                "Proksi untuk menghubungkan ke server dan akses jaringan aplikasi sendiri, pemeliharaan koneksi, dan monitoring server."
+            }
+            Self::PageSftp => {
+                "Panel berkas, konkurensi transfer, pelestarian atribut, dan opsi penjelajahan berkas."
+            }
+            Self::PageAi => "Endpoint, tool eksternal, dan izin eksekusi untuk asisten AI.",
+            Self::PageLock => {
+                "Kunci aplikasi dan auto-lock; kata sandi hanya disimpan di komputer ini."
+            }
+            Self::PageSync => {
+                "Sinkronisasi konfigurasi, cadangan lokal dan cloud, serta impor, ekspor, dan pemulihan."
+            }
+            Self::PageShortcuts => "Pintasan yang tersedia saat ini, dikelompokkan per fitur.",
+            Self::PageAbout => "Versi, pembaruan, berkas known-hosts, dan lisensi open-source.",
+            Self::FilterAllKinds => "Semua Tipe",
+            Self::FilterAllHosts => "Semua Host",
+            Self::HostTree => "Pohon Host",
+            Self::HostTreeFlatTitle => {
+                "Sembunyikan folder “Tanpa Grup” di pohon host; host tanpa grup di bawah"
+            }
+            Self::HostTreeFlatDescription => {
+                "Bila aktif, host tanpa grup terdaftar di bawah semua grup, dipisahkan garis."
+            }
+            Self::HostInfoPanelTitle => "Tampilkan panel detail host di bilah sisi",
+            Self::HostInfoPanelDescription => {
+                "Bila host dipilih, tampilkan nama, host, pengguna, protokol, dan portnya di bawah bilah sisi. Mati secara default."
+            }
+            Self::HostTreeGuidesTitle => "Tampilkan garis panduan di pohon host",
+            Self::HostTreeGuidesDescription => {
+                "Gambar garis putus vertikal pendek di kiri tiap tingkat sarang dan garis horizontal ke anaknya, agar keanggotaan grup terlihat. Hanya memengaruhi komputer ini."
+            }
+            Self::LanguageGroup => "Bahasa",
+            Self::StartupExit => "Startup & Keluar",
+            Self::CloseMainTitle => "Saat menutup jendela utama",
+            Self::CloseMainDescription => {
+                "Meminimalkan ke tray menjaga sesi, penerusan port, dan perintah AI tetap berjalan; pilih “Keluar” dari menu ikon tray untuk keluar sungguhan. Meminimalkan tetap pergi ke taskbar."
+            }
+            Self::CloseToTray => "Minimalkan ke Tray",
+            Self::QuitApp => "Keluar Aplikasi",
+            Self::CloseFileTitle => "Saat menutup jendela berkas",
+            Self::CloseFileDescription => {
+                "Putuskan dan tutup: semua koneksi SFTP di jendela diputuskan (Anda ditanya dulu bila transfer berjalan). Gabung ke jendela utama: tab kembali ke jendela utama apa adanya; koneksi dan transfer tidak terganggu. × pada tab individual selalu memutuskan."
+            }
+            Self::FileWindowDisconnect => "Putuskan dan Tutup",
+            Self::FileWindowMerge => "Gabung ke Jendela Utama",
+            Self::StartHiddenTitle => "Sembunyikan ke tray saat startup",
+            Self::StartHiddenDescription => {
+                "Jangan tampilkan jendela utama pada peluncuran berikutnya; buka dari ikon tray"
+            }
+            Self::CloseMainNoTray if cfg!(target_os = "macos") => {
+                "Versi macOS belum memiliki ikon menu bar, jadi menutup jendela utama keluar dari aplikasi."
+            }
+            Self::CloseMainNoTray => {
+                "Tidak ada tray sistem yang terdeteksi, jadi menutup jendela utama keluar dari aplikasi. Di GNOME, aktifkan ekstensi AppIndicator dulu; pengaturan ini kembali bila tray muncul."
+            }
+            Self::StartHiddenNoTray => {
+                "Tidak ada tray sistem yang terdeteksi, jadi jendela utama tidak disembunyikan saat startup"
+            }
+            Self::UpdatesGroup => "Pembaruan",
+            Self::UpdateCheckTitle => "Periksa Pembaruan",
+            Self::DataLocation => "Lokasi Data",
+            Self::SessionLog => "Log Sesi",
+            Self::SessionLogDescription => {
+                "Simpan tampilan tiap sesi terminal ke berkas teks biasa (dengan warna dan kontrol kursor terhapus); berlaku untuk sesi yang dibuka setelahnya. Log berisi semua yang ditampilkan di terminal, mungkin termasuk info sensitif, dan tetap di komputer ini."
+            }
+            Self::SessionLogEnabledTitle => "Rekam log sesi",
+            Self::SessionLogEnabledDescription => "Mati secara default.",
+            Self::SessionLogDir => "Direktori log",
+            Self::SessionLogRestoreDefault => "Pulihkan Default",
+            Self::SessionLogChoose => "Pilih…",
+            Self::SessionLogOpenDir => "Buka Folder",
+            Self::SessionLogProblems => "Catat masalah",
+            Self::SessionLogExitNotePrefix => "Saat keluar terakhir: ",
+            Self::SessionLogChooseDialog => "Pilih Direktori Log Sesi",
+            Self::SessionLogCreateDirFailed => "Tidak dapat membuat direktori: ",
+            #[cfg(windows)]
+            Self::SessionLogOpenExplorerFailed => "Tidak dapat membuka File Explorer: ",
+            Self::ProxyLabelOpen => " (",
+            Self::ProxyLabelClose => ")",
+            Self::NoDefaultProxy => "Tidak ada proksi default",
+            Self::NoProxiesHint => {
+                "Belum ada proksi. Klik “Proksi Baru / Kelola” di bawah untuk menambah."
+            }
+            Self::ManageProxies => "Proksi Baru / Kelola",
+            Self::AppProxySshDefault => "Pakai proksi default SSH",
+            Self::AppProxySystem => "Ikuti proksi sistem",
+            Self::AppProxyDirect => "Tanpa proksi",
+            Self::SshDefaultGroup => "Koneksi Default SSH",
+            Self::SshDefaultGroupDescription => {
+                "Proksi yang dipakai secara default saat menghubungkan ke server (SSH); proksi untuk akses jaringan aplikasi sendiri diatur di “Jaringan Aplikasi” di bawah."
+            }
+            Self::SshDefaultProxy => "Proksi SSH default",
+            Self::SshDefaultProxyDescription => {
+                "Berlaku untuk koneksi SSH saja: host yang diatur “ikuti proksi default” dan koneksi cepat memakai ini."
+            }
+            Self::AppNetworkGroup => "Jaringan Aplikasi",
+            Self::AppNetworkGroupDescription => {
+                "Proksi yang dipakai aplikasi untuk akses jaringannya sendiri (pembaruan, sinkronisasi, AI, dan sebagainya); tidak memengaruhi proksi untuk terhubung ke server di atas."
+            }
+            Self::AppNetwork => "Proksi untuk akses jaringan aplikasi",
+            Self::AppNetworkDescription => {
+                "Pemeriksaan dan unduhan pembaruan, sinkronisasi konfigurasi, dan unduhan opencode lewat sini, terpisah dari proksi SSH."
+            }
+            Self::KeepConnection => "Pemeliharaan Koneksi",
+            Self::PoolIdleTitle => "Putuskan idle",
+            Self::PoolIdleDescription => {
+                "Berapa lama koneksi idle dipertahankan setelah terminal, SFTP, dan penerusan port berhenti memakainya; 0 = putuskan segera. Perubahan juga berlaku untuk koneksi yang sudah idle, dan timer mulai lagi saat perubahan."
+            }
+            Self::KeepaliveTitle => "Interval keep-alive",
+            Self::KeepaliveDescription => {
+                "Seberapa sering mengirim probe keepalive untuk mendeteksi koneksi putus; 0 = mati. Berlaku untuk koneksi yang dibuat setelah perubahan."
+            }
+            Self::ServerStats => "Monitoring Server",
+            Self::ServerStatsShowTitle => "Tampilkan bilah status server",
+            Self::ServerStatsShowDescription => {
+                "Setelah terhubung, tampilkan CPU / memori / disk / kecepatan jaringan di bawah terminal."
+            }
+            Self::ServerStatsRefreshTitle => "Interval muat ulang bilah status",
+            Self::ServerStatsRefreshDescription => {
+                "Seberapa sering sampling status server; tidak berpengaruh bila bilah status mati."
+            }
+            Self::SystemProxyPrefix => "Proksi sistem: ",
+            Self::SystemProxyPac => {
+                "Sistem memakai skrip konfigurasi otomatis (PAC), yang belum didukung; diperlakukan sebagai koneksi langsung"
+            }
+            Self::SystemProxyNone => {
+                "Tidak ada proksi sistem yang diatur; diperlakukan sebagai koneksi langsung"
+            }
+            Self::Transfers => "Perilaku Transfer",
+            Self::FileBrowsing => "Penjelajahan Berkas",
+            Self::TransfersDescription => {
+                "Pengaturan transfer berlaku untuk tab SFTP yang dibuka setelahnya (transfer berjalan tidak terpengaruh)."
+            }
+            Self::SftpConcurrencyTitle => "Transfer berkas bersamaan",
+            Self::SftpConcurrencyDescription => "1–8, default 5",
+            Self::SftpConcurrencySuffix => " berkas",
+            Self::PreserveMtimeTitle => "Pertahankan waktu ubah",
+            Self::PreserveMtimeDescription => {
+                "Setelah transfer, atur waktu ubah berkas tujuan mengikuti sumbernya (setstat di remote; waktu berkas di lokal)."
+            }
+            Self::PreservePermissionsTitle => "Pertahankan izin",
+            Self::PreservePermissionsDescription => {
+                "Di remote, atur bit izin sumber; di lokal hanya bit read-only yang bermakna."
+            }
+            Self::FilePanelGroup => "Panel Berkas",
+            Self::FilePanelDescription if cfg!(target_os = "macos") => {
+                "Tampilan berkas yang dibuka tombol Berkas dan Cmd+Shift+F; berlaku untuk tampilan yang dibuka setelahnya."
+            }
+            Self::FilePanelDescription => {
+                "Tampilan berkas yang dibuka tombol Berkas dan Ctrl+Shift+F; berlaku untuk tampilan yang dibuka setelahnya."
+            }
+            Self::OpenInTitle => "Buka di",
+            Self::OpenInDescription => {
+                "Dengan tab atau jendela, menekannya lagi saat host ini sudah memiliki tampilan berkas akan beralih ke sana, bukan membuka yang lain."
+            }
+            Self::OpenInDock => "Di samping terminal",
+            Self::OpenInTab => "Tab baru",
+            Self::OpenInWindow => "Jendela terpisah",
+            Self::DockSideTitle => "Posisi dock",
+            Self::DockSideDescription => {
+                "Berlaku bila Buka di adalah Di samping terminal: panel berkas di kanan terminal (dua panel) atau di bilah sisi kiri (satu panel remote dengan daftar transfer di bawah)."
+            }
+            Self::DockSideRight => "Kanan (dua panel)",
+            Self::DockSideSidebar => "Bilah sisi kiri (satu panel)",
+            Self::ShowLocalTitle => "Tampilkan panel lokal",
+            Self::ShowLocalDescription => {
+                "Apakah tampilan berkas yang baru dibuka juga menampilkan folder di komputer ini; tombol Lokal di atas tampilan hanya memengaruhi tampilan itu."
+            }
+            Self::LayoutTitle => "Tata letak panel",
+            Self::LayoutDescription => {
+                "Otomatis: berdampingan bila tampilan cukup lebar, selainnya bertumpuk (remote di atas, lokal di bawah)."
+            }
+            Self::LayoutAuto => "Otomatis",
+            Self::LayoutSide => "Berdampingan",
+            Self::LayoutStacked => "Bertumpuk",
+            Self::LocalDirTitle => "Folder lokal default",
+            Self::LocalDirDescription => {
+                "Di mana panel lokal memulai di tampilan berkas yang baru dibuka. “Terakhir dipakai” diingat per host."
+            }
+            Self::LocalDirDownloads => "Folder unduhan",
+            Self::LocalDirLast => "Terakhir dipakai",
+            Self::LocalDirCustom => "Kustom",
+            Self::CustomDirTitle => "Folder kustom",
+            Self::CustomDirUnset => {
+                "Belum ada folder yang dipilih; folder Unduhan dipakai untuk saat ini"
+            }
+            Self::CustomDirChoose => "Pilih…",
+            Self::CustomDirDialog => "Pilih folder lokal default",
+            Self::FollowCwdTitle => "Ikuti direktori terminal secara default",
+            Self::FollowCwdDescription => {
+                "Panel berkas berdampingan mulai dengan Ikuti direktori terminal tercentang; mengubahnya di panel hanya memengaruhi panel itu."
+            }
+            Self::ShowHiddenTitle => "Tampilkan berkas tersembunyi secara default",
+            Self::ShowHiddenDescription => {
+                "Keadaan awal kedua panel; berkas tersembunyi ditentukan per direktori dari atribut sistem (di remote, dari titik di awal nama)."
+            }
+            Self::ShortcutsTabsWindows => "Tab & Jendela",
+            Self::ShortcutsTerminalSplits => "Terminal & Split",
+            Self::ShortcutsEditing => "Tampilan & Tindakan Terminal",
+            Self::ShortcutsPanels => "Panel",
+            Self::ShortcutsFixed => "Pintasan belum dapat dikustomisasi.",
+        }
+    }
 }
 
 /// 页面右侧最上面：大标题（可带灰色的数量）+ 靠右的一排按钮，下面可以有一句说明；宽度和下面的内容对齐。
@@ -1585,8 +1801,8 @@ impl MainWindow {
         blocks
     }
 
-    /// 界面语言（常规页）：跟随系统 / 简体中文 / English。切换即时生效；已缓存文案的面（系统托盘菜单）
-    /// 要重启程序才会换，所以下面直接写明这一点，不让它悄悄半中半英。
+    /// 界面语言（常规页）：跟随系统 / 简体中文 / English / Bahasa Indonesia。切换即时生效；
+    /// 已缓存文案的面（系统托盘菜单）要重启程序才会换，所以下面直接写明这一点，不让它悄悄半中半英。
     fn language_card(&self, tokens: &Tokens, cx: &mut Context<Self>) -> ::gpui::AnyElement {
         use crate::i18n::{Key, LangPref, pref_label, t};
         let current = LangPref::parse(&self.workspace.read(cx).settings().language);
@@ -1606,12 +1822,14 @@ impl MainWindow {
                         Choice::new(pref_label(LangPref::System), current == LangPref::System),
                         Choice::new(pref_label(LangPref::Zh), current == LangPref::Zh),
                         Choice::new(pref_label(LangPref::En), current == LangPref::En),
+                        Choice::new(pref_label(LangPref::Id), current == LangPref::Id),
                     ],
                     move |index, _window, cx| {
                         let pref = match index {
                             0 => LangPref::System,
                             1 => LangPref::Zh,
-                            _ => LangPref::En,
+                            2 => LangPref::En,
+                            _ => LangPref::Id,
                         };
                         entity.update(cx, |this, cx| {
                             let ws = this.workspace.clone();

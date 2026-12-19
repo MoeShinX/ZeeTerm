@@ -82,6 +82,14 @@ impl crate::i18n::Msg for BracketedMsg {
             Self::Off => "Off",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatis",
+            Self::On => "Aktif",
+            Self::Off => "Nonaktif",
+        }
+    }
 }
 
 impl BracketedPaste {
@@ -585,47 +593,75 @@ fn exit_without_data_dir() -> ! {
     std::process::exit(1);
 }
 
-/// 免安装版建不出程序旁边的数据目录。同样按系统语言二选一（设置还没读）。
+/// 免安装版建不出程序旁边的数据目录。同样按系统语言三选一（设置还没读）。
 #[cfg(windows)]
 fn portable_data_dir_message(dir: &Path, err: &std::io::Error) -> String {
-    if zeeterm_platform_windows::locale::system_is_chinese() {
-        format!(
-            "免安装版需要能在程序所在的文件夹里保存数据，但 {} 建不出来：{err}\n\n请把 ZeeTerm 解压到可以写入的位置（比如桌面或 D 盘的文件夹），不要放在 Program Files 或只读的光盘、U 盘里。", // i18n-allow: 设置还没读、按系统语言二选一，启动前的致命提示
+    use zeeterm_platform_windows::locale::SystemLanguage;
+    match zeeterm_platform_windows::locale::system_language() {
+        SystemLanguage::Zh => format!(
+            "免安装版需要能在程序所在的文件夹里保存数据，但 {} 建不出来：{err}\n\n请把 ZeeTerm 解压到可以写入的位置（比如桌面或 D 盘的文件夹），不要放在 Program Files 或只读的光盘、U 盘里。", // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
             dir.display()
-        )
-    } else {
-        format!(
+        ),
+        SystemLanguage::Id => format!(
+            "Versi portabel perlu menyimpan datanya di folder tempat program dijalankan, tetapi {} tidak dapat dibuat: {err}\n\nEkstrak ZeeTerm ke lokasi yang dapat ditulis (misalnya desktop atau folder di drive lain), bukan ke Program Files atau disc/USB yang read-only.",
+            dir.display()
+        ),
+        SystemLanguage::En => format!(
             "The portable version needs to keep its data in the folder it runs from, but {} could not be created: {err}\n\nExtract ZeeTerm to a location you can write to (for example the desktop or a folder on another drive), not to Program Files or a read-only disc or USB drive.",
             dir.display()
-        )
+        ),
     }
 }
 
 /// 这时设置还没读，界面语言按系统语言挑：中文系统中文，其他英文。
 #[cfg(windows)]
 fn no_data_dir_message() -> &'static str {
-    if zeeterm_platform_windows::locale::system_is_chinese() {
-        "ZeeTerm 找不到保存数据的位置（%APPDATA% 和系统的「应用数据」文件夹都不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从开始菜单或桌面快捷方式正常启动；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。" // i18n-allow: 设置还没读、按系统语言二选一，启动前的致命提示
-    } else {
-        "ZeeTerm cannot find a place to keep its data (neither %APPDATA% nor the system Application Data folder is available). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nStart it normally from the Start menu or a desktop shortcut, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+    use zeeterm_platform_windows::locale::SystemLanguage;
+    match zeeterm_platform_windows::locale::system_language() {
+        SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+            "ZeeTerm 找不到保存数据的位置（%APPDATA% 和系统的「应用数据」文件夹都不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从开始菜单或桌面快捷方式正常启动；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
+        }
+        SystemLanguage::Id => {
+            "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (%APPDATA% maupun folder Application Data sistem tidak tersedia). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nMulai secara normal dari menu Start atau pintasan desktop, atau atur variabel lingkungan ZEETERM_DATA_DIR untuk memilih lokasi."
+        }
+        SystemLanguage::En => {
+            "ZeeTerm cannot find a place to keep its data (neither %APPDATA% nor the system Application Data folder is available). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nStart it normally from the Start menu or a desktop shortcut, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn no_data_dir_message() -> &'static str {
-    if zeeterm_platform_windows::locale::system_is_chinese() {
-        "ZeeTerm 找不到保存数据的位置（找不到当前用户的家目录，~/Library/Application Support 不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请确认当前用户的家目录可用；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。" // i18n-allow: 设置还没读、按系统语言二选一，启动前的致命提示
-    } else {
-        "ZeeTerm cannot find a place to keep its data (the home folder of the current user cannot be found, so ~/Library/Application Support is unavailable). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nCheck that your home folder is available, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+    use zeeterm_platform_windows::locale::SystemLanguage;
+    match zeeterm_platform_windows::locale::system_language() {
+        SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+            "ZeeTerm 找不到保存数据的位置（找不到当前用户的家目录，~/Library/Application Support 不可用），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请确认当前用户的家目录可用；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
+        }
+        SystemLanguage::Id => {
+            "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (folder home pengguna saat ini tidak ditemukan, sehingga ~/Library/Application Support tidak tersedia). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nPastikan folder home Anda tersedia, atau atur variabel ZEETERM_DATA_DIR untuk memilih lokasi."
+        }
+        SystemLanguage::En => {
+            "ZeeTerm cannot find a place to keep its data (the home folder of the current user cannot be found, so ~/Library/Application Support is unavailable). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nCheck that your home folder is available, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+        }
     }
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn no_data_dir_message() -> &'static str {
-    if zeeterm_platform_windows::locale::system_is_chinese() {
-        "ZeeTerm 找不到保存数据的位置（XDG_DATA_HOME 没有设置，也找不到当前用户的家目录），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从应用菜单正常启动，或检查 HOME 环境变量；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。" // i18n-allow: 设置还没读、按系统语言二选一，启动前的致命提示
-    } else {
-        "ZeeTerm cannot find a place to keep its data (XDG_DATA_HOME is not set and the home directory of the current user cannot be found). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nStart it from the application menu, check the HOME environment variable, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+    use zeeterm_platform_windows::locale::SystemLanguage;
+    match zeeterm_platform_windows::locale::system_language() {
+        SystemLanguage::Zh => {
+            // i18n-allow: 设置还没读、按系统语言三选一，启动前的致命提示
+            "ZeeTerm 找不到保存数据的位置（XDG_DATA_HOME 没有设置，也找不到当前用户的家目录），为避免把凭据和主机写进会被清理的临时目录，程序已退出。\n\n请从应用菜单正常启动，或检查 HOME 环境变量；如果需要指定位置，可以设置环境变量 ZEETERM_DATA_DIR。"
+        }
+        SystemLanguage::Id => {
+            "ZeeTerm tidak dapat menemukan tempat untuk menyimpan datanya (XDG_DATA_HOME tidak diatur dan folder home pengguna saat ini tidak ditemukan). Agar kredensial dan host tidak tersimpan di folder sementara yang dapat dibersihkan, ZeeTerm telah keluar.\n\nMulai dari menu aplikasi, periksa variabel HOME, atau atur variabel ZEETERM_DATA_DIR untuk memilih lokasi."
+        }
+        SystemLanguage::En => {
+            "ZeeTerm cannot find a place to keep its data (XDG_DATA_HOME is not set and the home directory of the current user cannot be found). To avoid putting credentials and hosts in a temporary folder that may be cleaned up, ZeeTerm has exited.\n\nStart it from the application menu, check the HOME environment variable, or set the ZEETERM_DATA_DIR environment variable to choose a location."
+        }
     }
 }
 
@@ -1126,15 +1162,22 @@ mod tests {
         assert_eq!(old.language_pref(), crate::i18n::LangPref::System);
         let chosen: UiSettings = serde_json::from_str(r#"{"language":"zh"}"#).expect("选过中文");
         assert_eq!(chosen.language_pref(), crate::i18n::LangPref::Zh);
-        // 非中文系统一律英文。
+        // 其他系统一律英文，印尼文系统用印尼文。
         assert_eq!(
-            crate::i18n::LangPref::System.resolve(false),
+            crate::i18n::LangPref::System.resolve(crate::i18n::SystemLang::En),
             crate::i18n::Lang::En
         );
         assert_eq!(
-            crate::i18n::LangPref::System.resolve(true),
+            crate::i18n::LangPref::System.resolve(crate::i18n::SystemLang::Zh),
             crate::i18n::Lang::Zh
         );
+        assert_eq!(
+            crate::i18n::LangPref::System.resolve(crate::i18n::SystemLang::Id),
+            crate::i18n::Lang::Id
+        );
+        let chosen_id: UiSettings =
+            serde_json::from_str(r#"{"language":"id"}"#).expect("选过印尼文");
+        assert_eq!(chosen_id.language_pref(), crate::i18n::LangPref::Id);
     }
 
     #[test]

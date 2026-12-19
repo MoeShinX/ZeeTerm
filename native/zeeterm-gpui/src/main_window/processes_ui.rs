@@ -344,6 +344,124 @@ impl Msg for ProcessMsg {
             Self::CopyPid => "Copy PID",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::EffectTerm => {
+                "Ini mengakhiri proses ini di server: mengirim SIGTERM dan meminta proses keluar sendiri (proses mungkin mengabaikannya)."
+            }
+            Self::EffectKill => {
+                "Ini memaksa akhiri proses ini di server: mengirim SIGKILL, langsung menghentikannya tanpa kesempatan menyimpan data atau bersih-bersih."
+            }
+            Self::RiskInit => {
+                "Ini PID 1 (proses init sistem); mengakhirinya dapat membuat server crash atau reboot."
+            }
+            Self::RiskSshSession => {
+                "Proses ini membawa koneksi SSH Anda saat ini; mengakhirinya memutuskan koneksi saat ini (dan mungkin juga menghentikan sshd menerima login baru)."
+            }
+            Self::ZombieParentPrefix => " (tangani proses induknya, PID ",
+            Self::ZombieParentSuffix => ")",
+            Self::ZombieWarningPrefix => {
+                "Ini proses zombie (sudah keluar, hanya menunggu induknya menuai); mengakhirinya lagi tidak berpengaruh"
+            }
+            Self::ZombieWarningSuffix => ".",
+            Self::NowYouArePrefix => "Anda sekarang ",
+            Self::NowNotRoot => "Anda bukan root",
+            Self::OtherOwnerPrefix => "Proses ini milik ",
+            Self::Comma => ", ",
+            Self::OtherOwnerSuffix => {
+                ", jadi Anda mungkin tidak punya izin mengakhirinya (sudo tidak pernah dipakai otomatis)."
+            }
+            Self::EndProcess => "Akhiri Proses",
+            Self::ForceEndTitle => "Paksa Akhiri Proses",
+            Self::ForceEndConfirm => "Paksa Akhiri",
+            Self::WhoPrefix => "PID ",
+            Self::WhoUserPrefix => " · pengguna ",
+            Self::NoCommand => "(tidak ada baris perintah)",
+            Self::Cancel => "Batal",
+            Self::Ending => "Mengakhiri…",
+            Self::SentPrefix => "PID ",
+            Self::SentMiddle => ": mengirim SIG",
+            Self::SentSuffix => ", mengonfirmasi hasil…",
+            Self::KilledPrefix => "Berakhir: PID ",
+            Self::KilledMiddle => " (",
+            Self::KilledSuffix => ").",
+            Self::ZombieVerdictPrefix => "PID ",
+            Self::ZombieVerdictMiddle => {
+                " telah keluar dan sekarang menjadi zombie; menunggu induknya menuainya"
+            }
+            Self::ZombieVerdictSuffix => ".",
+            Self::TermStillPrefix => "SIGTERM terkirim, tetapi PID ",
+            Self::TermStillSuffix => {
+                " masih berjalan (mungkin mengabaikan sinyal atau masih keluar). Muat ulang nanti, atau pakai “Paksa Akhiri”."
+            }
+            Self::KillStillPrefix => "SIGKILL terkirim, tetapi PID ",
+            Self::KillStillMiddle => " masih berjalan (mungkin macet di kernel, status ",
+            Self::KillStillSuffix => ").",
+            Self::ReportSimple => {
+                "ps server ini terbatas: tanpa pemakaian CPU / memori, hanya daftar proses."
+            }
+            Self::ReportNoCpu => {
+                "ps server ini tidak menyediakan pemakaian CPU, jadi kolom CPU menampilkan “—”."
+            }
+            Self::ProcCpu => "CPU",
+            Self::ProcMem => "Memori",
+            Self::User => "Pengguna",
+            Self::CpuPercent => "CPU%",
+            Self::MemPercent => "Memori%",
+            Self::Rss => "RSS",
+            Self::State => "Status",
+            Self::Elapsed => "Berlalu",
+            Self::Command => "Perintah",
+            Self::SortTip => {
+                "Klik untuk urutkan, klik lagi untuk balik, klik ketiga untuk memulihkan default"
+            }
+            Self::CpuSortTip => {
+                "Rata-rata pemakaian CPU sejak proses mulai (metrik ps). Klik untuk urutkan, klik lagi untuk balik, klik ketiga kalinya untuk pulihkan default"
+            }
+            Self::RssSortTip => {
+                "Memori residen (MB). Klik untuk urutkan, klik lagi untuk balik, klik ketiga untuk memulihkan default"
+            }
+            Self::Retry => "Coba Lagi",
+            Self::Loading => "Membaca daftar proses…",
+            Self::Empty => "Tidak ada proses yang cocok",
+            Self::Title => "Manajer Proses",
+            Self::AutoRefresh => "Muat ulang otomatis tiap 3 detik",
+            Self::Refreshing => "Memuat ulang…",
+            Self::Refresh => "Muat Ulang",
+            Self::SummarySuffix => " proses",
+            Self::SourcePrefix => " · sumber ",
+            Self::FetchedPrefix => " · diambil pada ",
+            Self::CpuAverage => {
+                "CPU% adalah rata-rata sejak proses mulai (metrik ps), bukan pemakaian sesaat saat ini."
+            }
+            Self::TooManyPrefix => "Terlalu banyak proses; hanya menampilkan pertama ",
+            Self::TooManySuffix => ".",
+            Self::RefreshFailedPrefix => "Muat ulang gagal: ",
+            Self::NoConnection => {
+                "Tab saat ini tidak memiliki koneksi SSH yang dapat dipakai (belum terhubung atau sudah terputus)"
+            }
+            Self::KillRefreshFailedPrefix => "Mengirim permintaan akhiri ke PID ",
+            Self::KillRefreshFailedMiddle => ", tetapi memuat ulang daftar gagal: ",
+            Self::WrongServer => {
+                "Koneksi saat ini bukan lagi server tempat jendela ini dibuka. Dibatalkan; buka lagi Manajer Proses."
+            }
+            Self::ProtectedPrefix => "Proses sistem terlindungi tidak dapat diakhiri: ",
+            Self::SelectedPrefix => "Dipilih: PID ",
+            Self::DotSep => " · ",
+            Self::ProtectedSuffixOpen => " (terlindungi: ",
+            Self::ProtectedSuffixClose => ", tidak dapat diakhiri)",
+            Self::SelectHint => "Klik baris untuk memilih proses (atau klik kanan)",
+            Self::TermTip => {
+                "Kirim SIGTERM ke proses terpilih, memintanya keluar (konfirmasi dulu)"
+            }
+            Self::KillTip => {
+                "Kirim SIGKILL ke proses terpilih, langsung menghentikannya (konfirmasi dulu)"
+            }
+            Self::CopyCommand => "Salin Baris Perintah",
+            Self::CopyPid => "Salin PID",
+        }
+    }
 }
 
 /// 对话框卡片的宽度。

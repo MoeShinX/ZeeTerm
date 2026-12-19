@@ -385,6 +385,129 @@ impl Msg for HostDialogMsg {
             Self::SaveMemory => "Save Notes",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::CopyDetails => "Salin Detail",
+            Self::Testing => "Menguji…",
+            Self::TestConnection => "Uji Koneksi",
+            Self::Cancel => "Batal",
+            Self::Connect => "Hubungkan",
+            Self::Ok => "OK",
+            Self::DiscardTitle => "Buang perubahan yang belum disimpan?",
+            Self::DiscardBody => "Perubahan ini tidak akan disimpan setelah menutup.",
+            Self::KeepEditing => "Terus Mengubah",
+            Self::DiscardChanges => "Buang Perubahan",
+            Self::NewProxy => "Proksi Baru",
+            Self::FieldType => "Tipe",
+            Self::FieldAddress => "Alamat",
+            Self::FieldPort => "Port",
+            Self::FieldUsernameOptional => "Nama pengguna (opsional)",
+            Self::Save => "Simpan",
+            Self::FieldName => "Nama",
+            Self::FieldPassword => "Kata Sandi",
+            Self::FieldUsername => "Nama Pengguna",
+            Self::FieldProtocol => "Protokol",
+            Self::FieldGroup => "Grup",
+            Self::FieldAuthMethod => "Autentikasi",
+            Self::FieldRouting => "Metode Koneksi",
+            Self::FieldJump => "Jump Host",
+            Self::FieldProxy => "Proksi",
+            Self::FieldDevice => "Perangkat",
+            Self::FieldBaud => "Baud Rate",
+            Self::FieldKey => "Kunci",
+            Self::FieldAgentIdentity => "Kredensial ssh-agent",
+            Self::FieldTerminalType => "Tipe Terminal",
+            Self::FieldEncoding => "Encoding",
+            Self::FieldDataBits => "Bit Data",
+            Self::FieldParity => "Parity",
+            Self::FieldStopBits => "Bit Stop",
+            Self::FieldFlowControl => "Flow Control",
+            Self::FieldSerialNewline => "Kirim Akhir Baris",
+            Self::FieldTelnetNewline => "Akhir Baris",
+            Self::FieldLocalEcho => "Echo Lokal",
+            Self::FieldUsernamePrompts => "Prompt Nama Pengguna",
+            Self::FieldPasswordPrompts => "Prompt Kata Sandi",
+            Self::CommaHint => "Dipisahkan koma, tidak peka huruf besar/kecil",
+            Self::Optional => "Opsional",
+            Self::OptionalShort => "Opsional",
+            Self::ChooseOption => "(Pilih)",
+            Self::DontUse => "Tidak Ada",
+            Self::EmptyContentSuffix => " (kosong)",
+            Self::Advanced => "Lanjutan",
+            Self::MemoryTitle => "Catatan AI",
+            Self::CharsSuffix => " kar",
+            Self::SerialMixedHint => {
+                "Host serial dan host jaringan tidak dapat diubah satu sama lain; buat host baru untuk mengganti tipenya"
+            }
+            Self::ManualInput => "Masukkan manual…",
+            Self::NoSerialPorts => "Tidak ada port serial yang terdeteksi",
+            Self::RefreshPorts => "Muat ulang daftar port serial",
+            Self::NoPortsHint => {
+                if cfg!(windows) {
+                    "Tidak ada port serial terdeteksi; Anda dapat memasukkan nama perangkat langsung (misalnya COM3). Colokkan perangkat, lalu klik Muat Ulang di kanan."
+                } else {
+                    "Tidak ada port serial terdeteksi; Anda dapat memasukkan path perangkat langsung (misalnya /dev/ttyUSB0). Colokkan perangkat, lalu klik Muat Ulang di kanan."
+                }
+            }
+            Self::CommonValues => "Nilai Umum",
+            Self::HidePassword => "Sembunyikan Kata Sandi",
+            Self::ShowPassword => "Tampilkan Kata Sandi",
+            Self::NoKeysHint => {
+                "Belum ada kunci di vault: impor atau buat di Kelola → Kredensial dulu"
+            }
+            Self::AutoLogin => "Masuk Otomatis",
+            Self::AutoLoginHint => {
+                "Kirim nama pengguna dan kata sandi di atas otomatis bila prompt nama pengguna / kata sandi muncul"
+            }
+            Self::ProxyFollowDefault => "Ikuti Proksi Default",
+            Self::ProxyNone => "Tanpa Proksi",
+            Self::ProxyCustom => "Proksi Kustom",
+            Self::JumpOnlySsh => "Hanya host SSH yang dapat dipilih",
+            Self::JumpKeepsProxy => {
+                "Host ini juga memiliki proksi terkonfigurasi, yang dipertahankan saat menyimpan; saat menghubungkan lewat jump host, hanya proksi hop pertama (jump host itu sendiri) yang berlaku."
+            }
+            Self::DefaultProxyPrefix => "Proksi default saat ini: ",
+            Self::DefaultProxySuffix => " (dikonfigurasi di Kelola → Proksi).",
+            Self::NoDefaultProxy => {
+                "Belum ada proksi default yang dikonfigurasi, jadi menghubungkan pada dasarnya langsung (konfigurasikan di Kelola → Proksi)."
+            }
+            Self::WhichProxy => "Proksi Mana",
+            Self::NewProxyHint => "Belum ada proksi; klik “Proksi Baru…” di bawah untuk menambah.",
+            Self::NewProxyEllipsis => "Proksi Baru…",
+            Self::X11Forward => "Penerusan X11",
+            Self::X11Hint => {
+                "Tampilkan program grafis remote di X server mesin ini (seperti VcXsrv); bila tidak ada yang tersedia, menghubungkan akan meminta Anda memasangnya."
+            }
+            Self::X11HintLinux => {
+                "Tampilkan program grafis remote di X server mesin ini (DISPLAY sesi desktop saat ini; desktop Wayland memerlukan Xwayland); bila tidak ada yang tersedia, menghubungkan memberi tahu Anda."
+            }
+            Self::LegacyTitle => "Algoritma Legacy",
+            Self::LegacyHint => {
+                "Hanya untuk server lama: mengizinkan SHA1 ssh-rsa, pertukaran kunci lama, dan enkripsi CBC. Kurang aman; aktifkan hanya bila mesin ini tidak dapat terhubung dan Anda sudah memastikan sisi lain sistem lama."
+            }
+            Self::NawsHint => "Beri tahu server ukuran jendela",
+            Self::RawTcp => "Mode TCP Mentah",
+            Self::RawTcpHint => {
+                "Melewatkan semua negosiasi Telnet; pakai untuk layanan TCP polos (port debug perangkat, netcat)"
+            }
+            Self::SerialEchoHint => {
+                "Aktifkan bila perangkat tidak meng-echo karakter yang diketik sendiri"
+            }
+            Self::SavedFingerprint => "Sidik Jari Host Tersimpan",
+            Self::NoFingerprint => "(belum disimpan; Anda akan ditanya pada koneksi berikutnya)",
+            Self::ClearFingerprint => "Bersihkan Sidik Jari Tersimpan",
+            Self::FingerprintHint => {
+                "Pakai ini bila kunci server berubah (misalnya setelah instal ulang); bila ada yang menyamar, cari tahu alasannya sebelum membersihkan."
+            }
+            Self::FingerprintAfterSave => "Terlihat setelah menyimpan.",
+            Self::MemoryHint => {
+                "Catatan yang direkam saat AI menyelidiki host ini (layanan, lokasi konfigurasi, masalah yang ditangani, TODO) dan disertakan dalam percakapan berikutnya. Tidak termasuk dalam mode “Izinkan Semua”. Tersimpan hanya di komputer ini."
+            }
+            Self::Clear => "Bersihkan",
+            Self::SaveMemory => "Simpan Catatan",
+        }
+    }
 }
 
 /// 对话框卡片的宽度（单栏表单，紧凑版：520；原来是 580）。

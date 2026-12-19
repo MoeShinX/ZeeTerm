@@ -241,6 +241,15 @@ impl crate::i18n::Msg for ModelPickerMsg {
             Self::DefaultEffort => "Default effort",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::DefaultWithPrefix => "Default (",
+            Self::DefaultWithSuffix => ")",
+            Self::DefaultModel => "Model default",
+            Self::DefaultEffort => "Upaya default",
+        }
+    }
 }
 
 /// 换了目录（新对话、续接）后的选中值：原来选的还在就留着；不在就用初始模型，

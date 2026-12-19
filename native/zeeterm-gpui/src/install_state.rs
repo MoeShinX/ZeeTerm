@@ -158,6 +158,19 @@ impl crate::i18n::Msg for InstallMsg {
             Self::ListSeparator => ", ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Prefix => "Masih sibuk dengan ",
+            Self::Suffix => "; tunggu selesai sebelum memasang",
+            Self::TransfersSuffix => " transfer",
+            Self::AiTurnSuffix => " giliran AI",
+            Self::Sync => "sinkronisasi",
+            Self::Restore => "pemulihan cadangan",
+            Self::UnsavedSuffix => " berkas dengan edit yang belum disimpan",
+            Self::ListSeparator => ", ",
+        }
+    }
 }
 
 /// 现在为什么不能安装；没有未结束的工作时返回 `None`。

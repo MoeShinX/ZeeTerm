@@ -55,6 +55,21 @@ impl Msg for PagesMsg {
             Self::NoMatch => "No matching hosts",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::NoTabs if cfg!(target_os = "macos") => {
+                "Tidak ada tab terbuka. Tekan Cmd+T untuk membuat, atau klik dua kali host di kiri."
+            }
+            Self::NoTabs => {
+                "Tidak ada tab terbuka. Tekan Ctrl+Shift+T untuk membuat, atau klik dua kali host di kiri."
+            }
+            Self::QuickConnect => "Hubungkan Cepat",
+            Self::LauncherHint => "Cari sesi tersimpan Anda, lalu tekan Enter untuk terhubung",
+            Self::NoHosts => "Pustaka host kosong; klik + di atas bilah sisi untuk menambah.",
+            Self::NoMatch => "Tidak ada host yang cocok",
+        }
+    }
 }
 
 /// 空白标签里「连接到主机」要列出的主机：按名字排序，搜索框里的字匹配名称 / 地址 /

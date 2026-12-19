@@ -226,6 +226,83 @@ impl Msg for QuickJsonMsg {
             Self::ExportFailedPrefix => "Export failed: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Title => "Impor Perintah Cepat",
+            Self::Source => "Sumber",
+            Self::ChooseFile => "Pilih Berkas Lain…",
+            Self::Cancel => "Batal",
+            Self::ModeLabel => "Mode impor",
+            Self::ModeMerge => "Gabungkan (tambah, lewati duplikat)",
+            Self::ModeReplace => "Ganti (bersihkan yang ada)",
+            Self::ImportMergeBtn => "Impor",
+            Self::ImportReplaceBtn => "Ganti & Impor",
+            Self::ConfirmReplaceBtn => "Konfirmasi Ganti",
+            Self::ReplaceConfirmPre => "Ini akan membersihkan ",
+            Self::ReplaceConfirmMid => " perintah cepat yang ada dan menggantinya dengan ",
+            Self::ReplaceConfirmPost => {
+                " item diimpor. Klik \"Konfirmasi Ganti\" untuk melanjutkan."
+            }
+            Self::SummaryImportPre => "Siap impor ",
+            Self::SummaryImportPost => "",
+            Self::SummaryDupPre => ", melewati ",
+            Self::SummaryDupPost => " duplikat",
+            Self::SummaryInvalidPre => ", melewati ",
+            Self::SummaryInvalidPost => " tidak valid",
+            Self::BadgeMultiline => "Multi-baris",
+            Self::BadgeDuplicate => "Gandakan",
+            Self::UnknownColorPre => "Warna tidak diketahui ",
+            Self::UnknownColorPost => "; diperlakukan sebagai default (tanpa warna)",
+            Self::InvalidSectionTitle => "Entri tidak valid (dilewati)",
+            Self::EmptyTitle => "Tidak ada perintah cepat dalam berkas ini",
+            Self::EmptyHint => "Array commands kosong.",
+            Self::ProblemTooLarge => "Berkas melebihi batas 256 KB dan tidak dibaca",
+            Self::ProblemBadUtf8 => "Berkas bukan UTF-8 yang valid",
+            Self::ProblemInvalidJsonPrefix => "JSON tidak valid: ",
+            Self::ProblemInvalidFormat => "Bukan berkas perintah cepat ZeeTerm",
+            Self::ProblemUnsupportedVersionPre => "Versi berkas (v",
+            Self::ProblemUnsupportedVersionPost => ") terlalu baru untuk versi ZeeTerm ini",
+            Self::ProblemUnreadablePrefix => "Tidak dapat membaca berkas ini: ",
+            Self::ProblemHint => {
+                "Pastikan berkas adalah JSON perintah cepat ZeeTerm berkode UTF-8 (objek terbungkus atau array polos) dalam 256 KB. Anda dapat mengekspor template JSON sebagai referensi."
+            }
+            Self::LimitCountPre => "Total hasil adalah ",
+            Self::LimitCountMid => " item, melebihi batas ",
+            Self::LimitCountExcessPre => " (kelebihan ",
+            Self::LimitCountPost => "); tidak dapat diimpor.",
+            Self::LimitBytesPre => "Ukuran hasil adalah ",
+            Self::LimitBytesMid => " byte, melebihi batas 256 KB (kelebihan ",
+            Self::LimitBytesExcessPre => "",
+            Self::LimitBytesPost => " byte); tidak dapat diimpor.",
+            Self::ErrNotObject => "Entri bukan objek JSON",
+            Self::ErrMissingName => "Nama hilang atau kosong",
+            Self::ErrNameTooLongPre => "Nama maksimal ",
+            Self::ErrNameControl => "Nama tidak boleh berisi karakter kontrol",
+            Self::ErrMissingCommand => "Perintah hilang atau kosong",
+            Self::ErrCommandTooLongPre => "Perintah maksimal ",
+            Self::ErrCommandControl => {
+                "Perintah hanya boleh berisi line break dan Tab sebagai karakter kontrol"
+            }
+            Self::ErrInvalidGroup => "grup harus berupa string",
+            Self::ErrGroupTooLongPre => "Nama grup maksimal ",
+            Self::ErrGroupControl => "Nama grup tidak boleh berisi karakter kontrol",
+            Self::ErrInvalidColor => "warna harus berupa string",
+            Self::ErrColorTooLongPre => "ID warna maksimal ",
+            Self::ErrColorControl => "ID warna tidak boleh berisi karakter kontrol",
+            Self::ErrInvalidEnter => "enter harus boolean (true / false)",
+            Self::ErrInvalidNoSuggest => "no_suggest harus boolean (true / false)",
+            Self::ErrCharsSuffix => " karakter",
+            Self::EntryIndexPrefix => "#",
+            Self::EntryIndexSuffix => "",
+            Self::ImportedMergePrefix => "Diimpor ",
+            Self::ImportedReplacePrefix => "Diganti dengan ",
+            Self::ExportedPrefix => "Diekspor ",
+            Self::CommandSuffix => " perintah cepat",
+            Self::ExportTemplateDone => "Template JSON perintah cepat diekspor",
+            Self::ExportFailedPrefix => "Ekspor gagal: ",
+        }
+    }
 }
 
 pub(super) fn source_line(path_shown: &str) -> String {
@@ -243,6 +320,13 @@ pub(super) fn summary_line(plan: &QuickImportPlan) -> String {
                 "item",
                 "items",
             )
+        )
+    } else if crate::i18n::is_id() {
+        // `SummaryImportPost` 的印尼文是空串（英文靠 `count` 补名词），这里直接用「item」。
+        format!(
+            "{}{} item",
+            t(QuickJsonMsg::SummaryImportPre),
+            plan.to_import,
         )
     } else {
         format!(
@@ -456,6 +540,7 @@ mod tests {
         for msg in all {
             assert!(!msg.zh().is_empty(), "{msg:?} 缺中文");
             assert!(!msg.en().is_empty(), "{msg:?} 缺英文");
+            assert!(!msg.id().is_empty(), "{msg:?} 缺印尼文");
         }
     }
 

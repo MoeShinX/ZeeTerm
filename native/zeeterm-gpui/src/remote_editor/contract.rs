@@ -109,6 +109,28 @@ impl crate::i18n::Msg for ContractMsg {
             Self::CopyWord => "copy",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TooLargePrefix => "Berkas adalah ",
+            Self::TooLargeMid => ", melebihi batas editor bawaan (",
+            Self::TooLargeSuffix => "). Unduh untuk melihat",
+            Self::ByteSuffix => " byte",
+            Self::RefuseBinary => {
+                "Berkas ini berisi data biner (byte NUL) dan tidak dapat dibuka di editor bawaan; unduh untuk mengerjakannya"
+            }
+            Self::RefuseUtf16 => {
+                "Berkas ini berkode UTF-16, bukan UTF-8. Menyimpannya di editor bawaan dapat merusaknya; unduh untuk mengerjakannya"
+            }
+            Self::RefuseNotUtf8 => {
+                "Berkas ini bukan berkode UTF-8. Menyimpannya di editor bawaan dapat merusaknya; unduh untuk mengerjakannya"
+            }
+            Self::RefuseMixedEol => {
+                "Berkas ini mencampur akhir baris (sebagian baris LF, lainnya CRLF atau CR tunggal). Menyimpan di editor bawaan akan menormalkannya dan mengubah seluruh berkas; unduh untuk mengerjakannya"
+            }
+            Self::CopyWord => "salin",
+        }
+    }
 }
 
 /// 不适合内置编辑器的原因，按当前语言（中文逐字等于核心的 `Refusal::message`）。

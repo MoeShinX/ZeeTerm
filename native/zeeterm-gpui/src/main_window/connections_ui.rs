@@ -279,6 +279,90 @@ impl Msg for ConnMsg {
             Self::OwnConnectionTip => "ZeeTerm is using this connection",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::HintNotRoot => {
+                "Bila masuk sebagai bukan root, info proses pengguna lain tidak terlihat; kolom proses menampilkan “—”."
+            }
+            Self::HintNoProcessSource => {
+                "Server tidak punya ss / netstat, jadi hanya /proc/net yang dapat dibaca; sumber itu tidak membawa info proses."
+            }
+            Self::CopyLocal => "Salin Alamat Lokal",
+            Self::CopyRemote => "Salin Alamat Remote",
+            Self::CopyRow => "Salin Baris",
+            Self::ForwardToLocal => "Teruskan ke Lokal",
+            Self::DisconnectRow => "Putuskan Koneksi Ini",
+            Self::KillProcess => "Akhiri Proses…",
+            Self::KillProcessPrefix => "Akhiri ",
+            Self::KillProcessMiddle => " (PID ",
+            Self::KillProcessSuffix => ")",
+            Self::ViewRestPrefix => "Lihat lainnya ",
+            Self::ViewRestSuffix => " di Manajer Proses…",
+            Self::ViewInManager => "Lihat di Manajer Proses",
+            Self::SshWarning => "Ini koneksi SSH; memutus akan menjatuhkan terminal sisi lain.",
+            Self::NotRootWarning => {
+                "Anda bukan root dan mungkin tidak punya izin memutuskan (sudo tidak pernah dipakai otomatis)."
+            }
+            Self::DisconnectAskTitle => "Putuskan koneksi ini?",
+            Self::DotSep => " · ",
+            Self::WhoProcessPrefix => " · proses ",
+            Self::DisconnectEffect => {
+                "Server segera menutup koneksi TCP ini; sisi lain melihat koneksi ter-reset."
+            }
+            Self::ConfirmDisconnect => "Putuskan",
+            Self::ForceEndExtra => {
+                "Anda juga dapat klik “Paksa Akhiri”: mengirim SIGKILL, langsung menghentikan tanpa kesempatan menyimpan data atau bersih-bersih."
+            }
+            Self::ForceEnd => "Paksa Akhiri",
+            Self::DisconnectedPrefix => "Terputus: ",
+            Self::DisconnectedSuffix => ".",
+            Self::NoConnection => {
+                "Tab saat ini tidak memiliki koneksi SSH yang dapat dipakai (belum terhubung atau sudah terputus)"
+            }
+            Self::DisconnectRefreshFailedPrefix => {
+                "Permintaan putuskan terkirim, tetapi memuat ulang daftar gagal: "
+            }
+            Self::KillRefreshFailedPrefix => "Mengirim permintaan akhiri ke PID ",
+            Self::KillRefreshFailedMiddle => ", tetapi memuat ulang daftar gagal: ",
+            Self::KillRefreshProcsFailedMiddle => ", tetapi memuat ulang daftar proses gagal: ",
+            Self::WrongServer => {
+                "Koneksi saat ini bukan lagi server tempat jendela ini dibuka. Dibatalkan; buka lagi Semua Koneksi Jaringan."
+            }
+            Self::Title => "Semua Koneksi Jaringan",
+            Self::AutoRefresh => "Muat ulang otomatis tiap 2 detik",
+            Self::Refreshing => "Memuat ulang…",
+            Self::Refresh => "Muat Ulang",
+            Self::FilterAll => "Semua",
+            Self::FilterListen => "Dengarkan",
+            Self::FilterEstablished => "Terbentuk",
+            Self::SummarySuffix => " koneksi",
+            Self::SourcePrefix => " · sumber ",
+            Self::FetchedPrefix => " · diambil pada ",
+            Self::TooManyPrefix => "Terlalu banyak koneksi; hanya menampilkan pertama ",
+            Self::TooManySuffix => ".",
+            Self::RefreshFailedPrefix => "Muat ulang gagal: ",
+            Self::SortTip => {
+                "Klik untuk urut naik, klik lagi untuk turun, klik ketiga memulihkan default"
+            }
+            Self::HeaderProto => "Protokol",
+            Self::HeaderLocal => "Alamat Lokal",
+            Self::HeaderRemote => "Alamat Remote",
+            Self::HeaderState => "Status",
+            Self::HeaderUp => "Naik",
+            Self::HeaderDown => "Bawah",
+            Self::HeaderProcess => "Proses",
+            Self::NoValue => "—",
+            Self::NoCounters => {
+                " · Sumber ini tidak memiliki penghitung lalu lintas; laju tidak tersedia"
+            }
+            Self::Retry => "Coba Lagi",
+            Self::Loading => "Membaca koneksi jaringan…",
+            Self::Empty => "Tidak ada koneksi yang cocok",
+            Self::OwnConnectionPrefix => "ZeeTerm memakai koneksi ini: ",
+            Self::OwnConnectionTip => "ZeeTerm sedang memakai koneksi ini",
+        }
+    }
 }
 
 /// 对话框卡片的宽度。

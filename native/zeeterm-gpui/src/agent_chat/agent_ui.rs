@@ -55,6 +55,19 @@ impl Msg for AgentUiMsg {
             Self::TooOldSuffix => "); upgrading is recommended",
         }
     }
+
+    fn id(&self) -> &'static str {
+        let key = *self;
+        match key {
+            Self::Tooltip => "Agen",
+            Self::NotConfigured => "  ·  Belum dikonfigurasi",
+            Self::CheckingPrefix => "Memeriksa ",
+            Self::GoToSettings => "Ke Pengaturan",
+            Self::Download => "Unduh",
+            Self::TooOldPrefix => "Versi terlalu lama (",
+            Self::TooOldSuffix => "); upgrade disarankan",
+        }
+    }
 }
 
 impl AgentChatDemo {

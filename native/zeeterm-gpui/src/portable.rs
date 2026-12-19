@@ -107,6 +107,15 @@ impl crate::i18n::Msg for PortableMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Tag => "Portabel",
+            Self::PasswordNote => {
+                "Kata sandi tersimpan dienkripsi dengan akun Windows Anda (DPAPI) dan hanya dapat didekripsi di komputer ini di bawah pengguna Windows ini. Bila Anda menyalin versi portabel ke komputer atau pengguna Windows lain, kata sandi tersimpan tidak dapat didekripsi; untuk pindah komputer, ekspor \"Berkas Cadangan Offline\" (terenkripsi kata sandi) dari halaman Cadangan dulu, lalu impor di komputer baru."
+            }
+        }
+    }
 }
 
 /// 数据目录下面的密码提醒；安装版没有。

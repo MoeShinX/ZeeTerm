@@ -96,6 +96,14 @@ impl Msg for TermWindowMsg {
             Self::MenuClose => "Close",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TitleSuffix => " Terminal",
+            Self::MenuBackToMain => "Kembali ke jendela utama",
+            Self::MenuClose => "Tutup",
+        }
+    }
 }
 
 /// 窗口标题。

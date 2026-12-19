@@ -59,6 +59,21 @@ impl Msg for InfoPanelMsg {
             Self::Saved => "Saved",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::CopiedPrefix => "Disalin: ",
+            Self::RevealFirst => "Klik mata untuk menampilkan kata sandi dulu",
+            Self::PasswordCopied if cfg!(windows) => {
+                "Kata sandi disalin; akan dibersihkan setelah 30 detik"
+            }
+            Self::PasswordCopied => {
+                "Kata sandi disalin; akan dibersihkan setelah 30 detik. Manajer clipboard mungkin menyimpan salinannya"
+            }
+            Self::PasswordCopyFailedPrefix => "Gagal menyalin kata sandi: ",
+            Self::Saved => "Tersimpan",
+        }
+    }
 }
 
 /// 属性面板里可以就地编辑的行；保存规则在 `host_form::plan_inline_edit`（不依赖 GPUI，单测盯着）。

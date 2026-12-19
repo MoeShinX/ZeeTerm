@@ -201,6 +201,66 @@ impl Msg for SftpDialogViewMsg {
             Self::OverwriteBodyMiddle => "; overwriting it will discard its current contents.",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NewFolder => "Folder Baru",
+            Self::NewFile => "Berkas Baru",
+            Self::Rename => "Ganti Nama",
+            Self::NameTakenRemoteWillAsk => {
+                "Entri dengan nama itu sudah ada; Anda akan ditanya apakah akan menimpa"
+            }
+            Self::NameTakenWillFail => "Entri dengan nama itu sudah ada; ini akan gagal",
+            Self::Cancel => "Batal",
+            Self::Ok => "OK",
+            Self::Delete => "Hapus",
+            Self::Owner => "Pemilik",
+            Self::Group => "Grup",
+            Self::Others => "Lainnya",
+            Self::Read => "Baca",
+            Self::Write => "Tulis",
+            Self::Execute => "Jalankan",
+            Self::PermissionsTitle => "Ubah Izin",
+            Self::Octal => "Oktal",
+            Self::OctalError => {
+                "Izin harus ditulis sebagai 3-4 digit oktal (misalnya 644 atau 0644)"
+            }
+            Self::RecursiveLabel => {
+                "Terapkan rekursif ke semua isi folder (symbolic link dibiarkan)"
+            }
+            Self::Apply => "Terapkan",
+            Self::PropertySuffix => " properti",
+            Self::PropertyManySuffix => " properti item",
+            Self::Selected => "Dipilih",
+            Self::SelectedSummaryMiddle => " item (",
+            Self::FolderCountMiddle => " folder, ",
+            Self::FileCountSuffix => " berkas)",
+            Self::FileSize => "Ukuran berkas",
+            Self::Contains => "Berisi",
+            Self::FolderTotal => "Total folder",
+            Self::EditPermissions => "Ubah Izin…",
+            Self::CancelCalc => "Batalkan Perhitungan",
+            Self::CalcSize => "Hitung Ukuran",
+            Self::Recalc => "Hitung Ulang",
+            Self::Close => "Tutup",
+            Self::DownloadTitle => "Unduh Ke…",
+            Self::DownloadSummaryPrefix => "Unduh pilihan ",
+            Self::DownloadSummarySuffix => " item ke folder mana di komputer ini?",
+            Self::ChooseFolder => "Pilih Folder…",
+            Self::CheckingDir => "Memeriksa direktori…",
+            Self::Download => "Unduh",
+            Self::ExtractConflictTitle => "Target sudah berisi berkas dengan nama yang sama",
+            Self::ExtractConflictPrefix => "Mengekstrak \"",
+            Self::ExtractConflictMiddle => "\" ke \"",
+            Self::ExtractConflictAfter => "\": ",
+            Self::ExtractConflictCountSuffix => " berkas sudah ada di sana.",
+            Self::SkipExisting => "Lewati Berkas yang Ada",
+            Self::Overwrite => "Timpa",
+            Self::OverwriteTitle => "Timpa berkas senama di server?",
+            Self::OverwriteBodyPrefix => "Server sudah memiliki berkas bernama ",
+            Self::OverwriteBodyMiddle => "; menimpanya akan membuang isi saat ininya.",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -210,6 +210,14 @@ impl crate::i18n::Msg for AgentTextMsg {
             Self::NoChange => "No changes",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::NewFilePrefix => "Berkas baru, ",
+            Self::LineSuffix => " baris",
+            Self::NoChange => "Tidak ada perubahan",
+        }
+    }
 }
 
 /// 差异的一句话摘要：`新建文件，共 3 行` / `+2 −1` / `内容没有变化`。

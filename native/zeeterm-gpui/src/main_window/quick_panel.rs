@@ -171,6 +171,55 @@ impl Msg for QuickPanelMsg {
             Self::ExportTemplate => "Export Template…",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::SearchPlaceholder => "Cari nama, perintah, atau grup",
+            Self::NamePlaceholder => "mis. Cek port",
+            Self::GroupPlaceholder => "Opsional, mis. Debian, setup panel, skrip tes",
+            Self::DeleteTitlePrefix => "Hapus perintah cepat \"",
+            Self::DeleteTitleSuffix => "\"?",
+            Self::Delete => "Hapus",
+            Self::UpSearching => "Pindah ke atas (tidak tersedia saat mencari)",
+            Self::Up => "Pindah ke atas",
+            Self::DownSearching => "Pindah ke bawah (tidak tersedia saat mencari)",
+            Self::Down => "Pindah ke bawah",
+            Self::EditTip => "Ubah (atau klik dua kali baris ini)",
+            Self::Ungrouped => "Tanpa Grup",
+            Self::ListNote => {
+                "Ditampilkan di bilah perintah di bawah terminal; urutan dalam grup adalah urutan di bilah (pindah atas / bawah hanya dalam grup). Klik untuk kirim ke panel saat ini; Ctrl+klik untuk kirim ke semua split di tab ini. Klik dua kali baris di sini untuk mengubahnya."
+            }
+            Self::EmptyTitle => "Belum ada perintah cepat",
+            Self::NewCommand => "Perintah Baru",
+            Self::NoMatches => "Tidak ada perintah yang cocok.",
+            Self::PanelTitle => "Perintah Cepat",
+            Self::CountSuffix => " item",
+            Self::NameLabel => "Nama",
+            Self::GroupLabel => "Grup",
+            Self::Optional => "Opsional",
+            Self::ColorLabel => "Warna",
+            Self::CommandLabel => "Perintah",
+            Self::MultiLineHint => {
+                "Banyak baris diizinkan; tiap baris berjalan saat Enter dikirim."
+            }
+            Self::EnterRow => "Kirim Enter setelah perintah",
+            Self::EnterHint => {
+                "Bila mati, perintah hanya diketik; tekan Enter sendiri setelah mengubah."
+            }
+            Self::SuggestRow => "Kecualikan dari saran otomatis",
+            Self::SuggestHint => {
+                "Bila aktif, perintah ini tidak pernah muncul dalam saran saat mengetik di terminal (perintah yang tampak berisi kata sandi atau token dikecualikan walau ini mati)."
+            }
+            Self::ShortcutHint => "Ctrl+Enter untuk menyimpan, Esc untuk membatalkan",
+            Self::Cancel => "Batal",
+            Self::Save => "Simpan",
+            Self::DefaultColor => "Default",
+            Self::ImportExport => "Impor / Ekspor",
+            Self::ImportJson => "Impor…",
+            Self::ExportJson => "Ekspor…",
+            Self::ExportTemplate => "Ekspor Template…",
+        }
+    }
 }
 
 pub struct QuickUi {

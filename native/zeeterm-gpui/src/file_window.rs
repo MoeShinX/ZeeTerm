@@ -99,6 +99,26 @@ impl Msg for FileWindowMsg {
             Self::Opening => "Opening…",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::TitleSuffix => " Berkas",
+            Self::CopyTab => "Gandakan Tab",
+            Self::MoveToMain => "Kembali ke Jendela Utama",
+            Self::Close => "Tutup",
+            Self::ConfirmCloseTab => {
+                "Menutup tab ini akan membatalkannya dan memutuskan sesi SFTP ini"
+            }
+            Self::ConfirmCloseWindow => {
+                "Menutup jendela akan membatalkannya dan memutuskan sesi SFTP di jendela ini"
+            }
+            Self::CloseAndCancel => "Tutup dan Batal",
+            Self::KeepTransferring => "Terus Transfer",
+            Self::BusyPrefix => "Masih ada ",
+            Self::BusyMiddle => " transfer berjalan; ",
+            Self::Opening => "Membuka…",
+        }
+    }
 }
 
 /// 设置 `file_window_close` 的取值：关文件窗口时把标签合并回主窗口。

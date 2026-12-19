@@ -217,6 +217,71 @@ impl Msg for KeyDialogMsg {
             Self::InstallFailedPrefix => "Installing the public key failed: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::AlgorithmEd25519 => "Ed25519 (disarankan)",
+            Self::AlgorithmEd25519Hint => "Singkat dan cepat; semua server saat ini mendukungnya",
+            Self::AlgorithmEcdsa => "ECDSA P-256",
+            Self::AlgorithmEcdsaHint => {
+                "Beberapa perangkat atau kebijakan kepatuhan hanya menerima ECDSA"
+            }
+            Self::AlgorithmRsa => "RSA 4096",
+            Self::AlgorithmRsaHint => {
+                "Bekerja dengan server sangat lama; pembuatan memakan beberapa detik"
+            }
+            Self::DefaultKeyName => "Kunci saya",
+            Self::NameRequired => "Nama tidak boleh kosong",
+            Self::PassphraseMismatch => "Kedua passphrase tidak sama",
+            Self::InstallAddedPrefix => "Kunci publik terpasang di \"",
+            Self::InstallPresentPrefix => "Kunci publik sudah terpasang di \"",
+            Self::InstallHostSuffix => "\"",
+            Self::InstallSwitchedSuffix => "; host ini sekarang masuk dengan kunci",
+            Self::GeneratedTitle => "Kunci Dibuat",
+            Self::GenerateTitle => "Buat Kunci SSH",
+            Self::GeneratedNote => {
+                "Private key telah dienkripsi dan disimpan di pustaka kredensial. Pasang kunci publik di bawah di server untuk masuk dengannya (klik kanan host dan pilih \"Pasang Kunci Publik\" untuk instalasi sekali klik)."
+            }
+            Self::GenerateNote if !cfg!(windows) => {
+                "Private key disimpan di pustaka kredensial lokal (terenkripsi dengan kunci data komputer ini, yang disimpan di keychain sistem) dan tidak pernah meninggalkan komputer ini kecuali sinkronisasi konfigurasi aktif."
+            }
+            Self::GenerateNote => {
+                "Private key disimpan di pustaka kredensial lokal (terenkripsi dengan Windows Data Protection) dan tidak pernah meninggalkan komputer ini kecuali sinkronisasi konfigurasi aktif."
+            }
+            Self::NameLabel => "Nama",
+            Self::AlgorithmLabel => "Algoritma",
+            Self::CommentLabel => "Komentar",
+            Self::CommentHint => "Ditambahkan ke kunci publik agar dapat Anda kenali di server",
+            Self::PassphraseLabel => "Passphrase",
+            Self::Optional => "Opsional",
+            Self::ConfirmLabel => "Masukkan lagi",
+            Self::Cancel => "Batal",
+            Self::Done => "Selesai",
+            Self::Generating => "Membuat…",
+            Self::Generate => "Buat",
+            Self::PublicKey => "Kunci publik",
+            Self::CopyPublicKey => "Salin Kunci Publik",
+            Self::CopiedPublicKey => "Kunci publik disalin",
+            Self::InstallTitlePrefix => "Pasang kunci publik di \"",
+            Self::InstallTitleSuffix => "\"",
+            Self::InstallNote => {
+                "Hubungkan memakai metode masuk host ini saat ini dan tambahkan kunci publik ke ~/.ssh/authorized_keys (tidak ditambahkan dua kali)."
+            }
+            Self::KeyPickLabel => "Kunci mana yang dipakai",
+            Self::NoKeys => "Belum ada private key di pustaka kredensial.",
+            Self::ChooseKey => "Pilih kunci",
+            Self::GenerateNew => "Buat Kunci Baru…",
+            Self::SwitchRow => "Alihkan host ini ke masuk kunci setelah memasang",
+            Self::SwitchHint => "Atur autentikasi ke private key dan pilih kredensial ini.",
+            Self::Installing => "Memasang…",
+            Self::Install => "Pasang",
+            Self::GenerateFailedPrefix => "Pembuatan gagal: ",
+            Self::SwitchAuthFailedPrefix => {
+                "Kunci publik terpasang, tetapi beralih ke masuk kunci gagal: "
+            }
+            Self::InstallFailedPrefix => "Memasang kunci publik gagal: ",
+        }
+    }
 }
 
 pub fn algorithm_info(algorithm: KeyAlgorithm) -> (&'static str, &'static str) {

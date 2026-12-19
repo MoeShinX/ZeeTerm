@@ -38,6 +38,13 @@ impl Msg for HostPropsMsg {
             Self::NewHost => "New Host",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TitleSuffix => " Properti",
+            Self::NewHost => "Host Baru",
+        }
+    }
 }
 
 /// 高级设置里的一行。

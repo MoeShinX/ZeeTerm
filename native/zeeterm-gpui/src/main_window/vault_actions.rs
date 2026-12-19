@@ -90,6 +90,33 @@ impl Msg for VaultActMsg {
             Self::ResortFailedPrefix => "Failed to re-sort: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::SftpFeature => "Berkas SFTP — ",
+            Self::PasswordCopied if cfg!(windows) => {
+                "Kata sandi disalin; dibersihkan otomatis dalam 30 detik"
+            }
+            Self::PasswordCopied => {
+                "Kata sandi disalin; dibersihkan otomatis dalam 30 detik. Manajer clipboard mungkin menyimpan salinannya"
+            }
+            Self::CopyPasswordFailedPrefix => "Gagal menyalin kata sandi: ",
+            Self::InfoCopiedWithPassword if cfg!(windows) => {
+                "Info koneksi disalin (termasuk kata sandi); dibersihkan otomatis dalam 30 detik"
+            }
+            Self::InfoCopiedWithPassword => {
+                "Info koneksi disalin (termasuk kata sandi); dibersihkan otomatis dalam 30 detik. Manajer clipboard mungkin menyimpan salinannya"
+            }
+            Self::InfoCopied => "Info koneksi disalin",
+            Self::CopyInfoFailedPrefix => "Gagal menyalin info koneksi: ",
+            Self::GroupDeletedPrefix => "Grup dihapus “",
+            Self::GroupDeletedSuffix => "”",
+            Self::DeleteFailedPrefix => "Gagal menghapus: ",
+            Self::ReorderFailedPrefix => "Gagal mengurutkan ulang: ",
+            Self::ResortedByName => "Diurutkan ulang berdasarkan nama",
+            Self::ResortFailedPrefix => "Gagal mengurutkan ulang: ",
+        }
+    }
 }
 
 /// 系统的双击间隔 + 一点余量：单击已经展开着的主机属性要「再点一下收起」，但双击（连接）的

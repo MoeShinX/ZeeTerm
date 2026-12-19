@@ -101,6 +101,36 @@ impl Msg for SyncStatusMsg {
             Self::CredentialAccount => "the username or password",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::Syncing => "Menyinkronkan…",
+            Self::Disabled => "Sinkronisasi nonaktif",
+            Self::AutoPausedPrefix => "Sinkronisasi otomatis dijeda: ",
+            Self::PendingDeletionDefault => "Sinkronisasi akan menghapus banyak catatan",
+            Self::PendingDeletionSuffix => ", menunggu konfirmasi Anda",
+            Self::BaselineBroken => {
+                "Baseline sinkronisasi rusak; bangun ulang sebelum sinkronisasi"
+            }
+            Self::NoMasterPassword => "Sinkronisasi: belum ada kata sandi utama yang diatur",
+            Self::NeedMasterPassword => "Sinkronisasi: kata sandi utama diperlukan",
+            Self::OneDriveExpired => {
+                "Sinkronisasi dijeda: masuk OneDrive telah kedaluwarsa; masuk lagi"
+            }
+            Self::AuthExpiredPrefix => "Sinkronisasi dijeda: ",
+            Self::AuthExpiredSuffix => " telah kedaluwarsa; masukkan lagi",
+            Self::NotSyncedYet => "Sinkronisasi: belum disinkronkan",
+            Self::SyncFailedPrefix => "Sinkronisasi gagal: ",
+            Self::LocalChanged => "Berubah selama sinkronisasi; akan dicoba lagi otomatis nanti",
+            Self::Cancelled => "Sinkronisasi terakhir dibatalkan",
+            Self::SyncedPrefix => "Disinkronkan ",
+            Self::ConflictsMiddle => ", ",
+            Self::ConflictsSuffix => " konflik untuk diselesaikan",
+            Self::CredentialToken => "token",
+            Self::CredentialAccessKey => "kunci akses",
+            Self::CredentialAccount => "nama pengguna atau kata sandi",
+        }
+    }
 }
 
 /// 状态条的颜色档位。

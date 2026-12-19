@@ -645,6 +645,229 @@ impl Msg for SyncMsg {
             Self::WindowTitle => "Sync Settings",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::PasswordSaved => "Tersimpan (kosongkan untuk mempertahankannya)",
+            Self::PasswordEmpty => "Kata Sandi",
+            Self::S3SecretEmpty => "Kunci Rahasia",
+            Self::GithubTokenEmpty => "Token akses pribadi (memerlukan scope gist)",
+            Self::MasterPasswordPlaceholder => "Kata sandi utama (minimal 8 karakter)",
+            Self::MasterPasswordConfirmPlaceholder => "Masukkan kata sandi utama lagi",
+            Self::RememberSaved => "Diingat (terenkripsi di komputer ini)",
+            Self::RememberPending => "Ingat setelah sinkronisasi berhasil",
+            Self::RememberClearPending => "Bersihkan setelah sinkronisasi berhasil",
+            Self::RememberOff => "Jangan ingat",
+            Self::MasterPasswordRemembered => "Kata sandi utama diingat",
+            Self::MasterPasswordForgotten => "Kata sandi utama yang diingat dibersihkan",
+            Self::WebdavUrlPlaceholder => "https://dav.example.com/remote.php/dav/files/<user>/",
+            Self::SyncSubdirPlaceholder => "Subdirektori sinkronisasi (opsional)",
+            Self::UsernamePlaceholder => "Nama Pengguna",
+            Self::S3EndpointPlaceholder => {
+                "https://s3.us-east-1.amazonaws.com atau https://<account>.r2.cloudflarestorage.com"
+            }
+            Self::S3RegionPlaceholder => "Region (misalnya us-east-1; pakai auto untuk R2)",
+            Self::S3BucketPlaceholder => "Nama bucket",
+            Self::S3PrefixPlaceholder => "Prefiks objek (opsional)",
+            Self::GithubApiPlaceholder => "https://api.github.com (kosongkan untuk default)",
+            Self::GithubGistPlaceholder => "Kosongkan = dibuat otomatis pada sinkronisasi pertama",
+            Self::OnedriveClientIdPlaceholder => {
+                "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (kosongkan untuk bawaan)"
+            }
+            Self::OneDriveSavedByLogin => {
+                "Koneksi OneDrive disimpan oleh “Masuk OneDrive”; tidak perlu klik “Simpan”"
+            }
+            Self::SavedSettingsPrefix => "Tersimpan ",
+            Self::SavedSettingsSuffix => " pengaturan sinkronisasi",
+            Self::TestingConnection => "Menguji koneksi…",
+            Self::WaitingForBrowser => "Menunggu otorisasi browser…",
+            Self::CancellingLogin => "Membatalkan masuk…",
+            Self::SignedInOneDrive => "Masuk ke OneDrive",
+            Self::SignedInAsPrefix => "Masuk sebagai ",
+            Self::NotSignedInOneDrive => "Belum masuk OneDrive",
+            Self::OneDriveNotSignedIn => "Belum masuk",
+            Self::SyncCompletedRememberFailedPrefix => {
+                "Sinkronisasi selesai, tetapi mengingat kata sandi utama gagal: "
+            }
+            Self::SyncCompletedClearFailedPrefix => {
+                "Sinkronisasi selesai, tetapi membersihkan kata sandi utama yang diingat gagal: "
+            }
+            Self::BaselineResetConfirm => {
+                "Klik “Konfirmasi Reset” lagi: sinkronisasi berikutnya diperlakukan sebagai yang pertama, kedua sisi mempertahankan datanya dan catatan senama tidak dideduplikasi; catatan yang sudah dihapus di sisi lain sebelum reset mungkin kembali"
+            }
+            Self::BaselineResetDone => {
+                "Baseline sinkronisasi dibangun ulang; sinkronisasi berikutnya diperlakukan sebagai yang pertama"
+            }
+            Self::ClearConfirm => {
+                "Klik “Konfirmasi Bersihkan” lagi untuk menghapus pengaturan sinkronisasi yang tersimpan di komputer ini (data cloud tidak tersentuh)"
+            }
+            Self::ClearedSettings => {
+                "Pengaturan sinkronisasi yang tersimpan di komputer ini dihapus (data cloud tidak tersentuh)"
+            }
+            Self::ClearedSettingsButPasswordFailedPrefix => {
+                "Pengaturan sinkronisasi yang tersimpan di komputer ini dihapus (data cloud tidak tersentuh), tetapi membersihkan kata sandi utama yang diingat gagal: "
+            }
+            Self::LogoutConfirm => {
+                "Klik “Konfirmasi Keluar” lagi untuk menghapus info masuk OneDrive yang tersimpan di komputer ini (paket sinkronisasi cloud tidak tersentuh)"
+            }
+            Self::LoggedOutOneDrive => {
+                "Keluar dari OneDrive (paket sinkronisasi cloud tidak tersentuh)"
+            }
+            Self::StartTestFailedPrefix => "Tidak dapat memulai uji koneksi: ",
+            Self::StartSyncFailedPrefix => "Tidak dapat memulai tugas sinkronisasi: ",
+            Self::StartLoginFailedPrefix => "Tidak dapat memulai tugas masuk: ",
+            Self::ReadDeviceIdFailedPrefix => "Tidak dapat membaca ID perangkat sinkronisasi: ",
+            Self::SaveConcurrencyFailedPrefix => "Tidak dapat menyimpan hasil probe konkurensi: ",
+            Self::CreateGistFailedPrefix => "Tidak dapat membuat Gist: ",
+            Self::SaveGistIdFailedPrefix => "Tidak dapat menyimpan ID Gist baru (",
+            Self::SaveGistIdFailedSuffix => "): ",
+            Self::OpenDatabaseFailedPrefix => "Tidak dapat membuka database: ",
+            Self::CreateDataDirFailedPrefix => "Tidak dapat membuat direktori data: ",
+            Self::SyncAlreadyRunning => "Sinkronisasi sudah berjalan, coba lagi nanti",
+            Self::SyncDisabled => "Sinkronisasi nonaktif",
+            Self::BusyRestoring => {
+                "Pemulihan atau impor offline sedang berjalan; sinkronkan setelah selesai"
+            }
+            Self::BusySyncing => {
+                "Sinkronisasi sedang berjalan; pulihkan atau impor setelah selesai"
+            }
+            Self::BusyOtherRestore => "Pemulihan atau impor lain sedang berjalan, coba lagi nanti",
+            Self::PendingDeletionHint => {
+                "Penghapusan menunggu konfirmasi; tangani di jendela sinkronisasi dulu"
+            }
+            Self::RateLimitedPrefix => "",
+            Self::RateLimitedSuffix => " dibatasi kecepatan, coba lagi setelah ",
+            Self::RateLimitedTail => "",
+            Self::AuthRejectedPrefix => "Penyimpanan menolak kredensial (",
+            Self::AuthRejectedSuffix => {
+                "); perbaiki pengaturan atau sinkronkan manual untuk memulihkan"
+            }
+            Self::WrongMasterPassword => {
+                "Kata sandi utama salah (mungkin diubah di tempat lain); masukkan lagi dan sinkronkan manual"
+            }
+            Self::AutoSyncTimeoutPrefix => "Sinkronisasi otomatis tidak selesai dalam ",
+            Self::AutoSyncTimeoutSuffix => " menit lalu ditinggalkan",
+            Self::AutoOff => "Sinkronisasi otomatis mati",
+            Self::AutoNoStorage => "Belum ada penyimpanan sinkronisasi yang tersimpan",
+            Self::AutoNoPassword => "Kata sandi utama belum diingat",
+            Self::AutoBaselineBroken => "Baseline sinkronisasi rusak; bangun ulang dulu",
+            Self::AutoNotReady => {
+                "Belum pernah berhasil disinkronkan; sinkronkan manual sekali dulu"
+            }
+            Self::BaselineBrokenMessage => {
+                "Baseline sinkronisasi rusak; klik “Bangun Ulang Baseline Sinkronisasi” dulu"
+            }
+            Self::IntervalError => "Interval harus bilangan bulat dari 1–1440 (menit)",
+            Self::UnderstoodRequired => {
+                "Centang “Saya memahami lupa kata sandi utama berarti data cloud tidak dapat dipulihkan” dulu"
+            }
+            Self::WebdavUrlRequired => "Masukkan URL WebDAV",
+            Self::WebdavUsernameRequired => "Masukkan nama pengguna WebDAV",
+            Self::WebdavInsecureHttp => {
+                "URL adalah http://, jadi kata sandi dikirim dalam teks terbuka; centang “Saya memahami kata sandi dikirim dalam teks terbuka dan tetap ingin memakai http://” dulu"
+            }
+            Self::S3EndpointRequired => "Masukkan S3 Endpoint",
+            Self::S3BucketRequired => "Masukkan S3 Bucket",
+            Self::S3BucketSlash => "S3 Bucket tidak boleh berisi /",
+            Self::S3AccessKeyRequired => "Masukkan S3 Access Key",
+            Self::S3RegionRequired => "Masukkan S3 Region",
+            Self::S3SecretRequired => "Masukkan S3 Secret Key",
+            Self::S3EndpointScheme => "S3 Endpoint harus diawali http:// atau https://",
+            Self::S3EndpointNoHost => "S3 Endpoint tidak memiliki nama host",
+            Self::GithubTokenRequired => "Masukkan token GitHub",
+            Self::GithubApiScheme => {
+                "URL API harus diawali https:// atau http:// (kosongkan untuk memakai https://api.github.com)"
+            }
+            Self::GithubApiNoHost => "URL API tidak memiliki nama host",
+            Self::GithubInsecureHttp => {
+                "URL API adalah http://, jadi token dikirim dalam teks terbuka; centang “Saya memahami token dikirim dalam teks terbuka dan tetap ingin memakai http://” dulu"
+            }
+            Self::OneDriveSignInRequired => "Masuk OneDrive dulu",
+            Self::SaveSettingsFirstPrefix => "Simpan ",
+            Self::SaveSettingsFirstSuffix => " pengaturan sinkronisasi sebelum sinkronisasi",
+            Self::SaveCurrentSettingsFirst => "Simpan pengaturan penyimpanan saat ini dulu",
+            Self::MasterPasswordTooShortPrefix => "Kata sandi utama minimal ",
+            Self::MasterPasswordTooShortMiddle => " karakter (saat ini ",
+            Self::MasterPasswordTooShortSuffix => ")",
+            Self::MasterPasswordMismatch => "Kedua kata sandi utama tidak sama",
+            Self::ProbeRead => "Baca",
+            Self::ProbeWrite => "Tulis",
+            Self::ConcurrencyPrefix => "Perlindungan konkurensi: ",
+            Self::ConcurrencyNotePrefix => "  · ",
+            Self::ConcurrencyNotChecked => {
+                "Perlindungan konkurensi: belum diperiksa (baca/tulis tidak lolos)"
+            }
+            Self::CloudHasData => {
+                "Cloud: data sinkronisasi sudah ada (komputer kedua harus memasukkan kata sandi utama untuk membukanya)"
+            }
+            Self::CloudEmpty => "Cloud: belum ada data sinkronisasi",
+            Self::CheckOkMiddle => ": berhasil — ",
+            Self::CheckFailedMiddle => ": gagal — ",
+            Self::ConcurrencyConditional => {
+                "Penulisan kondisional didukung (server menjamin atomisitas)"
+            }
+            Self::ConcurrencyReadBeforeWrite => {
+                "Penulisan kondisional tidak didukung (baca sebelum tulis; mungkin tetap menimpa)"
+            }
+            Self::StatusPrefix => "Status: ",
+            Self::SummaryPrefix => "Ringkasan: ",
+            Self::BackupPrefix => "Cadangan: ",
+            Self::ConflictCountPrefix => "Konflik: ",
+            Self::ConflictCountSuffix => " item:",
+            Self::MoreConflictsPrefix => "  …dan ",
+            Self::MoreConflictsSuffix => " lagi",
+            Self::WillDelete => "Akan dihapus:",
+            Self::DeletionSamplePrefix => "  · ",
+            Self::DeletionSampleMiddle => ": ",
+            Self::ConflictKeySeparator => ": ",
+            Self::MoreDeletionsPrefix => "  …dan ",
+            Self::MoreDeletionsSuffix => " lagi",
+            Self::StatusCompleted => "Selesai",
+            Self::StatusLocalChanged => "Perubahan lokal",
+            Self::StatusNeedsConfirmation => "Perlu konfirmasi",
+            Self::StatusCancelled => "Dibatalkan",
+            Self::AppliedPrefix => "Diterapkan: host ditambahkan ",
+            Self::AppliedUpdated => "/diperbarui",
+            Self::AppliedDeleted => "/dihapus",
+            Self::AppliedIdentitiesPrefix => "; kredensial ditambahkan",
+            Self::AppliedGroupsPrefix => "; grup ditambahkan",
+            Self::AppliedProxiesPrefix => "; proksi ditambahkan",
+            Self::AppliedSettingsPrefix => "; pengaturan ",
+            Self::AppliedKnownHostsPrefix => " item; known_hosts ",
+            Self::AppliedConflictsPrefix => " entri; konflik ",
+            Self::AppliedSuffix => " entri",
+            Self::SkippedHostKeysPrefix => "; dilewati ",
+            Self::SkippedHostKeysSuffix => " catatan host key yang mencurigakan",
+            Self::KeptDeletion => "Dipertahankan: penghapusan (catatan ini dihapus di sisi lain)",
+            Self::ConflictUnreadable => {
+                "Catatan konflik ini tidak dapat didekripsi: mungkin disimpan di komputer lain atau di bawah akun Windows lain, atau data rusak. Tidak dapat dipakai untuk memulihkan atau mengadopsi apa pun; Anda dapat membersihkannya setelah mengakuinya."
+            }
+            Self::KeptChangePrefix => "Dipertahankan: ",
+            Self::KeptChangeMiddle => " perubahan: ",
+            Self::OtherLastContentPrefix => "Salinan lain: konten terakhir di ",
+            Self::OtherLastContentMiddle => ": ",
+            Self::OtherChangePrefix => "Salinan lain: ",
+            Self::OtherChangeMiddle => " perubahan: ",
+            Self::EntityHost => "Host",
+            Self::EntityGroup => "Grup",
+            Self::EntityIdentity => "Kredensial",
+            Self::EntityProxy => "Proksi",
+            Self::EntityKnownHost => "Host key",
+            Self::EntitySetting => "Pengaturan",
+            Self::ThisComputer => "komputer ini",
+            Self::OtherComputerPrefix => "komputer lain (",
+            Self::OtherComputerSuffix => ")",
+            Self::OtherComputer => "komputer lain",
+            Self::UnsupportedProviderPrefix => {
+                "Penyimpanan sinkronisasi yang tersimpan di komputer ini adalah "
+            }
+            Self::UnsupportedProviderSuffix => {
+                ", yang belum dapat diubah jendela native; menyimpan penyimpanan lain akan menggantinya."
+            }
+            Self::NoSyncDatabase => "Belum ada database sinkronisasi di komputer ini",
+            Self::WindowTitle => "Pengaturan Sinkronisasi",
+        }
+    }
 }
 
 /// 同步结果里最多列几条冲突摘要。

@@ -8,12 +8,13 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// 提示的语言：只有简体中文和英文。
+/// 提示的语言：简体中文、英文和印尼文。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
     #[default]
     Zh,
     En,
+    Id,
 }
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
@@ -24,6 +25,7 @@ pub fn set_language(language: Language) {
         match language {
             Language::Zh => 0,
             Language::En => 1,
+            Language::Id => 2,
         },
         Ordering::Relaxed,
     );
@@ -32,11 +34,12 @@ pub fn set_language(language: Language) {
 pub fn language() -> Language {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::En,
+        2 => Language::Id,
         _ => Language::Zh,
     }
 }
 
-/// 一条文案的两个语言版本；`{name}` 是参数占位符（设备名、系统错误原文等原样填进去）。
+/// 一条文案的语言版本；`{name}` 是参数占位符（设备名、系统错误原文等原样填进去）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Text {
     PlaintextNotice,
@@ -199,6 +202,73 @@ impl Text {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::PlaintextNotice => {
+                "\x1b[33m[Perhatian] Telnet tidak terenkripsi: nama pengguna, kata sandi, dan semua konten melintasi jaringan dalam teks terbuka. Gunakan hanya di jaringan tepercaya.\x1b[0m\r\n"
+            }
+            Self::RawTcpNotice => {
+                "\x1b[33m[Perhatian] Koneksi TCP mentah: tanpa negosiasi Telnet dan tanpa enkripsi; konten dikirim dalam teks terbuka.\x1b[0m\r\n"
+            }
+            Self::InputDropped => {
+                "\r\n\x1b[31m[Sisi remote saat ini tidak menerima input; beberapa ketikan terbuang]\x1b[0m\r\n"
+            }
+            Self::SerialOpened => "\x1b[90m[Dibuka {label}: {framing}]\x1b[0m\n",
+            Self::WriteTimeout => {
+                "\r\n\x1b[31m[Tulis {label} timeout: perangkat tidak pernah meloloskan data (apakah pengaturan flow control benar?)]\x1b[0m\r\n"
+            }
+            Self::BreakFailed => "\r\n\x1b[31m[{label}: gagal mengirim Break: {error}]\x1b[0m\r\n",
+            Self::ReadEventFailed => "Tidak dapat memakai {label}: gagal membuat read event",
+            Self::WriteEventFailed => "Tidak dapat memakai {label}: gagal membuat write event",
+            Self::ReadFailed => "Baca gagal: {error}",
+            Self::WriteFailed => "Tulis gagal: {error}",
+            Self::OpenFailed => "Buka gagal",
+            Self::ListLabel => "Daftar port serial",
+            Self::FlowNone => "tanpa flow control",
+            Self::FlowSoftware => "Flow control XON/XOFF",
+            Self::FlowHardware => "Flow control RTS/CTS",
+            Self::FramingLine => "{bits}, {flow}",
+            Self::ErrInvalidName => {
+                "Nama perangkat serial \"{name}\" tidak valid: masukkan nama port COM seperti COM3"
+            }
+            Self::ErrNotFound => {
+                "{device} tidak ada: perangkat belum tercolok, atau nama salah (periksa port COM saat ini di \"Ports\" Device Manager)"
+            }
+            Self::ErrBusy => {
+                "{device} sedang dipakai program lain (atau akses ditolak): tutup program yang memakainya, lalu hubungkan lagi"
+            }
+            Self::ErrDisconnected => {
+                "{device} terputus: perangkat mungkin dicabut, atau driver gagal"
+            }
+            Self::ErrNotASerialPort => {
+                "{device} bukan perangkat serial dan tidak dapat dibuka sebagai serial"
+            }
+            Self::ErrUnsupportedSettings => {
+                "{device} tidak menerima pengaturan serial ini (driver menolak baud rate atau framing): coba kombinasi baud rate / bit data / parity / bit stop lain"
+            }
+            Self::ErrOs => "Tidak dapat memakai {device}: {what} (kode kesalahan sistem {code})",
+            Self::ErrInvalidNameUnix => {
+                "Nama perangkat serial \"{name}\" tidak valid: masukkan path perangkat seperti /dev/ttyUSB0"
+            }
+            Self::ErrNotFoundUnix => {
+                "{device} tidak ada: perangkat belum tercolok, atau nama salah (jalankan ls /dev/tty* di terminal untuk melihat perangkat serial saat ini)"
+            }
+            Self::ErrBusyUnix => {
+                "{device} sedang dipakai program lain: tutup program yang memakainya (misalnya terminal serial lain, atau ModemManager), lalu hubungkan lagi"
+            }
+            Self::ErrPermission => {
+                "Tidak ada izin membuka {device}: pengguna Anda harus dalam grup {group}. Jalankan sudo usermod -aG {group} $USER di terminal, lalu keluar dan masuk lagi agar berlaku"
+            }
+            Self::WindowsOnly => "Port serial hanya didukung di Windows dan Linux",
+            Self::RemoteWriteClosed => "Gagal menulis ke sisi remote: koneksi tertutup",
+            Self::RemoteWriteFailed => "Gagal menulis ke sisi remote: {error}",
+            Self::RemoteReadFailed => "Gagal membaca dari sisi remote: {error}",
+            Self::NegotiationFlood => {
+                "Server mengirim terlalu banyak permintaan negosiasi dan balasan tertunda melebihi batas; koneksi ditutup"
+            }
+        }
+    }
 }
 
 /// 取某个语言的文案并填参数。
@@ -206,6 +276,7 @@ pub(crate) fn render(lang: Language, text: Text, params: &[(&str, &str)]) -> Str
     let mut out = match lang {
         Language::Zh => text.zh(),
         Language::En => text.en(),
+        Language::Id => text.id(),
     }
     .to_owned();
     for (name, value) in params {

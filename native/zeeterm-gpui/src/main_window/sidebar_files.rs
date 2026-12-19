@@ -57,6 +57,16 @@ impl Msg for SidebarFilesMsg {
             }
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TabHosts => "Host",
+            Self::TabFiles => "Berkas",
+            Self::NoSession => {
+                "Tidak ada terminal SSH untuk ditampilkan. Beralih ke tab terminal SSH dan berkasnya akan muncul di sini."
+            }
+        }
+    }
 }
 
 /// 左侧模式下，打开文件面板的入口（标题栏文件图标、Ctrl+Shift+F、`toggle_sftp_dock`）要做什么。

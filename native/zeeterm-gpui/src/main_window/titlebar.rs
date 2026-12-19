@@ -238,6 +238,33 @@ impl Msg for TitlebarMsg {
             Self::ViaJump => " (via jump host)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Menghubungkan",
+            Self::Connected => "Terhubung",
+            Self::Disconnected => "Terputus",
+            Self::EmptyTab => "Tab Kosong",
+            Self::ExpandSidebar => "Perluas Bilah Sisi",
+            Self::CollapseSidebar => "Ciutkan Bilah Sisi",
+            Self::Hosts => "Host",
+            Self::AiAssistant => "Asisten AI (Ctrl+Shift+A)",
+            Self::Files if cfg!(target_os = "macos") => "Berkas (Cmd+Shift+F)",
+            Self::Files => "Berkas (Ctrl+Shift+F)",
+            Self::FilesSshOnly => "Berkas (host SSH saja)",
+            Self::Settings if cfg!(target_os = "macos") => "Pengaturan & Manajemen (Cmd+,)",
+            Self::Settings => "Pengaturan & Manajemen (Ctrl+,)",
+            Self::NewTab if cfg!(target_os = "macos") => "Tab Baru (Cmd+T)",
+            Self::NewTab => "Tab Baru (Ctrl+Shift+T)",
+            Self::AiRunning => "AI menjalankan perintah di terminal ini",
+            Self::CloseTab => "Tutup Tab",
+            Self::BackToMain => "Kembali ke Jendela Utama",
+            Self::BackTip => {
+                "Pindahkan tab saat ini kembali ke jendela utama (koneksi dan transfer tetap berjalan)"
+            }
+            Self::ViaJump => " (via jump host)",
+        }
+    }
 }
 
 fn status_title(status: TabStatus) -> &'static str {

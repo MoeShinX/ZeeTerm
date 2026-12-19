@@ -330,6 +330,32 @@ impl Msg for ShellMsg {
             Self::BuiltinRulePrefix => "Built-in rule: ",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::SearchHosts => "Cari host",
+            Self::SearchVaultLong => {
+                "Cari nama host, alamat, atau tag — tekan Enter untuk terhubung"
+            }
+            Self::ManageSearch => "Cari berdasarkan nama atau alamat",
+            Self::QuickTargetPlaceholder => "user@host atau user@host:port",
+            Self::ConnSearch => "Cari berdasarkan alamat, port, atau nama proses",
+            Self::ProcSearch => "Cari berdasarkan PID, pengguna, atau perintah",
+            Self::SerialDuplicateBlocked => {
+                "Port serial hanya dapat terbuka di satu tab, jadi tidak dapat digandakan"
+            }
+            Self::NothingToDuplicate => {
+                "Tab ini belum terhubung ke host, jadi tidak ada yang digandakan"
+            }
+            Self::BreakSent => "Break terkirim",
+            Self::BreakNotConnected => "Tab ini tidak terhubung, jadi Break tidak dapat dikirim",
+            Self::CopiedPrefix => "Disalin: ",
+            Self::NoAddressToCopy => "Tab ini tidak memiliki alamat untuk disalin",
+            Self::NoHostRecord => "Tab ini tidak memiliki catatan host yang cocok",
+            Self::ForbiddenFragmentPrefix => "Fragmen terlarang #",
+            Self::BuiltinRulePrefix => "Aturan bawaan: ",
+        }
+    }
 }
 
 pub struct MainWindow {

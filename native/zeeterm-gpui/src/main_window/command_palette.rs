@@ -130,6 +130,45 @@ impl Msg for PaletteMsg {
             Self::KwAbout => "about version update license",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::Placeholder => "Cari host, tab terbuka, perintah cepat, atau pengaturan…",
+            Self::Empty => "Tidak ada host, perintah, atau pengaturan yang cocok.",
+            Self::Hint => "↑↓ Pilih · Enter Jalankan · Esc Tutup",
+            Self::GroupTab => "Tab",
+            Self::GroupHost => "Host",
+            Self::GroupQuick => "Perintah Cepat",
+            Self::GroupSettings => "Pengaturan",
+            Self::GroupAction => "Tindakan",
+            Self::ActionNewTab => "Tab Kosong Baru",
+            Self::ActionNewTabSub => "Buka tab terminal baru",
+            Self::ActionToggleAi => "Alihkan Asisten AI",
+            Self::ActionToggleAiSub => "Tampilkan atau sembunyikan panel AI",
+            Self::ActionToggleFiles => "Alihkan Panel Berkas SFTP",
+            Self::ActionToggleFilesSub => {
+                "Tampilkan atau sembunyikan penjelajah berkas untuk host ini"
+            }
+            Self::ActionListeningPorts => "Periksa Port Mendengarkan Remote",
+            Self::ActionListeningPortsSub => "Daftar port LISTEN remote dan teruskan secara lokal",
+            Self::TabActiveTag => "Aktif",
+            Self::BroadcastTag => " (broadcast)",
+            Self::KwKeychain => "keychain identitas kata sandi kunci ssh",
+            Self::KwQuickCommands => "perintah cepat",
+            Self::KwProxies => "proksi socks5 http",
+            Self::KwForwards => "terowongan penerusan port",
+            Self::KwGeneral => "umum bahasa startup keluar konfirmasi tutup",
+            Self::KwAppearance => "tampilan tema skin gelap terang warna",
+            Self::KwTerminal => "font terminal kursor tempel sorot log",
+            Self::KwNetwork => "jaringan sambung ulang keepalive pool latensi x11",
+            Self::KwSftp => "berkas sftp konkurensi transfer",
+            Self::KwAi => "asisten ai model agen bawaan claude codex",
+            Self::KwSecurity => "keamanan kunci timeout",
+            Self::KwSync => "webdav s3 gist onedrive sinkronisasi cadangan pulihkan",
+            Self::KwShortcuts => "pintasan ikatan tombol",
+            Self::KwAbout => "tentang versi pembaruan lisensi",
+        }
+    }
 }
 
 pub fn placeholder() -> &'static str {

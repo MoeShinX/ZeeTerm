@@ -164,6 +164,32 @@ impl Msg for CloseMsg {
             Self::Cancel => "Cancel",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::TitleTabLead => "Tutup ",
+            Self::TitleTabTail => "?",
+            Self::TitleManyLead => "Tutup ",
+            Self::TitleManyTail => "?",
+            Self::TitlePane => "Tutup panel ini?",
+            Self::BodyLead => "Ini akan memutuskan ",
+            Self::BodyTail => ", dan perintah apa pun yang berjalan di dalamnya akan berakhir.",
+            Self::ConnectionUnit => "",
+            Self::TabUnit => "",
+            Self::Affected => "Terdampak",
+            Self::MoreLead => ", ",
+            Self::QuoteOpen => "“",
+            Self::QuoteClose => "”",
+            Self::ListSep => ", ",
+            Self::Colon => ": ",
+            Self::AiOne => "AI bekerja di terminal ini.",
+            Self::AiMany => "AI bekerja di sebagian terminal ini.",
+            Self::DontAsk => "Jangan tanya lagi",
+            Self::DontAskHint => "Anda dapat mengaktifkannya lagi di Pengaturan → Terminal.",
+            Self::Close => "Tutup",
+            Self::Cancel => "Batal",
+        }
+    }
 }
 
 /// 指定语言取文案：文字拼装不碰进程级的当前语言，两种语言都能在单元测试里并行验证。
@@ -171,6 +197,7 @@ fn m(lang: Lang, key: CloseMsg) -> &'static str {
     match lang {
         Lang::Zh => key.zh(),
         Lang::En => key.en(),
+        Lang::Id => key.id(),
     }
 }
 
@@ -179,6 +206,7 @@ fn counted(lang: Lang, n: usize, unit: CloseMsg, one: &str, many: &str) -> Strin
     match lang {
         Lang::Zh => format!("{n}{}", m(lang, unit)),
         Lang::En => format!("{n} {}", if n == 1 { one } else { many }),
+        Lang::Id => format!("{n} {one}"),
     }
 }
 

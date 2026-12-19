@@ -198,6 +198,29 @@ impl Msg for HostDeleteMsg {
             Self::HostCountSuffix => " other host(s)",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::RemovedPasswordsPrefixOne => "Kata sandinya ",
+            Self::RemovedPasswordsSuffixOne => {
+                " tidak dipakai host lain mana pun sehingga juga akan dihapus."
+            }
+            Self::RemovedPasswordsPrefixMany => "Kata sandinya ",
+            Self::RemovedPasswordsSuffixMany => {
+                " tidak dipakai host lain mana pun dan juga akan dihapus."
+            }
+            Self::NameJoiner => ", ",
+            Self::KeptPasswordPrefix => "Kata sandi “",
+            Self::KeptPasswordMid => "” masih dipakai oleh ",
+            Self::KeptPasswordSuffix => "; mempertahankannya.",
+            Self::KeysKeptPrefix => "Kunci yang dipakai tidak dihapus: ",
+            Self::KeysKeptSuffix => ".",
+            Self::DeleteFailedPrefix => "Tidak dapat menghapus kata sandi “",
+            Self::DeleteFailedMid => "”: ",
+            // 英文界面下 `count()` 用后面的 one/many 参数，这个后缀不会出现。
+            Self::HostCountSuffix => " host lain",
+        }
+    }
 }
 
 /// 实际删除的结果。

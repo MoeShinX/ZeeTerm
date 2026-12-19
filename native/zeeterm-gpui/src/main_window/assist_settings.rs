@@ -169,6 +169,61 @@ impl Msg for AssistSettingsMsg {
             Self::OpenSettings => "More settings...",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::CardTitle => "Saran Perintah",
+            Self::CardDescription => {
+                "Saat Anda mengetik perintah di terminal, menawarkan saran dari perintah yang dijalankan di host ini dan perintah cepat Anda. Muncul hanya bila sesi menyediakan tanda baris input (atau integrasi Bash / Zsh diaktifkan untuk sesi ini). Tab bawaan, tombol panah, dan Enter tidak terpengaruh, dan tidak ada apa pun yang pernah dijalankan otomatis."
+            }
+            Self::AutoTitle => "Saran otomatis",
+            Self::AutoDescription => {
+                "Bila mati, saran langsung tertutup dan input terminal tidak lagi dilacak."
+            }
+            Self::HistoryTitle => "Rekam riwayat perintah",
+            Self::HistoryDescriptionHost => {
+                "Riwayat hanya di memori: disimpan terpisah tiap host, tidak pernah ditulis ke disk atau disinkronkan, dan tidak pernah diimpor dari riwayat shell remote. Perintah yang diawali spasi dan perintah yang tampak berisi kata sandi atau token tidak direkam. Mematikan ini juga membersihkan riwayat."
+            }
+            Self::HistoryDescriptionGlobal => {
+                "Riwayat hanya di memori: satu riwayat bersama semua host, tidak pernah ditulis ke disk atau disinkronkan, dan tidak pernah diimpor dari riwayat shell remote. Perintah yang diawali spasi dan perintah yang tampak berisi kata sandi atau token tidak direkam. Mematikan ini juga membersihkan riwayat."
+            }
+            Self::ScopeTitle => "Cakupan riwayat",
+            Self::ScopeDescription => {
+                "Bila bersama, perintah yang dijalankan di host lain muncul sebagai saran di tiap host. Tiap cakupan menyimpan riwayatnya sendiri, jadi beralih tidak membuang yang disimpan yang lain."
+            }
+            Self::ScopeHost => "Terpisah per host",
+            Self::ScopeGlobal => "Dipakai bersama semua host",
+            Self::AutoIntegrationTitle => "Aktifkan integrasi shell setelah terhubung",
+            Self::AutoIntegrationDescription => {
+                "Khusus SSH, mati secara default. Setelah terhubung, login shell diprobe di kanal terpisah dan hanya Bash / Zsh yang dihitung. Skrip dikirim sekali, hanya bila sesi berada di prompt idle dan Anda belum mengetik apa pun; bila tidak terjadi dalam 15 detik, menyerah. Skrip diawali spasi, hanya berlaku sesi ini, dan tidak mengubah berkas rc; setelah masuk Anda akan melihat baris itu terpantul sekali di layar."
+            }
+            Self::KeyTitle => "pintasan \"Pilih saran\"",
+            Self::KeyDescription => {
+                "Tidak terikat secara default. Setelah terikat, tekan saat saran tampil untuk masuk mode pilih (pilih dengan atas/bawah, isi dengan Tab / Enter). Konteks ini akan mencegat kombinasi tersebut; tidak lagi dikirim ke program remote."
+            }
+            Self::KeyUnbound => "Tidak terikat",
+            Self::KeySet => "Atur...",
+            Self::KeyClear => "Bersihkan",
+            Self::KeyListening => {
+                "Tekan kombinasi (memerlukan Ctrl, Alt, atau Cmd), Esc untuk membatalkan..."
+            }
+            Self::KeyCancel => "Batal",
+            Self::KeyNeedsModifier => {
+                "Kombinasi itu akan bentrok dengan pengetikan normal: memerlukan Ctrl, Alt, atau Cmd, dan tidak boleh Esc, Enter, atau Tab."
+            }
+            Self::KeyBound => "Terikat. Konteks ini akan mencegat kombinasi tersebut.",
+            Self::KeyCleared => "Ikatan dibersihkan.",
+            Self::ClearTitle => "Bersihkan riwayat",
+            Self::ClearDescription => {
+                "Hanya membersihkan riwayat perintah di memori; riwayat bilah tulis dan perintah cepat tidak tersentuh."
+            }
+            Self::ClearCurrent => "Bersihkan target ini",
+            Self::ClearAll => "Bersihkan semua",
+            Self::ClearedPrefix => "Dibersihkan ",
+            Self::ClearedSuffix => " entri riwayat.",
+            Self::OpenSettings => "Pengaturan lain...",
+        }
+    }
 }
 
 fn scope_label(scope: HistoryScope) -> AssistSettingsMsg {
@@ -637,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn every_message_has_both_languages_and_the_interception_notice_is_stated() {
+    fn every_message_has_all_three_languages_and_the_interception_notice_is_stated() {
         use AssistSettingsMsg::*;
         for msg in [
             CardTitle,
@@ -673,6 +728,7 @@ mod tests {
         ] {
             assert!(!msg.zh().is_empty(), "{msg:?}");
             assert!(!msg.en().is_empty(), "{msg:?}");
+            assert!(!msg.id().is_empty(), "{msg:?}");
         }
         assert!(KeyDescription.zh().contains("此上下文将拦截该组合"));
         assert!(KeyBound.zh().contains("此上下文将拦截该组合"));

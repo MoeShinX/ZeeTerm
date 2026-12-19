@@ -166,6 +166,61 @@ impl Msg for ProxiesMsg {
             Self::ConfirmDelete => "Confirm Delete",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match *self {
+            Self::NoStoredPasswordPrefix => "\"",
+            Self::NoStoredPasswordSuffix => "\" tidak memiliki kata sandi tersimpan",
+            Self::DeleteAgainPrefix => "Klik \"Konfirmasi Hapus\" lagi untuk menghapus ",
+            Self::InUsePrefix => "",
+            Self::InUseCountStart => " host memakai proksi \"",
+            Self::InUseNameEnd => "\": ",
+            Self::InUseSuffix => ". Ganti ke proksi lain atau koneksi langsung sebelum menghapus",
+            Self::ListSeparator => ", ",
+            Self::DefaultProxyWarning => {
+                "; ini proksi SSH default, dan setelah dihapus default menjadi tanpa proksi"
+            }
+            Self::NamePlaceholder => "Nama",
+            Self::HostPlaceholder => "Alamat proksi",
+            Self::PortPlaceholder => "Port",
+            Self::UsernamePlaceholder => "Nama pengguna (opsional)",
+            Self::PasswordPlaceholder => "Kata sandi (kosongkan untuk mempertahankan)",
+            Self::DbOpenFailed => {
+                "Tidak dapat membuka pustaka proksi (apakah direktori data dapat ditulis?)"
+            }
+            Self::CountSuffix => " proksi",
+            Self::ReadFailedPrefix => "Tidak dapat membaca proksi: ",
+            Self::SavedPrefix => "Tersimpan ",
+            Self::DeletedPrefix => "Dihapus ",
+            Self::ReadHostsCheckFailedPrefix => {
+                "Tidak dapat membaca host untuk memeriksa pemakaiannya: "
+            }
+            Self::SelectProxyFirst => "Pilih proksi dalam daftar dulu",
+            Self::ClearAgainPrefix => {
+                "Klik \"Konfirmasi Bersihkan\" lagi untuk membersihkan kata sandi tersimpan di \""
+            }
+            Self::ClearAgainSuffix => "\" (tidak dapat dibatalkan)",
+            Self::ClearedPrefix => "Kata sandi tersimpan di \" dibersihkan",
+            Self::ClearedSuffix => "\"",
+            Self::SecretStoredSuffix => " · Kata sandi tersimpan",
+            Self::NameLabel => "Nama",
+            Self::HostLabel => "Alamat",
+            Self::PortLabel => "Port",
+            Self::UsernameLabel => "Nama pengguna",
+            Self::PasswordLabel => "Kata Sandi",
+            Self::KindLabel => "Tipe",
+            Self::ConfirmClear => "Konfirmasi Bersihkan",
+            Self::ClearSecret => "Bersihkan Kata Sandi Tersimpan",
+            Self::Hint => {
+                "Kata sandi dienkripsi dengan DPAPI dan tidak pernah ditampilkan di jendela; kosongkan untuk mempertahankan yang sekarang, atau klik \"Bersihkan Kata Sandi Tersimpan\" untuk menghapusnya."
+            }
+            Self::Title => "Pustaka Proksi",
+            Self::New => "Baru",
+            Self::Save => "Simpan",
+            Self::Delete => "Hapus",
+            Self::ConfirmDelete => "Konfirmasi Hapus",
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
