@@ -1049,6 +1049,1069 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
     })
 }
 
+/// key → 印尼文模板；没有这个 key 返回 `None`。
+pub(crate) fn indonesian(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "store.jump_host_self" => "Host tidak dapat menjadi jump host bagi dirinya sendiri",
+        "store.jump_host_not_ssh_in_use" => {
+            "Host ini dipakai sebagai jump host oleh {users}; hanya host SSH yang dapat menjadi jump host"
+        }
+        "store.host_type_switch" => {
+            "Host serial dan host jaringan (SSH / Telnet) tidak dapat diubah satu sama lain; buat host baru saja"
+        }
+        "store.tags_serialize" => "Gagal menyerialkan tag: {cause}",
+        "store.jump_chain_cycle" => "Rantai jump host berputar: id host {id} muncul dua kali",
+        "store.jump_host_protocol" => {
+            "Jump host \"{name}\" adalah host {protocol}; jump host harus host SSH"
+        }
+        "store.jump_chain_too_deep" => {
+            "Jump host maksimal {max} tingkat yang diizinkan; rantai host ini terlalu dalam"
+        }
+        "store.serial_no_login_info" => "Host serial tidak memiliki info masuk jaringan",
+        "store.identity_is_ai_key" => {
+            "Kredensial ini adalah API key endpoint ZeePilot dan tidak dapat dipakai untuk host."
+        }
+        "store.key_auth_without_identity" => {
+            "Host \"{label}\" memakai autentikasi private key tetapi tidak ada kredensial yang dipilih"
+        }
+        "store.identity_no_key_path" => {
+            "Kredensial \"{name}\" tidak memiliki path berkas private key"
+        }
+        "store.identity_no_key_content" => {
+            "Kredensial \"{name}\" tidak memiliki konten private key"
+        }
+        "store.identity_not_key" => {
+            "Kredensial \"{name}\" bukan kredensial private key dan tidak dapat dipakai untuk autentikasi kunci"
+        }
+        "store.identity_not_password" => {
+            "Kredensial \"{name}\" bukan kredensial kata sandi dan tidak dapat dipakai untuk autentikasi kata sandi (isinya akan dikirim ke server sebagai kata sandi)"
+        }
+        "store.host_name_empty" => "Nama host tidak boleh kosong",
+        "input.port_range" => "Port harus antara 1 dan 65535",
+        "input.username_empty" => "Nama pengguna tidak boleh kosong",
+        "input.address_empty" => "Alamat tidak boleh kosong",
+        "input.address_too_long" => "Alamat terlalu panjang",
+        "input.address_bad_whitespace" => {
+            "Alamat tidak boleh berisi whitespace atau karakter kontrol: hanya nama domain, alamat IPv4, atau IPv6 yang diizinkan"
+        }
+        "input.address_bad_char" => {
+            "Alamat tidak boleh berisi '{ch}': hanya nama domain, alamat IPv4, atau IPv6 yang diizinkan"
+        }
+        "store.group_name_empty" => "Nama grup tidak boleh kosong",
+        "store.group_own_parent" => "Grup tidak dapat menjadi induknya sendiri",
+        "store.group_move_into_child" => "Grup tidak dapat dipindahkan ke bawah subgrupnya sendiri",
+        "input.name_too_long_64" => "Nama maksimal 64 karakter",
+        "store.forward_bind_bad" => "Alamat dengar tidak valid: {value}",
+        "store.forward_dest_bad" => "Alamat target tidak boleh kosong atau berisi spasi",
+        "store.forward_remote_port_taken" => {
+            "Host ini sudah memiliki penerusan remote yang mendengarkan di port {port}"
+        }
+        "input.unknown_forward_kind" => "Tipe penerusan tidak diketahui: {value}",
+        "input.unknown_auth_method" => "Metode autentikasi tidak diketahui: {value}",
+        "input.unknown_identity_kind" => "Tipe kredensial tidak diketahui: {value}",
+        "input.unknown_proxy_strategy" => "Strategi proksi tidak diketahui: {value}",
+        "input.unknown_proxy_kind" => "Tipe proksi tidak diketahui: {value}",
+        "input.unknown_protocol" => "Protokol koneksi tidak diketahui: {value}",
+        "input.unknown_endpoint_kind" => "Tipe endpoint tidak diketahui: {value}",
+        "store.proxy_name_empty" => "Nama proksi tidak boleh kosong",
+        "store.proxy_address_empty" => "Alamat proksi tidak boleh kosong",
+        "store.proxy_password_not_utf8" => "Kata sandi proksi hasil dekripsi bukan UTF-8: {cause}",
+        "quick.no_whitespace" => "Alamat tidak boleh berisi whitespace",
+        "quick.ipv6_missing_bracket" => "Alamat IPv6 tidak memiliki tanda kurung tutup ']'",
+        "quick.after_bracket" => "Hanya nomor port yang boleh mengikuti ']', diterima '{after}'",
+        "quick.ipv6_needs_bracket" => {
+            "Alamat IPv6 harus dibungkus tanda kurung, mis. root@[::1]:2222"
+        }
+        "quick.port_twice" => "Port diberikan dua kali: pakai -p atau :port, dan hanya sekali",
+        "quick.unsupported_option" => {
+            "Opsi ssh '{option}' tidak didukung; hubungkan cepat hanya menerima user@host plus port -p"
+        }
+        "ai.endpoint_name_bad" => "Nama endpoint tidak boleh kosong atau lebih dari 100 karakter",
+        "ai.endpoint_url_bad" => {
+            "URL endpoint harus diawali http:// atau https:// dan tidak boleh berisi spasi atau karakter kontrol"
+        }
+        "ai.default_model_bad" => "Nama model default tidak valid",
+        "ai.model_name_bad" => {
+            "Nama model tidak valid (terlalu panjang atau berisi karakter kontrol)"
+        }
+        "ai.models_too_many" => "Terlalu banyak model yang dimasukkan manual (maksimal 200)",
+        "ai.overrides_too_many" => "Terlalu banyak override kemampuan manual (maksimal 200)",
+        "ai.override_model_bad" => "Override kemampuan manual memiliki nama model tidak valid",
+        "ai.no_key_only_openai" => "Hanya endpoint kompatibel OpenAI yang dapat melewatkan API key",
+        "ai.preset_id_bad" => "ID preset tidak valid",
+        "protocol.serial_no_identity" => "Host serial tidak dapat memakai kredensial",
+        "protocol.serial_no_proxy" => "Host serial tidak dapat memakai proksi",
+        "protocol.serial_no_jump" => "Host serial tidak dapat memakai jump host",
+        "protocol.password_only" => {
+            "Host {protocol} hanya mendukung autentikasi kata sandi (Anda dapat mengosongkan kredensial dan akan ditanya saat terhubung)"
+        }
+        "protocol.credential_not_password" => {
+            "Kredensial \"{name}\" bukan kredensial kata sandi; host {protocol} hanya dapat memakai kredensial kata sandi"
+        }
+        "protocol.terminal_type_bad" => {
+            "Tipe terminal harus 1-{max} karakter ASCII terlihat (misalnya {example})"
+        }
+        "protocol.auto_login_needs_patterns" => {
+            "Dengan auto-login aktif, prompt nama pengguna dan prompt kata sandi masing-masing memerlukan minimal satu aturan cocok"
+        }
+        "protocol.auto_login_needs_user" => {
+            "Dengan auto-login aktif, nama pengguna tidak boleh kosong"
+        }
+        "protocol.serial_device_empty" => {
+            if cfg!(windows) {
+                "Masukkan nama perangkat serial (misalnya COM3)"
+            } else {
+                "Masukkan path perangkat serial (misalnya /dev/ttyUSB0)"
+            }
+        }
+        "protocol.serial_device_bad" => {
+            "Nama perangkat serial maksimal {max} karakter dan tidak boleh berisi karakter kontrol"
+        }
+        "protocol.baud_range" => "Baud rate harus antara {min} dan {max}",
+        "protocol.serial_five_two" => "5 bit data tidak dapat digabungkan dengan 2 bit stop",
+        "protocol.serial_one_half" => "1.5 bit stop hanya dapat digabungkan dengan 5 bit data",
+        "protocol.username_patterns_too_many" => {
+            "Pola prompt nama pengguna maksimal {max} yang diizinkan"
+        }
+        "protocol.username_pattern_bad" => {
+            "Tiap pola prompt nama pengguna maksimal {max} karakter dan tidak boleh berisi karakter kontrol"
+        }
+        "protocol.password_patterns_too_many" => {
+            "Pola prompt kata sandi maksimal {max} yang diizinkan"
+        }
+        "protocol.password_pattern_bad" => {
+            "Tiap pola prompt kata sandi maksimal {max} karakter dan tidak boleh berisi karakter kontrol"
+        }
+        "protocol.x11_ssh_only" => {
+            "Penerusan X11 hanya tersedia untuk host SSH; host {protocol} tidak dapat mengaktifkannya"
+        }
+        "protocol.no_telnet_options" => "Host {protocol} tidak dapat membawa opsi Telnet",
+        "protocol.no_serial_options" => "Host {protocol} tidak dapat membawa opsi serial",
+        "protocol.jump_must_be_ssh" => {
+            "Jump host harus host SSH, tetapi host {protocol} yang dipilih"
+        }
+        "protocol.options_serialize" => "Gagal menyerialkan opsi protokol: {cause}",
+        "store.identity_name_empty" => "Nama kredensial tidak boleh kosong",
+        "store.keyfile_needs_path" => "Kredensial berkas private key memerlukan path",
+        "store.identity_kind_change_needs_secret" => {
+            "Saat mengganti tipe kredensial, masukkan lagi kata sandi atau private key; konten tersimpan tidak dibawa ke tipe baru"
+        }
+        "store.this_identity_no_key_path" => {
+            "Kredensial ini tidak memiliki path berkas private key"
+        }
+        "store.private_key_file_unreadable" => {
+            "Tidak dapat membaca berkas private key {path}: {cause}"
+        }
+        "store.identity_no_public_key" => {
+            "Kredensial ini bukan private key, jadi tidak memiliki kunci publik"
+        }
+        "store.identity_not_imported_key" => {
+            "Kredensial \"{name}\" bukan private key hasil impor dan tidak dapat menyimpan passphrase"
+        }
+        "store.identity_no_key_content_yet" => {
+            "Kredensial ini belum memiliki konten private key hasil impor; tempel private key sebelum mengatur passphrase"
+        }
+        "store.identity_secret_not_utf8" => "Kredensial hasil dekripsi bukan UTF-8: {cause}",
+        "store.order_duplicate_id" => "Daftar urutan berisi id {id} dua kali",
+        "store.order_hosts_same_group" => "Host hanya dapat diurutkan ulang dalam grup yang sama",
+        "store.order_groups_same_parent" => {
+            "Grup hanya dapat diurutkan ulang di bawah grup induk yang sama"
+        }
+        "store.ssh_user_required" => {
+            "Nama pengguna host SSH tidak boleh kosong; isi nama pengguna dulu"
+        }
+        "store.dpapi_protect_failed" => "CryptProtectData gagal: {cause}",
+        "store.dpapi_unprotect_failed" => "CryptUnprotectData gagal: {cause}",
+        "store.vault_unavailable" => {
+            "Keyring sistem (atau berkas kunci lokal) tidak dapat dipakai sekarang, jadi kata sandi tersimpan tidak dapat dienkripsi atau didekripsi: {cause}"
+        }
+        "store.vault_corrupt" => {
+            "Kunci enkripsi kata sandi tersimpan atau ciphertext rusak atau tidak cocok: {cause}"
+        }
+        "store.vault_crypto_failed" => "Enkripsi kata sandi gagal: {cause}",
+        "store.vault_locked" => {
+            "Keyring sistem terkunci, atau pembukaan kuncinya dibatalkan. ZeeTerm tidak beralih ke berkas lokal, agar kata sandi tersimpan tetap terlindungi: {cause}"
+        }
+        "store.vault_timeout" => {
+            "Timeout menunggu keyring sistem (mungkin menunggu Anda memasukkan kata sandi buka kunci, atau tidak merespons)"
+        }
+        "store.vault_keyring_gone" => {
+            "Kata sandi tersimpan dilindungi kunci di keyring sistem, tetapi keyring tidak dapat dicapai sekarang (misalnya lewat SSH tanpa sesi desktop). ZeeTerm tidak beralih ke berkas lokal, jadi tetap dapat dipulihkan: {cause}"
+        }
+        "store.vault_key_missing" if cfg!(target_os = "macos") => {
+            "Kunci ZeeTerm tidak ada di Keychain macOS (folder data mungkin disalin ke Mac lain, pengguna mungkin berubah, atau keychain direset), jadi kata sandi tersimpan tidak dapat didekripsi. ZeeTerm tidak membuat kunci baru sendiri; Anda dapat mengatur ulang kata sandi tersimpan di Pengaturan bila ingin mulai dari awal"
+        }
+        "store.vault_key_missing" => {
+            "Keyring sistem tersedia, tetapi kunci ZeeTerm tidak ada di dalamnya (lingkungan desktop atau pengguna mungkin berubah, atau keyring direset), jadi kata sandi tersimpan tidak dapat didekripsi. ZeeTerm tidak membuat kunci baru sendiri; Anda dapat mengatur ulang kata sandi tersimpan di Pengaturan bila ingin mulai dari awal"
+        }
+        "store.vault_key_file_invalid" => {
+            "Berkas kunci lokal {file} rusak (harus tepat {len} byte). ZeeTerm tidak membuatnya ulang, karena kata sandi tersimpan akan tidak dapat dipulihkan"
+        }
+        "store.data_too_long" => "Data terlalu panjang: {len} byte",
+        "store.no_saved_password" => "Host ini tidak memiliki kata sandi tersimpan",
+        "store.key_login_no_password" => {
+            "Host ini memakai autentikasi kunci, jadi tidak ada kata sandi untuk disalin"
+        }
+        "store.agent_login_no_password" => {
+            "Host ini masuk dengan SSH agent, jadi tidak ada kata sandi untuk disalin"
+        }
+        "hint.ipv6_egress" => {
+            "Target adalah alamat IPv6, dan proksi atau jump host mungkin tidak punya egress IPv6: masukkan alamat IPv4 target atau nama domain sebagai gantinya, atau teruskan lewat jump host yang punya IPv6"
+        }
+        "keygen.generate_failed" => "Gagal membuat kunci: {cause}",
+        "keygen.export_public_failed" => "Gagal mengekspor kunci publik: {cause}",
+        "keygen.encrypt_failed" => "Gagal mengenkripsi private key: {cause}",
+        "keygen.export_private_failed" => "Gagal mengekspor private key: {cause}",
+        "ssh.private_key_unreadable" => {
+            "Tidak dapat membaca private key ini (passphrase salah, atau bukan format private key yang didukung): {cause}"
+        }
+        "keygen.public_key_format_bad" => "Format kunci publik tidak valid",
+        "keygen.install_not_confirmed" => {
+            "Server tidak mengonfirmasi kunci publik terpasang (bukan shell POSIX, atau tidak ada izin menulis ~/.ssh)"
+        }
+        "ssh.key_passphrase_still_wrong" => {
+            "Tetap tidak dapat membuka private key dengan passphrase ini: {cause}"
+        }
+        "ssh.agent_unreachable" => "Tidak dapat terhubung ke named pipe agen OpenSSH atau Pageant",
+        "ssh.agent_list_failed" => "Gagal mendaftar kunci dalam agen: {cause}",
+        "ssh.agent_timeout" => "ssh-agent tidak merespons dalam {seconds} detik",
+        "ssh.answer_count_mismatch" => {
+            "Jumlah jawaban ({answers}) tidak cocok dengan jumlah prompt ({prompts})"
+        }
+        "forward.local_port_in_use" => "Port lokal {port} sudah dipakai program lain",
+        "forward.local_port_denied" => "Tidak ada izin mendengarkan di port lokal {port}",
+        "forward.local_listen_failed" => "Gagal mendengarkan di {host}:{port}: {cause}",
+        "ssh.connection_lost" => "Koneksi SSH hilang",
+        "known_hosts.mkdir_failed" => "Gagal membuat folder: {cause}",
+        "known_hosts.open_failed" => "Gagal membuka known_hosts: {cause}",
+        "known_hosts.write_failed" => "Gagal menulis known_hosts: {cause}",
+        "known_hosts.flush_failed" => "Gagal flush known_hosts: {cause}",
+        "known_hosts.read_failed" => "Gagal membaca known_hosts: {cause}",
+        "known_hosts.unreadable" => {
+            "Tidak dapat membaca {path}: {cause}. Setup tidak dapat memastikan apakah sidik jari host ini terdaftar atau dicabut, jadi koneksi ditolak; periksa izin berkas ini dan coba lagi"
+        }
+        "ssh.jump_tcp_forwarding_prohibited" => {
+            "Server melarang penerusan TCP (dilarang administratif), jadi tidak dapat dipakai sebagai jump host"
+        }
+        "ssh.jump_cannot_reach_target" => {
+            "Jump host tidak dapat mencapai alamat target (gagal terhubung)"
+        }
+        "ssh.chain_empty" => "Rantai koneksi memerlukan minimal satu hop",
+        "ssh.tcp_forwarding_prohibited" => "Server melarang penerusan TCP (AllowTcpForwarding no)",
+        "ssh.server_cannot_reach" => "Server tidak dapat mencapai {host}:{port} (gagal terhubung)",
+        "ssh.remote_listen_denied" => {
+            "Server menolak mendengarkan di {host}:{port} (port dipakai, atau server mematikan penerusan)"
+        }
+        "ssh.connection_closed" => "Koneksi tertutup",
+        "ssh.sftp_subsystem_timeout" => "Timeout menunggu balasan subsistem sftp",
+        "ssh.exec_failed" => "Gagal menjalankan perintah: {cause}",
+        "ssh.exec_nonzero" => "Perintah keluar dengan status bukan nol: {stderr}",
+        "ssh.exec_output_too_large" => {
+            "Keluaran {stream} perintah melebihi {limit} byte; pembacaan dihentikan dan kanal ditutup"
+        }
+        "ssh.exec_cancelled" => "Dibatalkan; perintah tidak dikirim",
+        "ssh.remote_port_claimed" => {
+            "Penerusan remote pada koneksi ini sudah mendengarkan di port {port}"
+        }
+        "shell.pty_request_failed" => "Gagal meminta PTY: {cause}",
+        "shell.request_failed" => "Gagal meminta shell: {cause}",
+        "shell.refused" => "Server menolak membuka shell",
+        "shell.too_many_messages" => {
+            "Server mengirim terlalu banyak pesan sebelum membalas (saat menunggu balasan permintaan {what}, lebih dari {max})"
+        }
+        "shell.too_much_data" => {
+            "Server mengirim terlalu banyak data sebelum membalas (saat menunggu balasan permintaan {what}, lebih dari {max} byte)"
+        }
+        "shell.closed_while_opening" => {
+            "Server menutup koneksi saat terminal dibuka (saat menunggu balasan permintaan {what})"
+        }
+        "shell.reply_timeout" => {
+            "Timeout menunggu balasan server untuk permintaan {what} ({seconds} dtk)"
+        }
+        "shell.write_failed" => "Gagal menulis ke shell: {cause}",
+        "shell.resize_failed" => "Gagal mengubah ukuran jendela: {cause}",
+        "shell.eof_failed" => "Gagal mengirim EOF: {cause}",
+        "shell.close_failed" => "Gagal menutup shell: {cause}",
+        "proxy.handshake_timeout" => "Handshake memakan waktu lebih dari {seconds} detik",
+        "proxy.target_empty" => "Host target kosong",
+        "proxy.target_bad_ipv6" => {
+            "Host target \"{host}\" bukan alamat IPv6 yang valid, dan SOCKS5 tidak dapat membawa alamat dengan zone id"
+        }
+        "proxy.target_bad_char" => {
+            "Host target \"{host}\" berisi whitespace atau karakter kontrol dan tidak dapat dimasukkan ke permintaan CONNECT"
+        }
+        "proxy.target_brackets" => "Tanda kurung dalam host target \"{host}\" tidak berpasangan",
+        "proxy.socks_unreachable" => "Tidak dapat mencapai server proksi",
+        "proxy.socks_password_rejected" => {
+            "Proksi tidak menerima nama pengguna atau kata sandi (sub-negosiasi mengembalikan {code})"
+        }
+        "proxy.socks_no_auth_method" => {
+            "Proksi tidak menerima metode autentikasi yang kami tawarkan"
+        }
+        "proxy.socks_auth_required" => "Proksi memerlukan autentikasi",
+        "proxy.socks_connection_refused" => "Proksi menolak target ini (koneksi ditolak)",
+        "proxy.socks_host_unreachable" => "Proksi menyatakan host target tidak dapat dicapai",
+        "proxy.socks_network_unreachable" => "Proksi menyatakan jaringan tidak dapat dicapai",
+        "proxy.socks_ruleset" => "Aturan proksi tidak mengizinkan terhubung ke target ini",
+        "proxy.socks_command_unsupported" => "Proksi tidak mendukung CONNECT",
+        "proxy.socks_address_type" => "Proksi tidak mendukung tipe alamat ini",
+        "proxy.other" => "{cause}",
+        "proxy.http_connect_send_failed" => "Gagal mengirim permintaan CONNECT: {cause}",
+        "proxy.http_auth_bad" => {
+            "Proksi memerlukan autentikasi ({status}): nama pengguna atau kata sandi salah"
+        }
+        "proxy.http_auth_needed" => {
+            "Proksi memerlukan autentikasi ({status}): proksi ini memerlukan nama pengguna dan kata sandi"
+        }
+        "proxy.http_status" => "Proksi mengembalikan {status}",
+        "proxy.http_head_too_long" => "Header respons proksi terlalu panjang",
+        "proxy.http_read_failed" => "Gagal membaca respons proksi: {cause}",
+        "proxy.http_closed_empty" => "Proksi menutup koneksi tanpa mengirim apa pun",
+        "lock.on_start_needs_password" => {
+            "Atur kata sandi layar kunci dulu, lalu aktifkan \"Kunci saat start\""
+        }
+        "ai.preset_no_endpoint" => "Preset tidak memiliki alamat endpoint",
+        "ai.endpoint_address_rejected" => "Alamat endpoint tidak dapat diterima: {cause}",
+        "x11.display_bad_text" => {
+            "Alamat display berisi whitespace atau karakter kontrol, atau terlalu panjang"
+        }
+        "x11.display_unix_socket" => {
+            "Windows tidak punya Unix socket; tulis alamat seperti localhost:0"
+        }
+        "x11.display_socket_path" => {
+            "Menulis path socket langsung tidak didukung; pakai alamat seperti :0 atau localhost:0"
+        }
+        "x11.display_format" => {
+            "Alamat display {spec} tidak valid; seharusnya seperti localhost:0 atau :0"
+        }
+        "x11.display_number" => "Nomor display dalam alamat display {spec} bukan angka",
+        "x11.screen_number" => "Nomor layar dalam alamat display {spec} bukan angka",
+        "x11.port_range" => "Port dalam alamat display {spec} di luar jangkauan",
+        "cmd.nested_too_deep" => "Perintah bersarang terlalu dalam untuk dipastikan aman",
+        "cmd.fork_bomb" => "Pola fork bomb terdeteksi",
+        "cmd.unpaired_substitution" => {
+            "Perintah memiliki konstruksi tidak berpasangan ($() atau backtick) dan tidak dapat diurai"
+        }
+        "cmd.unpaired_quotes" => {
+            "Perintah memiliki tanda kutip tidak berpasangan dan tidak dapat diurai"
+        }
+        "cmd.sudoers_file" => "Perintah menyentuh berkas otorisasi sudo",
+        "cmd.sysrq_trigger" => "Ini memicu SysRq dan dapat membuat sistem crash langsung",
+        "cmd.find_delete" => "find -delete menghapus berkas yang cocok secara langsung",
+        "cmd.find_exec" => "find -exec menjalankan perintah gaya hapus atau timpa secara massal",
+        "cmd.shred" => "shred menimpa isi berkas atau perangkat secara tidak dapat dipulihkan",
+        "cmd.truncate" => "truncate memotong atau menulis ulang isi berkas",
+        "cmd.mkfs" => "Ini memformat filesystem",
+        "cmd.write_block_device" => {
+            "Ini menulis langsung ke perangkat blok dan dapat menghancurkan data"
+        }
+        "cmd.wipefs" => "Ini menghapus tanda tangan filesystem",
+        "cmd.partition_write" => "Ini menulis tabel partisi",
+        "cmd.power" => "Perintah shutdown / reboot",
+        "cmd.runlevel" => "Ini beralih ke runlevel mati / reboot / single-user",
+        "cmd.ssh_service" => "Ini memengaruhi layanan SSH dan dapat mengunci Anda keluar",
+        "cmd.chmod_system" => "Ini mengubah izin path sistem dan dapat mengunci Anda keluar",
+        "cmd.chown_system" => "Ini mengubah pemilik path sistem dan dapat mengunci Anda keluar",
+        "cmd.userdel" => "Menghapus akun sistem merusak layanan atau mengunci login sama sekali",
+        "cmd.passwd_clear" => {
+            "Ini membersihkan atau mengunci kata sandi akun sistem dan dapat mengunci Anda keluar"
+        }
+        "cmd.account_lock" => "Ini mengunci akun sistem dan dapat mengunci Anda keluar",
+        "cmd.visudo" => "Ini mengubah berkas otorisasi sudo",
+        "cmd.firewall_flush" => "Ini membuang aturan firewall",
+        "cmd.firewall_default_deny" => {
+            "Ini mengatur kebijakan default firewall menjadi tolak dan dapat mengunci Anda keluar"
+        }
+        "cmd.firewall_disable" => "Ini mematikan firewall",
+        "cmd.network_down" => "Ini mematikan antarmuka jaringan dan dapat mengunci Anda keluar",
+        "cmd.eval" => "eval mengurai konten dinamis lagi",
+        "cmd.kill_init" => "Membunuh init (PID 1) atau semua proses membuat sistem crash",
+        "cmd.killall5" => "killall5 membunuh semua proses dan membuat sistem crash",
+        "cmd.kill_critical" => "Ini membunuh proses sistem kritis dan dapat mengunci Anda keluar",
+        "cmd.crontab_remove" => "crontab -r menghapus pekerjaan terjadwal pengguna saat ini",
+        "cmd.kernel_panic" => {
+            "Ini mengubah perilaku kernel panic / SysRq dan dapat membuat sistem crash langsung"
+        }
+        "cmd.swapoff_all" => "Mematikan semua swap memengaruhi stabilitas sistem",
+        "cmd.umount_system" => "Unmount path sistem merusak sistem yang berjalan",
+        "cmd.move_system" => "Ini memindahkan path sistem",
+        "cmd.python_inline" => {
+            "Python menjalankan kode inline dengan -c, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.perl_inline" => {
+            "Perl menjalankan kode inline dengan -e, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.ruby_inline" => {
+            "Ruby menjalankan kode inline dengan -e, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.node_inline" => {
+            "Node menjalankan kode inline dengan -e/-p, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.php_inline" => {
+            "PHP menjalankan kode inline dengan -r, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.lua_inline" => {
+            "Lua menjalankan kode inline dengan -e, yang tidak dapat dianalisis dengan andal"
+        }
+        "cmd.awk_system" => "awk memanggil system(), yang tidak dapat dianalisis dengan andal",
+        "cmd.interactive_shell" => {
+            "Ini memulai shell interaktif atau skrip tidak dikenal, yang seharusnya tidak terjadi di tool bridge"
+        }
+        "cmd.rm_no_target" => "Hapus paksa rekursif tanpa target; dampaknya tidak dapat ditentukan",
+        "cmd.rm_system" => "Hapus paksa rekursif akan mengenai path sistem atau wildcard",
+        "cmd.privilege_no_command" => "Perintah privilege tidak diikuti perintah untuk dijalankan",
+        "cmd.su" => "su beralih ke pengguna lain, jadi lingkungan eksekusi tidak terkendali",
+        "cmd.redirect_block_device" => {
+            "Pengalihan menulis ke perangkat blok dan dapat menghancurkan data"
+        }
+        "cmd.redirect_system_file" => "Pengalihan menimpa berkas di bawah path sistem",
+        "cmd.sensitive_account_db" => {
+            "Ini membaca database akun seperti shadow / gshadow, atau yang tidak dikenali; keluarannya mungkin berisi hash kata sandi"
+        }
+        "cmd.sensitive_environment" => {
+            "Ini mungkin mencetak variabel lingkungan atau pengaturan lingkungan layanan, yang sering menyimpan kunci dan token"
+        }
+        "cmd.sensitive_history" => {
+            "Ini membaca riwayat perintah shell, yang sering berisi kata sandi dan token yang diketik di baris perintah"
+        }
+        "cmd.sensitive_recursive_search" => {
+            "Ini mencari rekursif melalui pohon direktori yang menyimpan private key, kredensial, atau berkas kata sandi"
+        }
+        "sftp.limited" => "Melebihi batas server: {message}",
+        "sftp.unexpected_packet" => "Kesalahan protokol SFTP (menerima balasan tak terduga)",
+        "sftp.request_timeout" => {
+            "Server tidak merespons selama {secs} detik (permintaan SFTP timeout)"
+        }
+        "sftp.realpath_empty" => "realpath tidak mengembalikan path",
+        "sftp.readlink_empty" => "readlink tidak mengembalikan target",
+        "sftp.posix_rename_reply" => "posix-rename menerima balasan tak terduga",
+        "sftp.copy_data_reply" => "copy-data menerima balasan tak terduga",
+        "sftp.copy_peer_closed" => {
+            "Koneksi pemegang sumber salin sudah tertutup; buka lagi tab itu dan coba lagi"
+        }
+        "sftp.exists_not_dir" => "{path} sudah ada tetapi bukan direktori",
+        "sftp.task_symlink" => "Tugas resolusi symlink crash: {cause}",
+        "sftp.task_name_check" => "Tugas pemeriksaan nama berkas crash: {cause}",
+        "sftp.task_write" => "Tugas tulis crash: {cause}",
+        "sftp.task_read" => "Tugas baca crash: {cause}",
+        "sftp.task_local_read" => "Tugas baca lokal gagal dijalankan: {cause}",
+        "sftp.task_local_write" => "Tugas tulis lokal gagal dijalankan: {cause}",
+        "sftp.task_local_finish" => "Tugas selesai lokal gagal dijalankan: {cause}",
+        "sftp.task_local_sync" => "Tugas flush lokal gagal dijalankan: {cause}",
+        "sftp.read_offset_mismatch" => {
+            "Dibaca kembali pada offset salah: diharapkan {expected}, diterima {got}"
+        }
+        "sftp.source_ended_early" => "Berkas sumber berakhir dini (terbaca {read} dari {total})",
+        "sftp.owner_would_change" => "Pemilik akan berubah dari {from} ke {to}",
+        "sftp.name_empty" => "Nama tidak boleh kosong",
+        "sftp.name_dots" => "Nama tidak boleh . atau ..",
+        "sftp.name_unusable" => "\"{name}\" tidak dapat dipakai sebagai nama berkas: {fixes}",
+        "sftp.download_no_name" => {
+            "{path} tidak memiliki nama berkas yang dapat dipakai, jadi tidak dapat diunduh lokal"
+        }
+        "sftp.target_outside" => {
+            "Path target {target} tidak di dalam direktori terpilih {root}; ditolak"
+        }
+        "sftp.copy_into_self" => {
+            "Tidak dapat menyalin folder {source} ke dalam dirinya sendiri atau salah satu subfoldernya (lokasi asli target adalah {real_target})"
+        }
+        "sftp.copy_unsure" => {
+            "Tidak dapat memastikan target di luar folder sumber (tidak dapat menyelesaikan lokasi asli {path}: {cause}); tidak ada yang disalin"
+        }
+        "sftp.copy_too_deep" => {
+            "Folder bersarang lebih dari {max} tingkat; penyalinan berhenti (symlink atau alias mungkin membentuk loop): {path}"
+        }
+        "sftp.copy_target_is_dir" => {
+            "Target adalah folder dan tidak dapat ditimpa berkas: {target}"
+        }
+        "sftp.copy_merge_needs_policy" => {
+            "Folder target sudah ada; putuskan cara menangani berkas senama sebelum menggabung: {target}"
+        }
+        "sftp.copy_target_is_file" => {
+            "Target adalah berkas dan tidak dapat ditimpa folder: {target}"
+        }
+        "sftp.copy_size_mismatch" => {
+            "Ukuran berbeda setelah menyalin (sumber {expected} byte, salinan {bytes} byte): {target}"
+        }
+        "sftp.copy_verify_too_deep" => {
+            "Folder bersarang lebih dari {max} tingkat; tidak dapat memastikan salinan lengkap: {dir}"
+        }
+        "sftp.copy_verify_too_many" => {
+            "Lebih dari {max} entri; tidak dapat memastikan salinan lengkap: {root}"
+        }
+        "sftp.replace_exists_check" => "Gagal memeriksa apakah {to} ada: {cause}",
+        "sftp.replace_rename" => "Ganti nama gagal: {cause}",
+        "sftp.replace_aside_lost" => {
+            "Koneksi bermasalah saat memindahkan berkas asli ke samping: {cause} (asli mungkin masih di {to}, atau sudah di {backup})"
+        }
+        "sftp.replace_aside_failed" => {
+            "Gagal memindahkan berkas asli ke nama cadangan {backup}; asli tidak tersentuh: {cause}"
+        }
+        "sftp.replace_in_lost" => {
+            "Koneksi bermasalah saat mengganti nama konten baru ke {to}: {cause} (asli ada di nama cadangan {backup}; konten baru ada di {from} atau sudah di {to})"
+        }
+        "sftp.replace_in_restored" => {
+            "Gagal mengganti nama konten baru ke {to}; berkas asli dipulihkan: {cause}"
+        }
+        "sftp.replace_in_restore_failed" => {
+            "Gagal mengganti nama konten baru ke {to}: {cause}; memulihkan asli dari {backup} juga gagal: {restore}"
+        }
+        "xfer.note_empty_dir" => "Direktori kosong {dir} juga akan dibuat",
+        "xfer.note_skipped_link" => "Symlink / junction direktori dilewati: {path}",
+        "xfer.note_file_count" => "{count} berkas total",
+        "xfer.note_skipped_symlink" => "Symlink dilewati: {path}",
+        "xfer.note_skipped_non_utf8" => {
+            "Dilewati {path}: namanya bukan UTF-8, jadi tidak dapat dibaca dengan nama aslinya"
+        }
+        "xfer.note_renamed" => "{remote} → {local} ({fixes})",
+        "xfer.dir_needs_recursive" => "Ini direktori: centang rekursif atau pilih berkas",
+        "xfer.symlink_no_relay" => {
+            "Symlink tidak dapat disalin lewat relay (akan disalin sebagai konten tujuannya, berbeda dari cp -a)"
+        }
+        "xfer.unsafe_entry_name" => {
+            "Server melaporkan nama entri yang bukan nama berkas polos (\"{name}\" di {dir}); tidak ada yang disalin"
+        }
+        "xfer.note_no_resume_point" => {
+            "{target} tidak memiliki titik lanjut terkonfirmasi; mengulang dari awal"
+        }
+        "xfer.note_cannot_truncate" => {
+            "Berkas sementara {target} tidak dapat dipotong kembali ke titik lanjut; mengulang dari awal"
+        }
+        "xfer.note_resume_mismatch" => "Titik lanjut {target} tidak cocok; mengulang dari awal",
+        "xfer.note_target_appeared" => {
+            "{target} dibuat program lain selama transfer; mengonfirmasi ulang cara menanganinya"
+        }
+        "xfer.note_reconnect" => "Koneksi hilang (coba lagi {attempt}): {cause}",
+        "xfer.note_skip_existing" => "Target sudah ada; melewati {path}",
+        "xfer.note_cannot_resume" => {
+            "{path} tidak dapat dilanjutkan (target tidak lebih kecil dari sumber); menimpa sebagai gantinya"
+        }
+        "xfer.note_renamed_to" => "Target sudah ada; diganti nama ke {renamed}",
+        "xfer.tree_too_deep" => {
+            "Folder bersarang lebih dari {max} tingkat; menolak memperluasnya: {dir}"
+        }
+        "sftp.dir_too_many_entries" => {
+            "Direktori memiliki lebih dari {max} entri dan tidak dapat didaftar penuh: {path}"
+        }
+        "sftp.dir_paging_runaway" => {
+            "Server terus mengembalikan halaman direktori ({pages} sejauh ini) dan daftar tidak pernah selesai: {path}"
+        }
+        "sftp.remove_tree_too_deep" => {
+            "Folder bersarang lebih dari {max} tingkat; menolak menghapusnya: {path}"
+        }
+        "sftp.remove_tree_unsafe_name" => {
+            "Server melaporkan nama entri yang bukan nama berkas polos (\"{name}\" di {dir}); penghapusan dihentikan"
+        }
+        "sftp.wrapped" => "{cause}",
+        "archive.name_taken" => {
+            "Nama arsip untuk \"{base}\" masih terpakai setelah mencoba hingga (1000); tidak ada yang dikompres"
+        }
+        "archive.nothing_selected" => "Tidak ada entri yang dipilih untuk dikompres",
+        "archive.bad_name" => {
+            "\"{name}\" bukan nama valid di direktori saat ini; tidak ada yang dikompres"
+        }
+        "archive.dir_not_absolute" => {
+            "Direktori saat ini bukan path absolut; tidak ada yang dikompres"
+        }
+        "archive.compress_timeout" => {
+            "Kompresi timeout tanpa selesai (server mungkin masih mengompres)"
+        }
+        "archive.no_output" => "Kompresi tidak menghasilkan berkas arsip",
+        "archive.output_missing" => {
+            "Perintah kompresi selesai, tetapi arsip tidak dapat ditemukan: {cause}"
+        }
+        "archive.rename_failed" => {
+            "Arsip tidak dapat diganti nama ke nama akhirnya \"{name}\": {cause}"
+        }
+        "archive.unknown_format" => {
+            "Tipe arsip tidak dikenal (didukung: .tar.gz .tgz .tar .tar.xz .txz .tar.bz2 .tbz2 .zip)"
+        }
+        "archive.dest_is_file" => {
+            "Target ekstraksi \"{name}\" sudah ada, tetapi berupa berkas, bukan folder"
+        }
+        "archive.path_not_absolute" => "Path bukan absolut; tidak ada yang diekstrak",
+        "archive.read_failed" => "Tidak dapat membaca arsip: {cause}",
+        "archive.is_folder" => "Ini folder, bukan arsip",
+        "archive.inspect_timeout" => "Memeriksa arsip timeout",
+        "archive.command_missing" => "Perintah {command} tidak ditemukan di server",
+        "archive.list_failed_code" => "Tidak dapat membaca arsip (kode keluar {code}): {stderr}",
+        "archive.list_failed" => "Tidak dapat membaca arsip: {stderr}",
+        "archive.too_many_entries" => {
+            "Arsip memiliki terlalu banyak entri untuk diperiksa keselamatannya satu per satu; ekstraksi ditolak"
+        }
+        "archive.extract_timeout" => {
+            "Ekstraksi timeout tanpa selesai (server mungkin masih mengekstrak)"
+        }
+        "archive.extract_warning" => "Peringatan selama ekstraksi",
+        "archive.extract_warning_detail" => "Peringatan selama ekstraksi: {tail}",
+        "archive.extract_failed" => "Ekstraksi gagal (kode keluar {code}): {stderr}",
+        "archive.extract_failed_no_code" => "Ekstraksi gagal (tanpa kode keluar): {stderr}",
+        "archive.extract_no_exit" => {
+            "Perintah ekstraksi tidak mengembalikan kode keluar, jadi tidak diketahui apakah berhasil"
+        }
+        "archive.compress_failed" => "Kompresi gagal (kode keluar {code}): {stderr}",
+        "archive.compress_no_exit" => {
+            "Perintah kompresi tidak mengembalikan kode keluar, jadi tidak diketahui apakah berhasil"
+        }
+        "archive.files_changed" => {
+            "Sebagian berkas berubah saat diarsipkan; arsip berisi yang terbaca saat itu"
+        }
+        "archive.changed_after_check" => "Arsip berubah setelah diperiksa; mulai lagi",
+        "archive.dest_changed" => "Folder target berubah setelah diperiksa; mulai lagi",
+        "archive.extract_rename_failed" => {
+            "Ekstraksi selesai, tetapi folder sementara tidak dapat diganti nama ke \"{name}\": {cause}"
+        }
+        "archive.exec_failed" => "Tidak dapat menjalankan perintah di server: {cause}",
+        "sftp.cp_exec_unavailable" => "Tidak dapat menjalankan perintah di server: {cause}",
+        "sftp.cp_timeout" => {
+            "Penyalinan di server timeout tanpa selesai (mungkin masih menyalin di server)"
+        }
+        "sftp.cp_not_found" => "Perintah cp tidak ditemukan di server",
+        "sftp.cp_failed" => "cp di server gagal (kode keluar {code}): {stderr}",
+        "sftp.cp_no_exit" => {
+            "cp di server tidak mengembalikan kode keluar, jadi tidak diketahui apakah salinan berhasil"
+        }
+        "sftp.cp_read_source" => "Tidak dapat membaca sumber: {cause}",
+        "sftp.cp_stat_target" => "Tidak dapat memeriksa target: {cause}",
+        "sftp.cp_target_is_dir_merge" => {
+            "Target sudah ada dan berupa folder; penggabungan memerlukan copy-data atau relay lokal"
+        }
+        "sftp.cp_tree_size_mismatch" => {
+            "Ukuran berbeda setelah menyalin di server (sumber {src_files} berkas / {src_bytes} byte, salinan {dst_files} berkas / {dst_bytes} byte)"
+        }
+        "sftp.cp_verify_failed" => "Gagal memverifikasi ukuran: {cause}",
+        "sftp.cp_file_size_mismatch" => {
+            "Ukuran berbeda setelah menyalin di server (sumber {expected} byte, salinan {bytes} byte)"
+        }
+        "sftp.cp_verify_copy_failed" => "Gagal memverifikasi ukuran salinan: {cause}",
+        "sftp.name_bad" => "Nama tidak boleh berisi /, dan tidak boleh . atau ..",
+        "sync.storage_cause" => "{cause}",
+        "sync.pkg_base64" => "Paket memiliki kolom yang bukan base64 valid",
+        "sync.pkg_kdf_range" => {
+            "Parameter derivasi kunci di luar jangkauan (memory_kib={memory}, iterations={iterations}, parallelism={parallelism})"
+        }
+        "sync.argon2_params" => "Parameter Argon2 tidak valid: {cause}",
+        "sync.argon2_failed" => "Derivasi kunci Argon2 gagal: {cause}",
+        "sync.encrypt_failed" => "Enkripsi gagal",
+        "sync.random_unavailable" => "Generator angka acak sistem tidak tersedia: {cause}",
+        "sync.pkg_not_encrypted" => "Bukan paket terenkripsi yang valid: {cause}",
+        "sync.pkg_not_sync" => "Bukan paket sinkronisasi ZeeTerm (format={format})",
+        "sync.pkg_salt_nonce" => "Salt atau nonce panjangnya salah",
+        "github.api_no_host" => "Alamat API GitHub tidak memiliki nama host",
+        "github.api_extras" => {
+            "Alamat API GitHub tidak boleh berisi string kueri, fragmen, atau kredensial"
+        }
+        "github.token_empty" => "Masukkan token GitHub",
+        "github.token_bad_chars" => {
+            "Token berisi karakter tidak valid (spasi, line break, atau karakter tak terlihat); salin lagi"
+        }
+        "github.api_http" => {
+            "Alamat API GitHub adalah http://, jadi token akan dikirim dalam teks terbuka; konfirmasi dulu untuk memakainya"
+        }
+        "github.gist_id_empty" => "Masukkan ID Gist, atau biarkan ZeeTerm membuatnya",
+        "github.gist_id_bad_long" => {
+            "ID Gist tidak valid (hanya huruf dan digit; salin bagian terakhir alamat Gist)"
+        }
+        "github.no_raw_url" => "Konten terpotong, tetapi GitHub tidak memberikan raw_url",
+        "github.raw_url_bad" => "raw_url dari GitHub tidak valid",
+        "github.raw_url_not_http" => "raw_url dari GitHub bukan alamat http(s)",
+        "github.no_version" => "GitHub tidak mengembalikan info versi Gist",
+        "github.no_new_gist_id" => "GitHub tidak mengembalikan ID Gist baru",
+        "github.gist_id_bad" => "ID Gist tidak valid",
+        "github.no_user" => "GitHub tidak mengembalikan info pengguna",
+        "github.not_utf8" => "Paket sinkronisasi bukan teks UTF-8",
+        "github.bad_gist" => "Gist yang dikembalikan GitHub formatnya salah",
+        "github.bad_json" => "Konten yang dikembalikan GitHub bukan JSON valid",
+        "github.gist_not_found" => {
+            "Tidak dapat menemukan Gist ini: ID salah, atau token ini tidak dapat melihatnya"
+        }
+        "github.raw_404" => "Gagal membaca konten penuh: raw_url mengembalikan 404",
+        "github.user_not_found" => {
+            "GitHub tidak dapat menemukan pengguna ini (apakah alamat API benar?)"
+        }
+        "github.token_expired" => {
+            "Token GitHub tidak lagi valid; masukkan lagi (mungkin kedaluwarsa, dicabut, atau salah ketik)"
+        }
+        "github.write_denied" => {
+            "Tulis gagal: Gist ini bukan milik pengguna token, atau token tidak punya izin tulis Gist"
+        }
+        "github.create_denied" => {
+            "Buat gagal: token tidak punya izin membuat Gist (token klasik memerlukan scope gist; token fine-grained memerlukan Gists read/write)"
+        }
+        "github.delete_failed" => {
+            "Hapus gagal: Gist ini tidak ditemukan, atau bukan milik pengguna token"
+        }
+        "github.forbidden" => {
+            "GitHub menolak permintaan: token tidak punya izin Gist (token klasik memerlukan scope gist; token fine-grained memerlukan Gists read/write), atau organisasi token membatasinya"
+        }
+        "github.rejected_422" => "GitHub menolak konten permintaan (422): {message}",
+        "github.status" => "GitHub mengembalikan {code}",
+        "github.api_url_bad" => "Alamat API GitHub tidak valid: {cause}",
+        "github.api_scheme" => "Alamat API GitHub hanya mendukung http(s), diterima {scheme}://",
+        "github.gist_too_big" => {
+            "Berkas sinkronisasi dalam Gist terlalu besar (lebih dari {mib} MiB); tidak tampak seperti paket sinkronisasi ZeeTerm dan tidak diunduh"
+        }
+        "github.incomplete" => {
+            "Konten terbaca tidak lengkap (diharapkan {size} byte, diterima {got} byte); coba lagi nanti"
+        }
+        "github.too_many_files" => {
+            "Gist ini memiliki terlalu banyak berkas (API hanya mengembalikan 300 pertama), jadi berkas sinkronisasi tidak dapat ditemukan; pakai Gist lain"
+        }
+        "net.proxy_auth" => {
+            "Proksi memerlukan autentikasi, atau nama pengguna / kata sandi proksi salah (periksa Koneksi → Proksi default)"
+        }
+        "net.server_returned" => "Server mengembalikan {code}",
+        "net.server_returned_code" => "Server mengembalikan {status} ({code})",
+        "net.connect_failed" => {
+            "Tidak dapat mencapai layanan penyimpanan (jaringan mati atau proksi tidak tersedia): {cause}"
+        }
+        "net.request_failed" => "Permintaan gagal: {cause}",
+        "net.proxy_invalid" => "Pengaturan proksi tidak valid: {cause}",
+        "net.client_build" => "Gagal membuat klien HTTP: {cause}",
+        "s3.endpoint_bad" => "S3 Endpoint tidak valid: {cause}",
+        "s3.endpoint_scheme" => "S3 Endpoint hanya mendukung http(s), diterima {scheme}://",
+        "s3.endpoint_no_host" => "S3 Endpoint tidak memiliki nama host",
+        "s3.bucket_bad" => "Nama bucket tidak valid",
+        "s3.url_failed" => "Gagal membangun alamat S3: {cause}",
+        "s3.region_empty" => "Region tidak boleh kosong",
+        "s3.keys_empty" => "Access Key dan Secret tidak boleh kosong",
+        "s3.no_bucket_read" => "Baca S3 gagal: bucket tidak ada",
+        "s3.failed" => "S3 {action} gagal: {reason}",
+        "s3.signature" => "Tanda tangan salah (Secret, Region, atau gaya alamat mungkin salah)",
+        "s3.no_access_key" => "Access Key tidak ada",
+        "s3.no_bucket" => "Bucket tidak ada",
+        "s3.denied" => {
+            "Izin ditolak (ini juga dikembalikan bila objek tidak ada dan bucket tidak memberi izin list)"
+        }
+        "s3.region_wrong" => "Region atau Endpoint salah",
+        "s3.auth_failed" => "Autentikasi gagal",
+        "webdav.url_bad" => "Alamat WebDAV tidak valid: {cause}",
+        "webdav.http" => {
+            "Alamat WebDAV adalah http://, jadi kata sandi akan dikirim dalam teks terbuka; konfirmasi dulu untuk memakainya"
+        }
+        "webdav.scheme" => "Alamat WebDAV hanya mendukung http(s), diterima {scheme}://",
+        "webdav.no_host" => "Alamat WebDAV tidak memiliki nama host",
+        "webdav.url_invalid" => "Alamat WebDAV tidak valid",
+        "webdav.failed" => "WebDAV {action} gagal: {reason}",
+        "webdav.unauthorized" => "Nama pengguna atau kata sandi salah",
+        "webdav.forbidden" => "Izin ditolak",
+        "webdav.not_found" => "Alamat tidak ada",
+        "webdav.method_not_allowed" => {
+            "Server tidak mengizinkan operasi ini (alamat mungkin bukan WebDAV)"
+        }
+        "webdav.insufficient" => "Server kehabisan ruang",
+        "webdav.locked" => "Berkas dikunci server",
+        "onedrive.denied" => {
+            "OneDrive menolak permintaan (tanpa izin). Otorisasi mungkin dicabut; masuk lagi"
+        }
+        "onedrive.not_found" => {
+            "OneDrive {action} gagal: folder aplikasi atau berkas tidak ditemukan"
+        }
+        "onedrive.locked" => "OneDrive {action} gagal: berkas terkunci; coba lagi nanti",
+        "onedrive.full" => "OneDrive kehabisan ruang (507); kosongkan ruang OneDrive dan coba lagi",
+        "onedrive.download_rejected" => {
+            "Tautan unduhan sementara OneDrive ditolak (HTTP {status}) walau sudah diperbarui. Coba lagi nanti atau periksa proksi jaringan Anda"
+        }
+        "onedrive.upload_rejected" => {
+            "Alamat unggah OneDrive menolak unggahan (HTTP {status}). Akan dicoba lagi otomatis; tidak perlu masuk lagi"
+        }
+        "onedrive.status" => "OneDrive mengembalikan {code}",
+        "onedrive.failed_code" => "OneDrive {action} gagal: server mengembalikan {status}{detail}",
+        "onedrive.too_big" => {
+            "Berkas sinkronisasi di OneDrive melebihi batas 64 MiB; tidak tampak seperti paket sinkronisasi ZeeTerm dan tidak diunduh"
+        }
+        "onedrive.empty_package" => "Paket sinkronisasi kosong; tidak ada yang diunggah",
+        "onedrive.reauth" => "Masuk OneDrive tidak lagi valid; masuk lagi",
+        "onedrive.no_refresh" => {
+            "Microsoft tidak mengembalikan refresh token (izin offline_access diperlukan), jadi masuk tidak dapat disimpan jangka panjang"
+        }
+        "onedrive.no_access_token" => "Respons Microsoft tidak memiliki access token",
+        "onedrive.rejected" => "Microsoft menolak permintaan: {detail}",
+        "onedrive.no_upload_url" => "OneDrive tidak mengembalikan alamat unggah",
+        "onedrive.upload_url_bad" => "Alamat unggah yang dikembalikan OneDrive tidak valid",
+        "onedrive.upload_not_https" => "Alamat unggah yang dikembalikan OneDrive bukan https",
+        "backup.too_many" => "Terlalu banyak cadangan dibuat dalam detik yang sama",
+        "backup.path_bad" => "Path cadangan tidak valid",
+        "backup.not_backup" => "Ini bukan berkas cadangan ZeeTerm",
+        "backup.outside_dir" => "Berkas cadangan tidak ada di folder cadangan",
+        "target.id_bad" => "ID target cadangan tidak valid",
+        "target.exists" => "Target cadangan ini sudah ada",
+        "target.none" => "Tidak ada target cadangan seperti itu",
+        "target.no_backup_yet" => "Belum ada cadangan di target cadangan ini",
+        "conflict.encoding" => "Encoding catatan konflik rusak",
+        "conflict.not_utf8" => "Catatan konflik bukan UTF-8",
+        "conflict.gone" => "Konflik ini sudah tidak ada",
+        "conflict.no_other" => "Konflik ini tidak memiliki versi lain untuk dipakai",
+        "conflict.host_gone" => "Host ini sudah tidak ada",
+        "conflict.group_gone" => "Grup ini sudah tidak ada",
+        "conflict.identity_gone" => "Kredensial ini sudah tidak ada",
+        "conflict.proxy_gone" => "Proksi ini sudah tidak ada",
+        "conflict.endpoint_gone" => "Endpoint ZeePilot ini sudah tidak ada",
+        "service.settings_damaged" => {
+            "Pengaturan sinkronisasi yang tersimpan di komputer ini rusak"
+        }
+        "service.password_damaged" => "Kata sandi utama yang tersimpan di komputer ini rusak",
+        "service.no_cloud_data" => "Belum ada data sinkronisasi di cloud; sinkronkan sekali dulu",
+        "service.cloud_changed" => {
+            "Cloud baru saja diubah komputer lain; sinkronkan sekali sebelum mengganti kata sandi utama"
+        }
+        "target.login_first" => "Masuk OneDrive dulu, lalu simpan target cadangan ini",
+        "target.max" => "Target cadangan cloud maksimal {max} yang diizinkan",
+        "service.master_short" => "Kata sandi utama minimal {min} karakter",
+        "service.new_master_short" => "Kata sandi utama baru minimal {min} karakter",
+        "backup.password_short" => "Kata sandi cadangan minimal {min} karakter",
+        "target.timeout" => "Tidak selesai dalam {minutes} menit, jadi percobaan ini ditinggalkan",
+        "x11.send_failed" => "Gagal mengirim permintaan: {cause}",
+        "x11.no_free_display" => "Tidak ada nomor display bebas yang ditemukan",
+        "x11.random_unavailable" => "Generator angka acak sistem tidak tersedia",
+        "x11.write_auth_failed" => "Gagal menulis berkas otorisasi: {cause}",
+        "x11.vcxsrv_exited" => "VcXsrv keluar segera setelah dimulai",
+        "x11.vcxsrv_not_listening" => "VcXsrv tidak mulai mendengarkan dalam 10 detik",
+        "x11.non_ascii_path" => {
+            "Path folder data berisi karakter non-ASCII, jadi VcXsrv tidak dapat membaca berkas otorisasi dan sistem tidak memberikan nama path pendek. Arahkan ZEETERM_DATA_DIR ke path khusus ASCII, atau pilih display kustom di pengaturan"
+        }
+        "x11.custom_display_bad" => {
+            "Alamat display yang ditentukan di pengaturan tidak dapat dipakai: {cause}"
+        }
+        "x11.session_display_bad" => {
+            "Variabel lingkungan DISPLAY sesi ini tidak dapat dipakai: {cause}"
+        }
+        "x11.prepare_task_failed" => "Tugas penyiapan X server lokal berakhir abnormal: {cause}",
+        "x11.max_registrations" => {
+            "Koneksi ini sudah memiliki {max} terminal memakai penerusan X11"
+        }
+        "x11.cookie_unique_failed" => "Gagal membuat cookie acak unik",
+        "x11.wait_failed" => "{cause}",
+        "conntest.jump_forward" => "Penerusan jump host gagal: {reason}",
+        "conntest.labeled" => "{label}: {inner}",
+        "conntest.jump_timeout" => {
+            "Menghubungkan ke {host} lewat jump host tidak dapat respons dalam {seconds} detik"
+        }
+        "conntest.wrapped" => "{cause}",
+        "conntest.proxy_failed" => "Proksi gagal ({proxy}): {detail}",
+        "conntest.proxy_dns" => "Proksi gagal: tidak dapat menyelesaikan alamat proksi {host}",
+        "conntest.proxy_timeout" => {
+            "Proksi gagal: menghubungkan ke proksi {host}:{port} tidak dapat respons dalam {seconds} detik"
+        }
+        "conntest.proxy_connect" => {
+            "Proksi gagal: tidak dapat terhubung ke proksi {host}:{port} ({io_reason})"
+        }
+        "conntest.dns" => {
+            "Resolusi nama gagal: {host} (periksa alamat benar dan DNS lokal bekerja)"
+        }
+        "conntest.timeout" => {
+            "Koneksi timeout: {host}:{port} tidak merespons dalam {seconds} detik"
+        }
+        "conntest.refused" => {
+            "Koneksi ditolak: tidak ada yang mendengarkan di {host}:{port}, atau firewall menolaknya"
+        }
+        "conntest.connect_failed" => "Tidak dapat terhubung ke {host}:{port} ({io_reason})",
+        "conntest.connect_other" => "Tidak dapat membangun koneksi: {cause}",
+        "conntest.key_changed" => {
+            "Host key tidak cocok dengan yang tersimpan: tersimpan {stored}, diterima {presented} (tercatat di {stored_in})"
+        }
+        "conntest.key_revoked" => {
+            "Host key ditandai dicabut (@revoked): tercatat {stored}, diterima {presented}"
+        }
+        "conntest.key_rejected" => "Host key ditolak (sidik jari {fingerprint})",
+        "conntest.key_rekey" => {
+            "Host key berubah selama handshake: pertama {first}, sekarang {again}"
+        }
+        "conntest.auth_failed" => "Autentikasi gagal: nama pengguna atau kata sandi salah",
+        "conntest.auth_all" => {
+            "Autentikasi gagal: mencoba {tried}; server juga mendukung {remaining}"
+        }
+        "conntest.auth_timeout" => "Autentikasi timeout (maksimal {seconds} dtk per langkah)",
+        "conntest.key_load" => "Gagal membaca private key: {detail}",
+        "conntest.agent" => "ssh-agent tidak tersedia: {detail}",
+        "conntest.rsa_sha1" => {
+            "Server hanya menerima tanda tangan SHA-1 ssh-rsa: pakai kunci Ed25519 / ECDSA, atau aktifkan dukungan algoritma legacy"
+        }
+        "conntest.need_password" => {
+            "Autentikasi gagal: kata sandi diperlukan tetapi tidak ada yang dimasukkan (Uji Koneksi tidak memprompt)"
+        }
+        "conntest.need_passphrase" => {
+            "Autentikasi gagal: private key memiliki passphrase tetapi tidak ada yang tersedia (Uji Koneksi tidak memprompt)"
+        }
+        "conntest.need_interactive" => {
+            "Server meminta verifikasi interaktif (misalnya kode satu kali), yang tidak dapat dijawab Uji Koneksi untuk Anda; server itu sendiri dapat dicapai"
+        }
+        "conntest.auth_rejected_then_prompt" => {
+            "Autentikasi gagal: kredensial yang dikonfigurasi untuk host ini tidak diterima server (atau tidak dapat dibaca), lalu server meminta yang berbeda; Uji Koneksi tidak memprompt"
+        }
+        "conntest.cancelled" => "Dibatalkan",
+        "conntest.no_algo" => {
+            "Tidak dapat menegosiasikan algoritma {kind} yang sama dengan server (untuk server lama, coba dukungan algoritma legacy)"
+        }
+        "conntest.handshake_timeout" => "Handshake SSH tidak selesai dalam {seconds} detik",
+        "conntest.disconnected" => {
+            "Server terputus selama handshake (layanan di alamat / port ini mungkin bukan SSH)"
+        }
+        "conntest.handshake_other" => "Handshake SSH gagal: {cause}",
+        "conntest.ok" => "Koneksi dan masuk terverifikasi dalam {elapsed} ms",
+        "conntest.ok_version" => {
+            "Koneksi dan masuk terverifikasi dalam {elapsed} ms, server {version}"
+        }
+        "conntest.partial_unconfirmed" => {
+            "Pemeriksaan jaringan dan respons SSH lolos; masuk akan diverifikasi pada koneksi normal pertama"
+        }
+        "conntest.partial_unconfirmed_jump" => {
+            "{label}: dapat dicapai, hop berikutnya tidak diuji (identitasnya belum terkonfirmasi; masuk akan diverifikasi pada koneksi normal pertama)"
+        }
+        "conntest.partial_other_types" => {
+            "Pemeriksaan jaringan dan respons SSH lolos, tetapi server menyajikan tipe kunci berbeda dari yang tersimpan; masuk perlu diperiksa pada koneksi normal"
+        }
+        "conntest.partial_other_types_jump" => {
+            "{label}: dapat dicapai, hop berikutnya tidak diuji (menyajikan tipe kunci berbeda dari yang tersimpan; masuk perlu diperiksa pada koneksi normal)"
+        }
+        "conntest.partial_interactive" => {
+            "Pemeriksaan jaringan, respons SSH, dan identitas server lolos; masuk memerlukan verifikasi interaktif (Uji Koneksi tidak memprompt)"
+        }
+        "conntest.partial_interactive_jump" => {
+            "{label}: dapat dicapai dan identitas terverifikasi, hop berikutnya tidak diuji (masuknya memerlukan verifikasi interaktif, dan Uji Koneksi tidak memprompt)"
+        }
+        "conntest.tcp_data" => {
+            "Terhubung dalam {elapsed} ms (TCP dapat dicapai, tanpa upaya masuk; peer merespons)"
+        }
+        "conntest.tcp_silent" => {
+            "Terhubung dalam {elapsed} ms (TCP dapat dicapai, tanpa upaya masuk; peer tidak mengirim apa pun selama 2 detik, umum untuk perangkat Telnet)"
+        }
+        "conntest.tcp_closed" => {
+            "Terhubung dalam {elapsed} ms (TCP dapat dicapai, tanpa upaya masuk; tetapi peer segera menutup koneksi)"
+        }
+        "conntest.serial_ok" => {
+            "Port serial {device} dapat dibuka (ditutup lagi segera), memakan {elapsed} ms"
+        }
+        "conntest.cancelled_test" => "Uji dibatalkan",
+        "conntest.timeout_stage" => {
+            "Uji koneksi tidak selesai dalam {seconds} detik (macet di: {stage})"
+        }
+        "conntest.no_target" => "Tidak ada target untuk dihubungkan",
+        "conntest.no_jump" => "Tidak ada jump host",
+        "conntest.reset_after" => "Koneksi di-reset peer segera setelah terhubung",
+        "conntest.read_failed" => "Membaca gagal setelah terhubung: {cause}",
+        "sync.record_no_uid" => "Catatan {entity} tidak memiliki uid",
+        "sync.host_protocol_unknown" => {
+            "Host \"{name}\" memakai protokol \"{protocol}\", yang versi ini tidak mengenali; perbarui ZeeTerm dulu"
+        }
+        "sync.host_options_bad" => "Opsi protokol host \"{name}\" formatnya salah",
+        "sync.endpoint_kind_unknown" => {
+            "Endpoint ZeePilot \"{name}\" memakai tipe \"{kind}\", yang versi ini tidak mengenali; perbarui ZeeTerm dulu"
+        }
+        "sync.endpoint_options_bad" => "Opsi endpoint ZeePilot \"{name}\" formatnya salah",
+        "sync.host_value_unknown" => {
+            "Host \"{name}\" memiliki nilai {field} \"{value}\" yang versi ini tidak mengenali; perbarui ZeeTerm dulu"
+        }
+        "sync.record_kind_unknown" => {
+            "{entity} \"{name}\" memakai tipe \"{kind}\", yang versi ini tidak mengenali; perbarui ZeeTerm dulu"
+        }
+        "sync.endpoint_invalid" => "Nama atau alamat endpoint ZeePilot \"{name}\" tidak valid",
+        "agent.workspace_create" => "gagal membuat direktori workspace untuk {agent}: {err}",
+        "agent.config_dir_create" => "gagal membuat direktori konfigurasi untuk {agent}: {err}",
+        "agent.mcp_config_write" => "gagal menulis konfigurasi MCP untuk {agent}: {err}",
+        "agent.allocate_port" => "gagal mengalokasikan port lokal untuk {agent}: {err}",
+        "agent.local_addr_failed" => "gagal membaca alamat dengar lokal untuk {agent}: {err}",
+        "agent.spawn_failed" => "gagal meluncurkan {agent}: {err}",
+        "agent.no_stdout_pipe" => "tidak dapat membuka pipe stdout untuk {agent}",
+        "agent.ready_timeout" => "{agent} tidak melaporkan siap dalam {secs} detik",
+        "agent.exited_early" => "{agent} keluar sebelum melaporkan siap",
+        "agent.read_stdout_failed" => "gagal membaca stdout dari {agent}: {err}",
+        "agent.opencode_unsupported_major" => {
+            "opencode {version} terdeteksi, tetapi ZeeTerm saat ini hanya mendukung opencode 1.x dan 2.x; versi major lebih baru belum didukung"
+        }
+        "agent.opencode_tool_gate_unavailable" => {
+            "tidak dapat mengambil daftar tool dari opencode (/experimental/tool/ids), jadi batasan tool lokal tidak dapat dikonfirmasi dan startup dihentikan. Ini biasanya berarti versi opencode mengubah API-nya; coba versi terverifikasi (1.19.x) atau laporkan masalah ini"
+        }
+        "agent.opencode_v2_mcp_verify_failed" => {
+            "Tidak dapat memverifikasi status server MCP opencode ({detail}); startup ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_unsafe_mcp" => {
+            "Server MCP non-ZeeTerm terdeteksi di opencode ({names}); startup ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_agent_verify_failed" => {
+            "Tidak dapat memverifikasi izin agen terbatas opencode ({detail}); startup ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_unsafe_plugin" => {
+            "Plugin eksternal terdeteksi di opencode ({names}); startup ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_saved_permissions" => {
+            "{count} aturan izin tersimpan terdeteksi di opencode; startup ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_tool_verify_failed" => {
+            "Tidak dapat memverifikasi daftar tool efektif opencode (endpoint verifikasi tidak tersedia atau skema berubah: {detail}); ditolak agar tool lokal tidak terekspos"
+        }
+        "agent.opencode_v2_unsafe_tools" => {
+            "Tool non-ZeeTerm yang terekspos opencode terdeteksi ({tools}); ditolak untuk melindungi mesin lokal"
+        }
+        "agent.opencode_v2_security_blocked" => {
+            "Blok keamanan: opencode memicu permintaan izin tidak sah atau panggilan tool non-ZeeTerm ({detail}); ditolak dan giliran ini dibatalkan"
+        }
+        "agent.session_create_failed" => "gagal membuat sesi {agent}: {err}",
+        "agent.session_create_http" => "gagal membuat sesi {agent}: HTTP {status}",
+        "agent.session_parse_failed" => "gagal mengurai respons sesi {agent}: {err}",
+        "agent.session_missing_id" => "Respons sesi {agent} tidak memiliki id",
+        "agent.codex_version_too_old" => {
+            "Versi Codex terlalu lama ({found}): diperlukan versi {min} atau lebih baru; jalankan `codex update` dulu"
+        }
+        "agent.codex_init_failed" => "{cause}",
+        "agent.codex_local_tools_refusal" => {
+            "tidak dapat memastikan tool lokal Codex dinonaktifkan, jadi startup dihentikan: {cause}"
+        }
+        "agent.codex_features_probe_empty" => {
+            "`codex features list` gagal atau mengembalikan keluaran kosong"
+        }
+        "agent.codex_features_mismatch" => {
+            "tidak ada fitur inti yang diharapkan yang cocok ({expected}) - Codex mungkin mengganti nama fiturnya"
+        }
+        "agent.codex_config_not_file" => {
+            "{path} bukan berkas biasa, jadi server MCP konfigurasi pengguna tidak dapat diverifikasi dan Codex tidak akan dimulai"
+        }
+        "agent.codex_config_stat_failed" => {
+            "{path}: {err} - server MCP konfigurasi pengguna tidak dapat diverifikasi, jadi Codex tidak akan dimulai"
+        }
+        "agent.codex_config_unreadable" => {
+            "tidak dapat membaca {path}, jadi server MCP konfigurasi pengguna tidak dapat diverifikasi dan Codex tidak akan dimulai"
+        }
+        "agent.codex_mcp_status_timeout" => "timeout menunggu status startup MCP",
+        "agent.codex_mcp_list_failed" => "gagal mendaftar server MCP: {cause}",
+        "agent.codex_mcp_extra_loaded" => {
+            "Codex memuat server MCP selain ZeeTerm ({name}) dan dihentikan"
+        }
+        "agent.codex_mcp_unexpected" => {
+            "Codex berisi server MCP yang tidak dinonaktifkan ({name}) dan dihentikan"
+        }
+        "agent.codex_mcp_disabled_started" => {
+            "server MCP yang dinonaktifkan di Codex ({name}) tetap mulai, jadi Codex dihentikan"
+        }
+        "agent.http_request_failed" => "Permintaan HTTP gagal: {err}",
+        "agent.send_http" => "gagal mengirim pesan: HTTP {status}",
+        "agent.abort_http" => "gagal menghentikan giliran: HTTP {status}",
+        "agent.models_http" => "gagal memuat daftar model: HTTP {status}",
+        "agent.process_closed" => "proses {agent} tertutup",
+        "agent.event_stream_disconnected" => "stream event {agent} terputus; mulai percakapan baru",
+        "agent.conversation_ended" => "percakapan ini sudah berakhir",
+        "agent.stopped" => "berhenti",
+        "agent.start_uncertain" => {
+            "tidak dapat memastikan apakah giliran sebelumnya mulai; mulai percakapan baru"
+        }
+        "agent.stdin_closed" => "stream input {agent} tertutup",
+        "agent.serialize_failed" => "gagal menyerialkan pesan: {err}",
+        "agent.write_failed" => "tulis gagal: {err}",
+        "agent.interrupt_write_failed" => "gagal mengirim interrupt: {err}",
+        "agent.rpc_failed" => "{method} gagal: {err}",
+        "agent.rpc_disconnected" => "koneksi {agent} tertutup",
+        "agent.rpc_timeout" => "{method} timeout",
+        "agent.rpc_missing_id" => "{method} tidak mengembalikan {field}",
+        "agent.scope_bind_after_start" => "otorisasi tool harus terikat sebelum percakapan dimulai",
+        "agent.invalid_model_id" => {
+            "format id model tidak valid: {model} (diharapkan provider/model)"
+        }
+        "agent.scope_revoked" => "otorisasi tool sesi sebelumnya dicabut; kirim lagi",
+        "agent.binary_not_found" => "tidak dapat menemukan {agent}",
+        _ => return None,
+    })
+}
+
 /// 把 key 对应的英文模板填上参数；认不得的 key、对不上的参数返回 `None`（调用方退回中文原文）。
 /// 参数里有 `ipv6_hint` 的（目标是 IPv6 地址、代理 / 跳板机连不过去）再补一句出口提示。
 pub(crate) fn sentence(key: &str, params: &[(&'static str, String)]) -> Option<String> {
@@ -1163,6 +2226,120 @@ pub(crate) fn sentence(key: &str, params: &[(&'static str, String)]) -> Option<S
     Some(text)
 }
 
+pub(crate) fn sentence_id(key: &str, params: &[(&'static str, String)]) -> Option<String> {
+    // `fixes`（本地名字被改的原因们）核心给的是稳定代码，先换成英文说法再填模板。
+    let mut expanded;
+    let params = if params.iter().any(|(name, _)| {
+        matches!(
+            *name,
+            "fixes" | "action" | "stage" | "io_reason" | "source" | "tried_codes" | "entity_code"
+        )
+    }) {
+        expanded = params.to_vec();
+        let agent = expanded
+            .iter()
+            .find(|(name, _)| *name == "agent")
+            .map(|(_, value)| value.clone());
+        let key = expanded
+            .iter()
+            .find(|(name, _)| *name == "key")
+            .map(|(_, value)| value.clone());
+        let mut extra: Vec<(&'static str, String)> = Vec::new();
+        for (name, value) in &mut expanded {
+            match *name {
+                "fixes" => *value = name_fixes_id(value),
+                "action" => *value = action_id(value),
+                "stage" => *value = stage_id(value),
+                "entity_code" => extra.push((
+                    "entity",
+                    match value.as_str() {
+                        "group" => "grup",
+                        "host" => "host",
+                        "credential" => "kredensial",
+                        "proxy" => "proksi",
+                        _ => "endpoint ZeePilot",
+                    }
+                    .to_owned(),
+                )),
+                "io_reason" => *value = io_reason_id(value),
+                "tried_codes" => extra.push((
+                    "tried",
+                    crate::error_text::tried_methods_id(value, agent.as_deref(), key.as_deref()),
+                )),
+                _ => {}
+            }
+        }
+        if let Some((_, source)) = expanded.iter().find(|(name, _)| *name == "source") {
+            let path = expanded
+                .iter()
+                .find(|(name, _)| *name == "source_path")
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_default();
+            extra.push((
+                "stored_in",
+                if source == "system" {
+                    format!("berkas sistem {path} (read-only untuk kami)")
+                } else {
+                    "known_hosts ZeeTerm sendiri".to_owned()
+                },
+            ));
+        }
+        if let Some((_, codes)) = expanded.iter().find(|(name, _)| *name == "remaining_codes") {
+            extra.push(("remaining", crate::error_text::offered_methods_id(codes)));
+        }
+        // 展开出来的值要盖掉同名的原参数（`fill` 取第一个同名的）。
+        for (name, value) in extra {
+            match expanded.iter_mut().find(|(key, _)| *key == name) {
+                Some(slot) => slot.1 = value,
+                None => expanded.push((name, value)),
+            }
+        }
+        expanded.as_slice()
+    } else {
+        params
+    };
+    let mut text = crate::error_text::fill(indonesian(key)?, params)?;
+    let stdout_tail = params
+        .iter()
+        .find(|(name, _)| *name == "stdout_tail")
+        .map(|(_, value)| value.as_str());
+    let stderr_tail = params
+        .iter()
+        .find(|(name, _)| *name == "stderr_tail")
+        .map(|(_, value)| value.as_str());
+    match (stdout_tail, stderr_tail) {
+        (Some(stdout), Some(stderr)) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(
+                " Stdout terakhir: {stdout}. Stderr terakhir: {stderr}"
+            ));
+        }
+        (Some(stdout), None) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(" Keluaran terakhir: {stdout}"));
+        }
+        (None, Some(stderr)) => {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text.push_str(&format!(" Stderr terakhir: {stderr}"));
+        }
+        (None, None) => {}
+    }
+    if params
+        .iter()
+        .any(|(name, value)| *name == "ipv6_hint" && value == "1")
+    {
+        text.push_str(". ");
+        text.push_str(indonesian("hint.ipv6_egress")?);
+    }
+    Some(text)
+}
+
 /// 本地名字被改的原因们（`NameFix::codes` 的稳定代码，`\u{1f}` 分隔）→ 英文。
 fn name_fixes_en(codes: &str) -> String {
     codes
@@ -1191,6 +2368,33 @@ fn name_fixes_en(codes: &str) -> String {
         .join("; ")
 }
 
+fn name_fixes_id(codes: &str) -> String {
+    codes
+        .split('\u{1f}')
+        .map(|code| match code.split_once(':') {
+            Some(("illegal", label)) => format!("karakter ilegal {label} diganti _"),
+            Some(("reserved", name)) => {
+                format!("{name} adalah nama Windows yang dipesan, jadi prefiks ditambahkan")
+            }
+            Some(("clash_batch", candidate)) => format!(
+                "nama sama dengan entri lain dalam batch ini (beda huruf saja), diganti nama ke {candidate}"
+            ),
+            Some(("clash_file", candidate)) => {
+                format!("berkas dengan nama yang sama sudah ada lokal, diganti nama ke {candidate}")
+            }
+            Some(("clash_dir", candidate)) => {
+                format!("folder dengan nama yang sama sudah ada lokal, diganti nama ke {candidate}")
+            }
+            _ => match code {
+                "trailing" => "titik atau spasi di akhir dihapus".to_owned(),
+                "empty" => "nama menjadi kosong, jadi dipakai _".to_owned(),
+                other => other.to_owned(),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// 存储操作的稳定代码（`net::action_code`）→ 英文动词。
 fn action_en(code: &str) -> String {
     match code {
@@ -1201,6 +2405,20 @@ fn action_en(code: &str) -> String {
         "upload" => "upload",
         "download" => "download",
         "session" => "create upload session",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn action_id(code: &str) -> String {
+    match code {
+        "read" => "baca",
+        "write" => "tulis",
+        "delete" => "hapus",
+        "mkcol" => "buat direktori",
+        "upload" => "unggah",
+        "download" => "unduh",
+        "session" => "buat sesi unggah",
         other => other,
     }
     .to_owned()
@@ -1222,6 +2440,21 @@ fn stage_en(code: &str) -> String {
     .to_owned()
 }
 
+fn stage_id(code: &str) -> String {
+    match code {
+        "resolve" => "resolusi nama",
+        "connect" => "menghubungkan",
+        "proxy" => "menghubungkan lewat proksi",
+        "jump" => "jump host",
+        "handshake" => "handshake SSH",
+        "host_key" => "pemeriksaan host key",
+        "auth" => "autentikasi",
+        "open" => "membuka port serial",
+        other => other,
+    }
+    .to_owned()
+}
+
 /// 网络层原因：`kind:<名>` 是核心给的稳定代码，其余是系统错误原文（原样保留）。
 fn io_reason_en(value: &str) -> String {
     match value {
@@ -1230,6 +2463,18 @@ fn io_reason_en(value: &str) -> String {
         "kind:host_unreachable" => "host unreachable",
         "kind:network_unreachable" => "network unreachable",
         "kind:reset" => "connection reset",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn io_reason_id(value: &str) -> String {
+    match value {
+        "kind:refused" => "koneksi ditolak",
+        "kind:timed_out" => "timeout",
+        "kind:host_unreachable" => "host tidak dapat dicapai",
+        "kind:network_unreachable" => "jaringan tidak dapat dicapai",
+        "kind:reset" => "koneksi di-reset",
         other => other,
     }
     .to_owned()

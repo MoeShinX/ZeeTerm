@@ -500,6 +500,204 @@ impl Msg for CoreErrorMsg {
             Self::ZmodemWorkerStartFailed => "Failed to start ZMODEM transfer worker: {detail}",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::QuickTargetMissingUser => {
+                "Hubungkan cepat tidak memiliki nama pengguna (diharapkan user@host[:port])"
+            }
+            Self::QuickTargetEmptyHost => "Hubungkan cepat memiliki nama host kosong",
+            Self::QuickTargetBadPort => {
+                "Hubungkan cepat memiliki port tidak valid: {port} (diharapkan 1-65535)"
+            }
+            Self::QuickTargetFormat => "Tidak dapat mengurai string hubungkan cepat: {detail}",
+            Self::DnsFailed => "Tidak dapat menyelesaikan nama host {host}: {detail}",
+            Self::ConnectTimeout => "Timeout menghubungkan ke {host}:{port} ({seconds} dtk)",
+            Self::ProxyFailed => "Proksi {proxy}: {detail}",
+            Self::HopFailed => "Hop {index} ({label}): {detail}",
+            Self::ConnectFailed => "Gagal terhubung ke {host}:{port} (mencoba {tried}): {detail}",
+            Self::SshProtocolError => "Kesalahan protokol SSH: {detail}",
+            Self::MissingServerKey => "Server tidak menawarkan host key",
+            Self::AuthFailed => "Autentikasi gagal: nama pengguna atau kata sandi salah",
+            Self::ShellFailed => "Gagal membuka shell: {detail}",
+            Self::X11Failed => "Tidak dapat memulai penerusan X11: {detail}",
+            Self::SftpUnavailableSys => {
+                "Server ini belum mengaktifkan SFTP: permintaan subsistem sys ditolak. Pastikan server memasang subsistem sftp (OpenSSH /usr/lib/openssh/sftp-server, dengan `Subsystem sftp` tidak dikomentari di konfigurasi server)"
+            }
+            Self::ChannelLimit => "Server menolak kanal baru (mungkin batas MaxSessions): {detail}",
+            Self::DatabaseError => "Kesalahan database: {detail}",
+            Self::NotFoundEntity => "Tidak dapat menemukan {entity} (id={id})",
+            Self::InvalidInput => "Input tidak valid: {detail}",
+            Self::Internal => "Kesalahan internal: {detail}",
+            Self::IdentityInUse => "Kredensial \"{name}\" masih dipakai host ini: {hosts}",
+            Self::ProxyInUse => "Proksi \"{name}\" masih dipakai host ini: {hosts}",
+            Self::SecretError => "Gagal menangani data rahasia: {detail}",
+            Self::CoreCancelled => "Dibatalkan",
+            Self::AuthTimeout => "Autentikasi timeout (maksimal {seconds} dtk per langkah)",
+            Self::AllAuthFailed => {
+                "Autentikasi gagal; metode yang dicoba: {tried}\nServer juga mendukung: {remaining}"
+            }
+            Self::KeyLoadFailed => "Gagal membaca private key: {detail}",
+            Self::AgentUnavailable => "ssh-agent tidak tersedia: {detail}",
+            Self::RsaSha1Refused => {
+                "Server hanya menerima tanda tangan SHA-1 ssh-rsa, dan {key} adalah kunci RSA; penandatanganan SHA-1 dinonaktifkan secara default. Aktifkan dukungan algoritma legacy di pengaturan Lanjutan host, atau pakai kunci Ed25519 / ECDSA"
+            }
+            Self::KnownHostsFailed => "Gagal membaca atau menulis known_hosts: {detail}",
+            Self::HostKeyRejected => {
+                "Host key untuk {host}:{port} ditolak (sidik jari {fingerprint})"
+            }
+            Self::HostKeyChanged => {
+                "Sidik jari host key {key_type} untuk {host}:{port} tidak cocok dengan yang tersimpan\nTersimpan: {stored} (tercatat di {stored_in})\nDiterima: {presented}\n{advice}"
+            }
+            Self::HostKeyRevoked => {
+                "Host key untuk {host}:{port} ditandai dicabut (@revoked)\nTercatat: {stored} (tercatat di {stored_in})\nDiterima: {presented}\n{advice}"
+            }
+            Self::HostKeyRekeyMismatch => {
+                "Host key berubah selama rekey: pertama {first}, sekarang {again}; terputus"
+            }
+            Self::NoCommonAlgorithm => {
+                "Tidak dapat menegosiasikan algoritma {kind} yang sama dengan {host}:{port}\nServer menawarkan: {theirs}\nKami menawarkan: {ours}\nUntuk server lama, aktifkan dukungan algoritma legacy di pengaturan Lanjutan host"
+            }
+            Self::SftpReplaceFailed => "{message}",
+            Self::SftpNoSubsystem => {
+                "Server ini belum mengaktifkan SFTP: permintaan subsistem ditolak. Pastikan server memasang subsistem sftp (OpenSSH /usr/lib/openssh/sftp-server, dengan `Subsystem sftp` tidak dikomentari di konfigurasi server; bila kanal putus selama handshake, jaringan mungkin juga mati — {detail})"
+            }
+            Self::SftpPermissionDenied => "Izin ditolak: {path}",
+            Self::SftpNotFound => "Tidak ada berkas atau direktori seperti itu: {path}",
+            Self::SftpAlreadyExists => "Sudah ada: {path}",
+            Self::SftpRemoteNoSpace => "Tidak cukup ruang di disk remote: {path}",
+            Self::SftpLocalNoSpace => "Tidak cukup ruang di disk lokal: {path}",
+            Self::SftpDisconnected => "Koneksi hilang: {detail}",
+            Self::SftpNonUtf8Name => {
+                "Nama berkas ini bukan UTF-8 ({name}); implementasi saat ini tidak dapat mengoperasikannya dengan byte asli"
+            }
+            Self::SftpTooLarge => "{path} berukuran {size} byte, melebihi batas {limit} byte",
+            Self::SftpRemoteStatus => {
+                "Remote mengembalikan kode status tidak dikenal ({code}): {message}"
+            }
+            Self::SftpRemoteError => "Kesalahan remote: {detail}",
+            Self::SftpLocalError => "Operasi berkas lokal gagal ({path}): {message}",
+            Self::SftpTargetBusy => {
+                "Transfer lain sedang menulis {path}; coba lagi setelah selesai"
+            }
+            Self::SftpRenameTargetExists => "Nama baru {name} sudah ada; pilih nama lain",
+            Self::SftpNoFreeName => {
+                "Setiap nama otomatis di dekat {path} (mencoba {tried} nama) sudah dipakai; pilih nama manual atau bersihkan berkas senama dulu"
+            }
+            Self::SftpCancelled => "Operasi dibatalkan",
+            Self::ArchiveUnsafeEntries => {
+                "Arsip berisi path yang menunjuk keluar direktori target; ekstraksi ditolak"
+            }
+            Self::ArchiveDestSymlink => {
+                "Direktori target berisi symlink ({path}); ekstrak mungkin menulis di luarnya, jadi ditolak"
+            }
+            Self::ReasonOnly => "{detail}",
+            Self::SyncFormat => "Paket sinkronisasi tidak valid: {detail}",
+            Self::SyncTooNew => {
+                "Format paket sinkronisasi (v{found}) lebih baru daripada yang didukung aplikasi ini (hingga v{supported}); perbarui ZeeTerm dulu"
+            }
+            Self::SyncTooOld => {
+                "Format paket sinkronisasi (v{found}) terlalu lama dan tidak lagi didukung"
+            }
+            Self::SyncUnsupportedKdf => {
+                "Paket sinkronisasi memakai algoritma derivasi kunci yang tidak didukung: {kdf} (mungkin ditulis versi lebih baru)"
+            }
+            Self::SyncWrongPassword => "Kata sandi utama salah (atau header berkas diubah)",
+            Self::SyncTampered => "Paket sinkronisasi diubah (autentikasi gagal); tidak didekripsi",
+            Self::SyncInvalidData => "Data sinkronisasi tidak valid: {detail}",
+            Self::SyncDatabase => "Kesalahan database: {detail}",
+            Self::SyncIo => "Baca/tulis gagal: {detail}",
+            Self::SyncStorage => "Kesalahan penyimpanan: {detail}",
+            Self::SyncRateLimited => {
+                "{service} membatasi kecepatan permintaan; coba lagi dalam {wait}"
+            }
+            Self::SyncLocalChanged => {
+                "Data lokal berubah selama sinkronisasi; akan sinkron lagi sebentar"
+            }
+            Self::SyncNotConfigured => "Belum ada penyimpanan yang terhubung",
+            Self::SyncInternal => "Kesalahan internal: {detail}",
+            Self::StorageConflict => "Data cloud diubah orang lain",
+            Self::StorageTimeout => "Baca/tulis penyimpanan timeout",
+            Self::StorageUnavailable => "Layanan penyimpanan sementara tidak tersedia: {detail}",
+            Self::StorageIo => "Baca/tulis penyimpanan gagal: {detail}",
+            Self::LoginDenied => "Anda membatalkan otorisasi di browser, jadi tidak masuk",
+            Self::LoginProvider => "Microsoft mengembalikan kesalahan: {detail}",
+            Self::LoginTimeout => {
+                "Masuk tidak selesai dalam 5 menit dan penungguan berhenti; Anda dapat masuk lagi"
+            }
+            Self::LoginCancelled => "Masuk dibatalkan",
+            Self::LoginListen => {
+                "Tidak dapat mulai mendengarkan callback masuk di komputer ini: {detail}"
+            }
+            Self::LoginBrowser => "Tidak dapat membuka browser sistem: {detail}",
+            Self::LoginNetwork => {
+                "Tidak dapat mencapai layanan masuk Microsoft (jaringan mati atau proksi tidak tersedia): {detail}"
+            }
+            Self::LoginExchange => "{detail}",
+            Self::LoginInvalidClientId => {
+                "Format ID klien tidak valid (seharusnya seperti xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"
+            }
+            Self::HistoryInvalidAgent => "Agen tidak diketahui: {detail}",
+            Self::HistoryInvalidId => "ID percakapan tidak valid",
+            Self::HistoryNotFound => "Riwayat percakapan tidak ada",
+            Self::HistoryCorrupt => "Berkas riwayat percakapan rusak: {detail}",
+            Self::HistoryIo => "Gagal membaca atau menulis riwayat percakapan: {detail}",
+            Self::X11Refused => "Server menolak permintaan penerusan X11",
+            Self::X11NoReply => "Server tidak membalas permintaan penerusan X11: {detail}",
+            Self::X11NoLocal => "Tidak ada X server yang dapat dipakai di komputer ini ({display})",
+            Self::X11NoDisplay => {
+                "Tidak ada X server di komputer ini (variabel DISPLAY tidak diatur)"
+            }
+            Self::X11Rejected => "X server lokal ({display}) menolak koneksi: {reason}",
+            Self::X11Timeout => "Menghubungkan ke X server lokal ({display}) timeout",
+            Self::X11Untrusted => {
+                "Socket X server lokal ({display}) milik pengguna lain; koneksi diputus"
+            }
+            Self::X11Launch => "Tidak dapat memulai X server lokal: {detail}",
+            Self::X11UnknownCookie => {
+                "Menerima koneksi X11 yang autentikasinya bukan milik terminal mana pun; ditolak"
+            }
+            Self::X11BadSetup => {
+                "Paket setup koneksi X11 tidak valid, terlalu besar, atau timeout; ditutup"
+            }
+            Self::X11TooMany => {
+                "Terlalu banyak koneksi X11 terbuka sekaligus; koneksi baru ditolak"
+            }
+            Self::X11NotRegistered => {
+                "Tidak dapat mendaftarkan penerusan X11 untuk terminal ini: {detail}"
+            }
+            Self::AgentNotFound => "Agen tidak ditemukan: {detail}",
+            Self::AgentStartFailed => "Gagal memulai agen: {detail}",
+            Self::AgentTransport => "Kesalahan komunikasi agen: {detail}",
+            Self::AgentBusy => "Giliran sebelumnya belum selesai",
+            Self::ZmodemInvalidDirectory => "Folder unduhan terpilih tidak dapat diakses",
+            Self::ZmodemFileTooLarge => {
+                "Berkas {name} ({size} byte) berukuran 4 GiB atau lebih, yang tidak didukung ZMODEM"
+            }
+            Self::ZmodemInsufficientDiskSpace => {
+                "Ruang disk tidak cukup di folder unduhan ({name} memerlukan {required} byte, tersedia {available} byte)"
+            }
+            Self::ZmodemExceededDeclaredSize => {
+                "Remote mengirim data lebih banyak daripada ukuran berkas terdeklarasi ({name}, dideklarasikan {declared} byte); transfer dibatalkan"
+            }
+            Self::ZmodemExceededUnknownSizeLimit => {
+                "Berkas tanpa ukuran terdeklarasi dibatasi ke {limit} ({name}); transfer dibatalkan"
+            }
+            Self::ZmodemSizeMismatch => {
+                "Berkas {name} berakhir dengan ukuran tidak cocok (dideklarasikan {expected} byte, diterima {actual} byte)"
+            }
+            Self::ZmodemTooManyRetries => "Terlalu banyak percobaan ulang atau timeout ZMODEM",
+            Self::ZmodemIdleTimeout => "Transfer ZMODEM timeout tanpa progres",
+            Self::ZmodemDisconnected => "Sesi terputus selama transfer ZMODEM",
+            Self::ZmodemWriteFailed => "Gagal menulis data ZMODEM ke sesi remote",
+            Self::ZmodemRemoteFileError => "Remote melaporkan kesalahan I/O berkas",
+            Self::ZmodemProtocolRejected => "Remote tidak menerima permintaan transfer berkas",
+            Self::ZmodemLocalReadFailed => "Gagal membaca berkas lokal {name}: {detail}",
+            Self::ZmodemLocalWriteFailed => "Gagal menulis berkas lokal {name}: {detail}",
+            Self::ZmodemFinalizeFailed => "Gagal menyimpan berkas {name}: {detail}",
+            Self::ZmodemWorkerStartFailed => "Gagal memulai worker transfer ZMODEM: {detail}",
+        }
+    }
 }
 
 /// 错误码 → 模板。认不得的码返回 `None`，由调用方退回核心库原文。
@@ -668,6 +866,16 @@ pub(crate) fn reason_text_opt(reason: Option<&zeeterm_core::error::Reason>) -> O
 }
 
 pub(crate) fn reason_text_in(lang: Lang, reason: &zeeterm_core::error::Reason) -> String {
+    if lang == Lang::Id {
+        let mut params = vec![("reason", reason.key().to_owned())];
+        params.extend(reason.params().iter().cloned());
+        for (name, inner) in reason.causes() {
+            params.push((name, error_text_in(lang, inner)));
+        }
+        if let Some(sentence) = crate::reason_text::sentence_id(reason.key(), &params) {
+            return sentence;
+        }
+    }
     if lang == Lang::En {
         let mut params = vec![("reason", reason.key().to_owned())];
         params.extend(reason.params().iter().cloned());
@@ -715,6 +923,13 @@ fn localize_params<E: ErrorWithCode + ?Sized>(
         set(params, "stored_in", host_key_stored_in_en(&source, &path));
         set(params, "advice", host_key_advice_en(&source, &hint));
     }
+    if lang == Lang::Id && matches!(err.code(), "ssh.host_key_changed" | "ssh.host_key_revoked") {
+        let source = get(params, "source").unwrap_or_default().to_owned();
+        let path = get(params, "source_path").unwrap_or_default().to_owned();
+        let hint = get(params, "forget_hint").unwrap_or_default().to_owned();
+        set(params, "stored_in", host_key_stored_in_id(&source, &path));
+        set(params, "advice", host_key_advice_id(&source, &hint));
+    }
     if matches!(err.code(), "sync.rate_limited" | "storage.rate_limited")
         && let Some(secs) = get(params, "secs").and_then(|secs| secs.parse::<u64>().ok())
     {
@@ -723,6 +938,13 @@ fn localize_params<E: ErrorWithCode + ?Sized>(
     if lang == Lang::En
         && let Some(key) = get(params, "reason")
         && let Some(sentence) = crate::reason_text::sentence(key, params)
+    {
+        set(params, "detail", sentence.clone());
+        set(params, "message", sentence);
+    }
+    if lang == Lang::Id
+        && let Some(key) = get(params, "reason")
+        && let Some(sentence) = crate::reason_text::sentence_id(key, params)
     {
         set(params, "detail", sentence.clone());
         set(params, "message", sentence);
@@ -741,6 +963,18 @@ fn localize_params<E: ErrorWithCode + ?Sized>(
             key.as_deref(),
         );
         let offered = offered_methods_en(get(params, "remaining_codes").unwrap_or_default());
+        set(params, "tried", tried);
+        set(params, "remaining", offered);
+    }
+    if lang == Lang::Id && err.code() == "ssh.all_auth_failed" {
+        let agent = get(params, "agent").map(str::to_owned);
+        let key = get(params, "key").map(str::to_owned);
+        let tried = tried_methods_id(
+            get(params, "tried_codes").unwrap_or_default(),
+            agent.as_deref(),
+            key.as_deref(),
+        );
+        let offered = offered_methods_id(get(params, "remaining_codes").unwrap_or_default());
         set(params, "tried", tried);
         set(params, "remaining", offered);
     }
@@ -802,6 +1036,14 @@ fn host_key_stored_in_en(source: &str, path: &str) -> String {
     }
 }
 
+fn host_key_stored_in_id(source: &str, path: &str) -> String {
+    if source == "system" {
+        format!("berkas sistem {path} (read-only untuk kami)")
+    } else {
+        "known_hosts ZeeTerm sendiri".to_owned()
+    }
+}
+
 /// 主机密钥变化时的处理建议（英文）。
 fn host_key_advice_en(source: &str, hint: &str) -> String {
     if source == "system" {
@@ -813,14 +1055,23 @@ fn host_key_advice_en(source: &str, hint: &str) -> String {
     }
 }
 
+fn host_key_advice_id(source: &str, hint: &str) -> String {
+    if source == "system" {
+        format!(
+            "Catatan lama ini ada di berkas sistem read-only yang tidak dapat kami ubah. Setelah memastikan server memang mengganti kuncinya, jalankan ini di baris perintah:\n  {hint}"
+        )
+    } else {
+        "Bila Anda yakin server mengganti kuncinya, buka pengaturan Lanjutan host dan klik \"Bersihkan Sidik Jari Tersimpan\"".to_owned()
+    }
+}
+
 /// X11 失败写进终端的那一行（不含颜色）：`X11: <原因和怎么办>`，跟随界面语言。
 /// 启动时用 [`zeeterm_core::x11::set_notice_renderer`] 装给核心库。
 pub(crate) fn x11_notice_line(failure: &zeeterm_core::x11::X11Failure) -> String {
     let advice = match current() {
         Lang::Zh => failure.advice(),
         Lang::En => x11_advice_en(failure),
-        // X11 的印尼文建议在 `x11_advice_id` 落地前先用英文（错误文案批次补齐）。
-        Lang::Id => x11_advice_en(failure),
+        Lang::Id => x11_advice_id(failure),
     };
     fill(pick(current(), &ExtraMsg::X11Notice), &[("advice", advice)]).unwrap_or_default()
 }
@@ -881,6 +1132,62 @@ fn x11_advice_en(failure: &zeeterm_core::x11::X11Failure) -> String {
     }
 }
 
+fn x11_advice_id(failure: &zeeterm_core::x11::X11Failure) -> String {
+    let mut params = failure.params();
+    for (name, inner) in failure.causes() {
+        let text = error_text_in(Lang::Id, inner);
+        match params.iter_mut().find(|(key, _)| *key == name) {
+            Some(slot) => slot.1 = text,
+            None => params.push((name, text)),
+        }
+    }
+    let get = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let detail = get("detail");
+    let display = get("display");
+    match ErrorWithCode::code(failure) {
+        "x11f.server_refused" => "Server tidak menyetujui penerusan X11. Atur X11Forwarding yes di sshd_config server dan pasang xauth; dibuka sebagai terminal biasa.".to_owned(),
+        "x11f.server_no_reply" => format!("Server tidak membalas permintaan penerusan X11 ({detail}); dibuka sebagai terminal biasa."),
+        "x11f.no_local_x_server" => {
+            let tail = if get("installable") == "1" {
+                "Anda dapat memasang VcXsrv sekali klik di Pengaturan, "
+            } else {
+                ""
+            };
+            if cfg!(unix) {
+                format!("Tidak ada X server yang dapat dipakai di komputer ini (menghubungkan ke {display} gagal). {tail}Pastikan X server sesi desktop saat ini (Xorg atau Xwayland) berjalan dan variabel DISPLAY menunjuknya, lalu sambungkan kembali.")
+            } else {
+                format!("Tidak ada X server yang dapat dipakai di komputer ini (menghubungkan ke {display} gagal). {tail}atau mulai X server seperti X410 / MobaXterm dulu lalu sambungkan kembali.")
+            }
+        }
+        "x11f.no_x_display" => "Tidak ada X server di komputer ini (variabel DISPLAY tidak diatur). Di Linux X server disediakan Xwayland (desktop Wayland) atau Xorg; sesi Wayland murni tanpa Xwayland, atau login SSH headless, tidak punya. Dibuka sebagai terminal biasa.".to_owned(),
+        "x11f.local_x_server_rejected" => {
+            let passthrough = get("passthrough") == "1";
+            let hint = match (cfg!(unix), passthrough) {
+                (true, true) => "ZeeTerm tidak menemukan data autentikasi untuk display ini dalam berkas authority (XAUTHORITY atau ~/.Xauthority): pastikan XAUTHORITY menunjuk berkas authority sesi saat ini, atau izinkan pengguna saat ini dengan xhost (misalnya xhost +SI:localuser:$USER).",
+                (true, false) => "Data autentikasi untuk display ini dalam berkas authority ditolak: pastikan XAUTHORITY menunjuk berkas authority sesi saat ini.",
+                (false, true) => "Ini X server yang Anda mulai sendiri, jadi ZeeTerm tidak dapat memperoleh data autentikasinya: matikan kontrol akses di pengaturannya (misalnya centang Disable access control di VcXsrv), atau konfigurasikan autentikasi dan coba lagi.",
+                (false, false) => "Tutup dan biarkan ZeeTerm memulai yang baru.",
+            };
+            format!("X server lokal ({display}) menolak koneksi ({}). {hint}", get("reason"))
+        }
+        "x11f.local_x_server_timeout" => format!("Menghubungkan ke X server lokal ({display}) timeout; pastikan berjalan dan tidak diblokir firewall."),
+        "x11f.local_x_server_untrusted" => format!("Socket X server lokal ({display}) milik pengguna lain (dan bukan root), jadi koneksi diputus agar data autentikasi Anda tidak diberikan ke orang lain. Pastikan nomor display ini dilayani X server di sesi Anda sendiri; bila pengguna lain yang memilikinya, pakai nomor display lain. Dibuka sebagai terminal biasa."),
+        "x11f.launch_failed" => format!("Tidak dapat memulai X server lokal: {detail}. Dibuka sebagai terminal biasa."),
+        "x11f.unknown_cookie" => "Data autentikasi koneksi X11 dari sisi remote salah, jadi ditolak (terminal lain mungkin sudah ditutup).".to_owned(),
+        "x11f.bad_setup" => "Koneksi X11 dari sisi remote memiliki setup tidak valid atau timeout, jadi ditutup.".to_owned(),
+        "x11f.too_many_channels" => "Terlalu banyak koneksi X11 terbuka sekaligus; koneksi baru ditolak.".to_owned(),
+        "x11f.not_registered" => format!("Tidak dapat mengaktifkan penerusan X11 untuk terminal ini: {detail}. Dibuka sebagai terminal biasa."),
+        _ => failure.advice(),
+    }
+}
+
 /// 在一张 `Msg` 表里按语言取词。
 fn pick(lang: Lang, msg: &impl Msg) -> &'static str {
     match lang {
@@ -929,6 +1236,46 @@ pub(crate) fn tried_methods_en(codes: &str, agent: Option<&str>, key: Option<&st
         .join(", ")
 }
 
+pub(crate) fn tried_methods_id(codes: &str, agent: Option<&str>, key: Option<&str>) -> String {
+    if codes.is_empty() {
+        return "tidak ada metode yang dapat dicoba".to_owned();
+    }
+    codes
+        .split('\u{1f}')
+        .map(|code| match code.split_once(':') {
+            Some(("key_file", name)) => format!("private key ({name})"),
+            Some(("key_error", name)) => match key {
+                Some(reason) => format!("private key ({name}: {reason})"),
+                None => format!("private key ({name}: pertukaran dengan server gagal)"),
+            },
+            Some(("keyboard_rounds", rounds)) => {
+                format!("keyboard-interactive (lebih dari {rounds} putaran)")
+            }
+            _ => match code {
+                "key_file" => "private key (<berkas kunci>)".to_owned(),
+                "key_vault" => "private key (kunci yang disimpan di vault)".to_owned(),
+                "key_error" => match key {
+                    Some(reason) => format!("private key ({reason})"),
+                    None => "private key (pertukaran dengan server gagal)".to_owned(),
+                },
+                "key_missing" => {
+                    "private key (tidak ada yang dikonfigurasi untuk host ini)".to_owned()
+                }
+                "agent_rejected" => "ssh-agent (tidak satu pun kuncinya diterima)".to_owned(),
+                "agent_no_keys" => "ssh-agent (tidak ada kunci yang dapat dipakai)".to_owned(),
+                "agent_error" => match agent {
+                    Some(reason) => format!("ssh-agent ({reason})"),
+                    None => "ssh-agent (tidak dapat dipakai)".to_owned(),
+                },
+                "password" => "kata sandi".to_owned(),
+                "keyboard_interactive" => "keyboard-interactive".to_owned(),
+                other => other.to_owned(),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `AllAuthFailed` 里"服务器还支持哪些方法"的英文。
 pub(crate) fn offered_methods_en(codes: &str) -> String {
     if codes.is_empty() {
@@ -938,6 +1285,20 @@ pub(crate) fn offered_methods_en(codes: &str) -> String {
         .split('\u{1f}')
         .map(|code| match code {
             "publickey" => "public key",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn offered_methods_id(codes: &str) -> String {
+    if codes.is_empty() {
+        return "tidak ada yang dinyatakan".to_owned();
+    }
+    codes
+        .split('\u{1f}')
+        .map(|code| match code {
+            "publickey" => "kunci publik",
             other => other,
         })
         .collect::<Vec<_>>()
@@ -1006,6 +1367,22 @@ impl Msg for ExtraMsg {
             Self::X11Notice => "X11: {advice}",
         }
     }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::EntityGroup => "grup",
+            Self::EntityHost => "host",
+            Self::EntityIdentity => "kredensial",
+            Self::EntityProxy => "proksi",
+            Self::EntityPortForward => "penerusan port",
+            Self::EntityAiEndpoint => "Endpoint ZeePilot",
+            Self::StageConnect => "Koneksi",
+            Self::StageHandshake => "Handshake atau autentikasi SSH",
+            Self::StageTunnel => "Membuka kanal penerusan lewat jump host {via}",
+            Self::HopDetail => "{stage} gagal: {inner}",
+            Self::X11Notice => "X11: {advice}",
+        }
+    }
 }
 
 /// 把 `{key}` 占位符换成参数值；有占位符对不上参数时返回 `None`。
@@ -1042,7 +1419,7 @@ mod tests {
 
     /// 快速连接粘贴 ssh 命令写法时新增的两条原因，中英文都要说清楚是哪一种问题。
     #[test]
-    fn quick_connect_ssh_command_errors_read_well_in_both_languages() {
+    fn quick_connect_ssh_command_errors_read_well_in_all_three_languages() {
         let twice =
             zeeterm_core::model::parse_quick_target("ssh ops@192.0.2.10:22 -p 2222").unwrap_err();
         let option =
@@ -1053,6 +1430,8 @@ mod tests {
         );
         assert!(twice_zh.contains("端口写了两次"), "{twice_zh}");
         assert!(twice_en.contains("port is given twice"), "{twice_en}");
+        let twice_id = error_text_in(Lang::Id, &twice);
+        assert!(twice_id.contains("Port diberikan dua kali"), "{twice_id}");
         let (option_zh, option_en) = (
             error_text_in(Lang::Zh, &option),
             error_text_in(Lang::En, &option),
@@ -1069,11 +1448,20 @@ mod tests {
             !option_en.chars().any(|c| ('一'..='鿿').contains(&c)),
             "{option_en}"
         );
+        let option_id = error_text_in(Lang::Id, &option);
+        assert!(
+            option_id.contains("'-i'") && option_id.contains("-p"),
+            "{option_id}"
+        );
+        assert!(
+            !option_id.chars().any(|c| ('一'..='鿿').contains(&c)),
+            "{option_id}"
+        );
     }
 
     /// 每一条模板都要有两个语言、且不能是空串。
     #[test]
-    fn every_template_has_both_languages() {
+    fn every_template_has_all_three_languages() {
         let all = [
             CoreErrorMsg::QuickTargetMissingUser,
             CoreErrorMsg::QuickTargetEmptyHost,
@@ -1182,6 +1570,7 @@ mod tests {
         for msg in all {
             assert!(!msg.zh().is_empty(), "{msg:?} 缺中文");
             assert!(!msg.en().is_empty(), "{msg:?} 缺英文");
+            assert!(!msg.id().is_empty(), "{msg:?} 缺印尼文");
             // 英文模板里不能再漏中文（参数值可能是中文，那是数据；模板本身必须是英文）。
             assert!(
                 !msg.en().chars().any(|ch| {
