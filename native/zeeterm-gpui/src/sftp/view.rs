@@ -1151,9 +1151,11 @@ impl SftpDemo {
             }))
             // 从资源管理器把文件 / 目录拖进来就上传到右边当前目录；拖到本地栏什么也不做。
             .when(is_remote, |pane| {
-                pane.on_drop(move |paths: &ExternalPaths, _window, cx| {
-                    drop_entity.update(cx, |this, cx| this.handle_drop(paths, None, cx));
-                })
+                let accent = tokens.accent;
+                pane.drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent))
+                    .on_drop(move |paths: &ExternalPaths, _window, cx| {
+                        drop_entity.update(cx, |this, cx| this.handle_drop(paths, None, cx));
+                    })
             })
             .into_any_element()
     }
@@ -1461,12 +1463,13 @@ impl SftpDemo {
                         ))
                     })
                     .when_some(drop_external_dir, |row, path| {
-                        row.on_drop::<ExternalPaths>(cx.listener(
-                            move |this, paths: &ExternalPaths, _window, cx| {
-                                cx.stop_propagation();
-                                this.drop_external(paths, Some(path.clone()), cx);
-                            },
-                        ))
+                        row.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drag_over_bg))
+                            .on_drop::<ExternalPaths>(cx.listener(
+                                move |this, paths: &ExternalPaths, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.drop_external(paths, Some(path.clone()), cx);
+                                },
+                            ))
                     })
                     .into_any_element()
             })
