@@ -1615,3 +1615,56 @@ async fn openai_responses_fixtures_replay_identically_across_all_chunkings() {
     let err = out.0.expect_err("缺少终结事件应返回 Interrupted");
     assert_eq!(err.kind, ErrorKind::Interrupted);
 }
+
+#[test]
+fn multimodal_user_message_serializes_for_all_builtin_providers() {
+    let img = crate::ai::agent::ImageAttachment {
+        mime: "image/png".to_owned(),
+        data: vec![137, 80, 78, 71],
+    };
+    let mut req = request("gpt-5");
+    req.messages = vec![Message::UserWithImages {
+        text: "请分析截图".into(),
+        images: vec![img.clone()],
+    }];
+
+    // OpenAI Chat Completions: content array with text + image_url
+    let chat_http = build_http_request(&config(ProviderKind::OpenAiChat), &req).expect("chat req");
+    let chat_body: Value = serde_json::from_slice(&chat_http.body).expect("chat json");
+    let chat_content = chat_body["messages"][1]["content"]
+        .as_array()
+        .expect("chat content array");
+    assert_eq!(chat_content.len(), 2);
+    assert_eq!(chat_content[0]["type"], "text");
+    assert_eq!(chat_content[0]["text"], "请分析截图");
+    assert_eq!(chat_content[1]["type"], "image_url");
+    assert_eq!(chat_content[1]["image_url"]["url"], img.data_url());
+
+    // OpenAI Responses API: content array with input_text + input_image
+    let resp_http =
+        build_http_request(&config(ProviderKind::OpenAiResponses), &req).expect("responses req");
+    let resp_body: Value = serde_json::from_slice(&resp_http.body).expect("responses json");
+    let resp_content = resp_body["input"][0]["content"]
+        .as_array()
+        .expect("responses content array");
+    assert_eq!(resp_content.len(), 2);
+    assert_eq!(resp_content[0]["type"], "input_text");
+    assert_eq!(resp_content[0]["text"], "请分析截图");
+    assert_eq!(resp_content[1]["type"], "input_image");
+    assert_eq!(resp_content[1]["image_url"], img.data_url());
+
+    // Anthropic Messages API: content array with base64 image + text
+    let anth_http =
+        build_http_request(&config(ProviderKind::Anthropic), &req).expect("anthropic req");
+    let anth_body: Value = serde_json::from_slice(&anth_http.body).expect("anthropic json");
+    let anth_content = anth_body["messages"][0]["content"]
+        .as_array()
+        .expect("anthropic content array");
+    assert_eq!(anth_content.len(), 2);
+    assert_eq!(anth_content[0]["type"], "image");
+    assert_eq!(anth_content[0]["source"]["type"], "base64");
+    assert_eq!(anth_content[0]["source"]["media_type"], "image/png");
+    assert_eq!(anth_content[0]["source"]["data"], img.base64_data());
+    assert_eq!(anth_content[1]["type"], "text");
+    assert_eq!(anth_content[1]["text"], "请分析截图");
+}

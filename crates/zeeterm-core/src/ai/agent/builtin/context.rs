@@ -50,6 +50,10 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
     OVERHEAD
         + match message {
             Message::User { text } => estimate_text_tokens(text),
+            Message::UserWithImages { text, images } => {
+                // 每张图按约 1000 token 粗估，避免多张图撑爆上下文预算。
+                estimate_text_tokens(text) + (images.len() as u64) * 1000
+            }
             Message::Assistant(assistant) => {
                 let reasoning: u64 = assistant
                     .reasoning
@@ -209,7 +213,7 @@ pub fn split_for_compaction(messages: &[Message]) -> Option<usize> {
     let user_positions: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| matches!(m, Message::User { .. }))
+        .filter(|(_, m)| matches!(m, Message::User { .. } | Message::UserWithImages { .. }))
         .map(|(i, _)| i)
         .collect();
     let cut = if user_positions.len() > KEEP_USER_TURNS {
@@ -266,6 +270,17 @@ pub fn render_for_summary(prefix: &[Message], result_chars: usize) -> String {
                 out.push_str("[用户]\n");
                 out.push_str(&clip(text, result_chars.max(2000)));
                 out.push_str("\n\n");
+            }
+            Message::UserWithImages { text, images } => {
+                out.push_str("[用户]\n");
+                if !images.is_empty() {
+                    out.push_str(&format!("[附带 {} 张图片]\n", images.len()));
+                }
+                if !text.is_empty() {
+                    out.push_str(&clip(text, result_chars.max(2000)));
+                    out.push('\n');
+                }
+                out.push('\n');
             }
             Message::Assistant(assistant) => {
                 out.push_str("[助手]\n");

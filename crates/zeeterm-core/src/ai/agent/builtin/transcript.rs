@@ -101,6 +101,16 @@ pub enum TranscriptError {
 fn to_wire(message: &Message) -> WireMessage {
     match message {
         Message::User { text } => WireMessage::User { text: text.clone() },
+        Message::UserWithImages { text, images } => {
+            let note = if images.is_empty() {
+                text.clone()
+            } else if text.trim().is_empty() {
+                format!("[附带 {} 张图片]", images.len())
+            } else {
+                format!("[附带 {} 张图片]\n{text}", images.len())
+            };
+            WireMessage::User { text: note }
+        }
         Message::Assistant(a) => WireMessage::Assistant {
             text: a.text.clone(),
             reasoning: a
@@ -240,7 +250,7 @@ pub fn encode(
             .iter()
             .enumerate()
             .skip(1)
-            .find(|(_, m)| matches!(m, Message::User { .. }))
+            .find(|(_, m)| matches!(m, Message::User { .. } | Message::UserWithImages { .. }))
             .map(|(i, _)| i);
         let drop = next_user.unwrap_or(kept.len() / 2).max(1);
         kept = &kept[drop..];
@@ -281,7 +291,7 @@ pub fn check_tool_pairs(messages: &[Message]) -> Result<(), TranscriptError> {
                     ));
                 }
             }
-            Message::User { .. } => open.clear(),
+            Message::User { .. } | Message::UserWithImages { .. } => open.clear(),
         }
     }
     Ok(())

@@ -44,7 +44,7 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 use zeeterm_core::ai::agent::builtin::FailureInfo;
 use zeeterm_core::ai::agent::usage::ContextUsage;
-use zeeterm_core::ai::agent::{AgentEvent, AgentModelCatalog};
+use zeeterm_core::ai::agent::{AgentEvent, AgentModelCatalog, ImageAttachment};
 use zeeterm_core::ai::bridge::{ApprovalRequest, ExecMode, ExecTargetReport, FileApproval};
 use zeeterm_core::ai::files::make_diff;
 use zeeterm_core::ai::history::{
@@ -55,7 +55,7 @@ use zeeterm_core::ai::safety::DangerLevel;
 use zeeterm_core::store::Database;
 
 use crate::agent_host::{
-    AgentSession, HostTarget, load_endpoint, send_unless_cancelled, start_agent,
+    AgentSession, HostTarget, load_endpoint, send_with_images_unless_cancelled, start_agent,
     start_builtin_agent,
 };
 use crate::agent_setup::builtin::{self, RemoteModels};
@@ -239,6 +239,10 @@ pub struct AgentChatDemo {
     model_notes: ModelNotes,
     /// 启动失败时要放回输入框的那条消息（0.2.14：启动失败输入框里的字不丢，消息也不进对话）。
     unsent_text: Option<String>,
+    /// 启动失败时要放回输入框的待发图片附件。
+    unsent_images: Vec<crate::clipboard_image::PastedImage>,
+    /// 输入框里当前已粘贴、等待随下一条消息发送的图片附件。
+    pending_images: Vec<crate::clipboard_image::PastedImage>,
     /// 失败后等着放回输入框（放回需要窗口，节拍里做）。
     restore_input: Option<String>,
     /// 「已打开历史会话…」的底部提示。
@@ -345,6 +349,8 @@ impl AgentChatDemo {
             resume_requested: false,
             model_notes: ModelNotes::default(),
             unsent_text: None,
+            unsent_images: Vec::new(),
+            pending_images: Vec::new(),
             restore_input: None,
             resume_notice: None,
             history_id: None,

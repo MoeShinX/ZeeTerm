@@ -239,6 +239,19 @@ pub fn build_body(request: &ChatRequest, options: &OpenAiOptions) -> Value {
     for message in &request.messages {
         match message {
             Message::User { text } => messages.push(json!({"role": "user", "content": text})),
+            Message::UserWithImages { text, images } => {
+                let mut parts = Vec::with_capacity(images.len() + 1);
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                for image in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": image.data_url() }
+                    }));
+                }
+                messages.push(json!({"role": "user", "content": parts}));
+            }
             Message::Assistant(assistant) => {
                 if let Some(value) = assistant_json(assistant, echo_reasoning) {
                     messages.push(value);

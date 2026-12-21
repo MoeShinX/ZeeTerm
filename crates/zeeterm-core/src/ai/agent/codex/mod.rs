@@ -997,7 +997,12 @@ impl CodexConversation {
         Err(AgentError::Transport(message))
     }
 
-    async fn send_inner(&self, text: &str, model: Option<&str>) -> Result<(), AgentError> {
+    async fn send_inner(
+        &self,
+        text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
+        model: Option<&str>,
+    ) -> Result<(), AgentError> {
         let shared = &self.runtime.shared;
         if shared.closed.load(Ordering::SeqCst) {
             if let McpGate::Violation(message) = shared.mcp_gate.borrow().clone() {
@@ -1018,7 +1023,14 @@ impl CodexConversation {
 
         let cwd = shared.workspace.to_string_lossy().into_owned();
         let (model_id, effort) = parse_model_ref(model);
-        let params = protocol::turn_start_params(&self.thread_id, &cwd, text, model_id, effort);
+        let params = protocol::turn_start_params_with_images(
+            &self.thread_id,
+            &cwd,
+            text,
+            images,
+            model_id,
+            effort,
+        );
         let result = shared
             .request(method::TURN_START, params, REQUEST_TIMEOUT)
             .await;
@@ -1218,7 +1230,16 @@ impl AgentConversation for CodexConversation {
         text: &'a str,
         model: Option<&'a str>,
     ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
-        Box::pin(async move { self.send_inner(text, model).await })
+        Box::pin(async move { self.send_inner(text, &[], model).await })
+    }
+
+    fn send_with_images<'a>(
+        &'a self,
+        text: &'a str,
+        images: &'a [crate::ai::agent::ImageAttachment],
+        model: Option<&'a str>,
+    ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move { self.send_inner(text, images, model).await })
     }
 
     fn stop<'a>(&'a self) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {

@@ -79,6 +79,11 @@ pub enum Message {
     User {
         text: String,
     },
+    /// 附带图片的用户消息（视觉模型使用；持久化为文本摘要，不把大图塞进历史文件）。
+    UserWithImages {
+        text: String,
+        images: Vec<crate::ai::agent::ImageAttachment>,
+    },
     Assistant(AssistantMessage),
     /// 工具结果。`is_error` 在 Anthropic 里对应 `tool_result.is_error`；OpenAI 的 `tool`
     /// 消息没有这个字段，只发 `content`（出错原因写在文本里，由调用方负责）。

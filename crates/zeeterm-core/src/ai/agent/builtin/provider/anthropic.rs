@@ -154,6 +154,21 @@ fn build_messages(messages: &[Message]) -> Vec<Value> {
                         Message::User { text } => {
                             texts.push(json!({"type": "text", "text": text}));
                         }
+                        Message::UserWithImages { text, images } => {
+                            for image in images {
+                                texts.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": image.mime,
+                                        "data": image.base64_data(),
+                                    }
+                                }));
+                            }
+                            if !text.is_empty() {
+                                texts.push(json!({"type": "text", "text": text}));
+                            }
+                        }
                         Message::ToolResult {
                             call_id,
                             content,

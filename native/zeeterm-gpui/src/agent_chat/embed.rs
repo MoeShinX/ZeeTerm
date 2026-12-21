@@ -2366,6 +2366,8 @@ impl AgentChatDemo {
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
+        let pending_images_bar = self.render_pending_images(cx);
+        let paste_entity = entity.clone();
         let composer_card = v_flex()
             .id("ai-composer")
             .w_full()
@@ -2379,6 +2381,16 @@ impl AgentChatDemo {
                 tokens.border
             })
             .bg(tokens.background)
+            .capture_key_down(move |event, _window, cx| {
+                if !blocked && crate::clipboard_image::is_paste_keystroke(&event.keystroke) {
+                    let handled =
+                        paste_entity.update(cx, |this, cx| this.try_paste_clipboard_images(cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .children(pending_images_bar)
             // 回合进行中输入框也能用：Enter 把话放进待发送队列（V2-U1）。
             .child(
                 Textarea::new(&self.input)

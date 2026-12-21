@@ -92,6 +92,10 @@ enum TermMsg {
     SettingsSaveFailedPrefix,
     HiddenPassword,
     Reconnected,
+    PasteImageUploading,
+    PasteImageUploadedPrefix,
+    PasteImageFailedPrefix,
+    PasteImageNeedSsh,
 }
 
 impl crate::i18n::Msg for TermMsg {
@@ -136,6 +140,10 @@ impl crate::i18n::Msg for TermMsg {
             Self::SettingsSaveFailedPrefix => "设置没能保存（会自动重试）：",
             Self::HiddenPassword => "<已隐藏>",
             Self::Reconnected => "已重新连接",
+            Self::PasteImageUploading => "正在上传剪贴板图片到服务器…",
+            Self::PasteImageUploadedPrefix => "已上传图片并粘贴路径：",
+            Self::PasteImageFailedPrefix => "上传剪贴板图片失败：",
+            Self::PasteImageNeedSsh => "仅已连接的 SSH 终端支持粘贴图片",
         }
     }
 
@@ -184,6 +192,12 @@ impl crate::i18n::Msg for TermMsg {
             }
             Self::HiddenPassword => "<hidden>",
             Self::Reconnected => "Reconnected",
+            Self::PasteImageUploading => "Uploading clipboard image to remote host…",
+            Self::PasteImageUploadedPrefix => "Uploaded image and pasted path: ",
+            Self::PasteImageFailedPrefix => "Failed to upload clipboard image: ",
+            Self::PasteImageNeedSsh => {
+                "Pasting images is only supported in a connected SSH terminal"
+            }
         }
     }
 }
@@ -5350,10 +5364,133 @@ impl TerminalWorkspace {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        let Some(text) = item.text() else {
+        match crate::clipboard_image::extract_clipboard(&item) {
+            crate::clipboard_image::ClipboardPayload::Text(text) => {
+                self.begin_paste(text, window, cx);
+            }
+            crate::clipboard_image::ClipboardPayload::Images(images) => {
+                self.paste_images_to_ssh(images, cx);
+            }
+            crate::clipboard_image::ClipboardPayload::Error(reason) => {
+                self.status.announce(StatusLevel::Error, reason);
+                cx.notify();
+            }
+            crate::clipboard_image::ClipboardPayload::Empty => {}
+        }
+    }
+
+    /// 剪贴板里是图片：经 SFTP 上传到远端 `/tmp/zeeterm-paste-*.ext`（0600 权限），
+    /// 完成后把远端路径按粘贴编码输入当前 SSH 终端，方便远端 Codex CLI / Claude Code CLI 直接读图。
+    fn paste_images_to_ssh(
+        &mut self,
+        images: Vec<crate::clipboard_image::PastedImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self
+            .tabs
+            .active()
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+        else {
+            self.status
+                .announce(StatusLevel::Error, crate::i18n::t(TermMsg::PasteNoPane));
+            cx.notify();
             return;
         };
-        self.begin_paste(text, window, cx);
+        if pane.state != PaneState::Live {
+            self.status.announce(
+                StatusLevel::Error,
+                crate::i18n::t(TermMsg::PasteImageNeedSsh),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(factory) = pane.factory.as_ref() else {
+            self.status.announce(
+                StatusLevel::Error,
+                crate::i18n::t(TermMsg::PasteImageNeedSsh),
+            );
+            cx.notify();
+            return;
+        };
+        let pane_id = pane.id;
+        let connection = factory.connection();
+        let runtime = match crate::ssh_backend::runtime() {
+            Ok(rt) => rt,
+            Err(err) => {
+                self.status.announce(
+                    StatusLevel::Error,
+                    format!("{}{err}", crate::i18n::t(TermMsg::PasteImageFailedPrefix)),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        self.status.announce(
+            StatusLevel::Info,
+            crate::i18n::t(TermMsg::PasteImageUploading),
+        );
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        runtime.spawn(async move {
+            let result = upload_pasted_images_via_sftp(&connection, images).await;
+            let _ = tx.send(result);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(paths) if !paths.is_empty() => {
+                        let joined = paths.join(" ");
+                        let mode = this.settings.bracketed_paste;
+                        let mut delivered = false;
+                        for tab in this.tabs.items_mut() {
+                            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                                if pane.state == PaneState::Live {
+                                    if pane.pump().display_offset() != 0 {
+                                        pane.pump_mut().scroll_to_bottom();
+                                    }
+                                    let wrapped = mode.wraps(pane.pump().bracketed_paste());
+                                    let _ = pane.write_as(
+                                        &zeeterm_session::encode_paste(&joined, wrapped),
+                                        WriteOrigin::Foreign(WriteSource::Paste),
+                                    );
+                                    this.selection = None;
+                                    delivered = true;
+                                }
+                                break;
+                            }
+                        }
+                        if delivered {
+                            this.status.announce(
+                                StatusLevel::Info,
+                                format!(
+                                    "{}{joined}",
+                                    crate::i18n::t(TermMsg::PasteImageUploadedPrefix)
+                                ),
+                            );
+                        } else {
+                            this.status.announce(
+                                StatusLevel::Info,
+                                crate::i18n::t(TermMsg::PasteCancelled),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        this.status.announce(
+                            StatusLevel::Error,
+                            format!("{}{err}", crate::i18n::t(TermMsg::PasteImageFailedPrefix)),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 粘贴一段文字（剪贴板读出来之后的那一步，调试钩子也走这里）：多行先弹确认框，目标在这一刻
@@ -6898,6 +7035,41 @@ struct Run {
     strikethrough: bool,
     selected: bool,
     cursor: bool,
+}
+
+/// 把剪贴板图片经 SFTP 上传到远端 `/tmp/zeeterm-paste-*.ext`（0600 权限）并返回远端路径列表。
+async fn upload_pasted_images_via_sftp(
+    connection: &Arc<zeeterm_core::ssh::Connection>,
+    images: Vec<crate::clipboard_image::PastedImage>,
+) -> Result<Vec<String>, String> {
+    let channel = zeeterm_core::sftp::SftpChannel::open(connection)
+        .await
+        .map_err(|err| crate::error_text::error_text(&err))?;
+    let mut uploaded = Vec::with_capacity(images.len());
+    let mut outcome: Result<(), String> = Ok(());
+    for img in images {
+        let remote_path = crate::clipboard_image::remote_paste_path(img.ext);
+        match channel
+            .open_write_truncate_with_mode(&remote_path, Some(0o600))
+            .await
+        {
+            Ok(handle) => {
+                let write_res = channel.write_at(&handle, 0, img.bytes).await;
+                let close_res = channel.close_handle(&handle).await;
+                if let Err(err) = write_res.and(close_res) {
+                    outcome = Err(crate::error_text::error_text(&err));
+                    break;
+                }
+                uploaded.push(remote_path);
+            }
+            Err(err) => {
+                outcome = Err(crate::error_text::error_text(&err));
+                break;
+            }
+        }
+    }
+    channel.close();
+    outcome.map(|()| uploaded)
 }
 
 /// 一段文字自己要画的底色。
@@ -8579,6 +8751,50 @@ mod live_tests {
             .block_on(Connection::connect_chain(vec![hop], Arc::new(TrustOnce)))
             .expect("连接本机测试服务器");
         crate::ssh_backend::SshSessionFactory::from_connection(connection)
+    }
+
+    #[test]
+    fn pasted_image_uploads_to_remote_tmp_via_sftp() {
+        let runtime = crate::ssh_backend::runtime().expect("runtime");
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(root.path().join("tmp")).expect("mkdir tmp");
+        let addr = runtime
+            .block_on(crate::test_sftp_server::spawn(
+                root.path().to_path_buf(),
+                0,
+                crate::test_sftp_server::Options::default(),
+            ))
+            .expect("spawn fake sftp");
+        let kh_dir = tempfile::tempdir().expect("kh dir");
+        let hop = ChainHop {
+            label: "sftp-paste-test".to_owned(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: "tester".to_owned(),
+            proxy: None,
+            auth: AuthConfig::password(Some("pw".to_owned())),
+            known_hosts: KnownHosts::new(kh_dir.path().join("known_hosts")),
+            legacy_algorithms: false,
+        };
+        let connection = Arc::new(
+            runtime
+                .block_on(Connection::connect_chain(vec![hop], Arc::new(TrustOnce)))
+                .expect("connect fake sftp"),
+        );
+        let payload = b"\x89PNG\r\n\x1a\nfake-image-bytes".to_vec();
+        let img = crate::clipboard_image::PastedImage {
+            mime: "image/png".to_owned(),
+            ext: "png",
+            bytes: payload.clone(),
+            name: None,
+        };
+        let paths = runtime
+            .block_on(super::upload_pasted_images_via_sftp(&connection, vec![img]))
+            .expect("upload pasted image");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].starts_with("/tmp/zeeterm-paste-") && paths[0].ends_with(".png"));
+        let local_copy = root.path().join(paths[0].trim_start_matches('/'));
+        assert_eq!(std::fs::read(&local_copy).expect("read uploaded"), payload);
     }
 
     fn open_live(factory: &Arc<crate::ssh_backend::SshSessionFactory>) -> Pane {

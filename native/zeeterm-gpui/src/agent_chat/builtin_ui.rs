@@ -482,6 +482,7 @@ impl AgentChatDemo {
         &mut self,
         targets: Vec<crate::agent_host::HostTarget>,
         text: String,
+        images: Vec<crate::clipboard_image::PastedImage>,
         model: Option<String>,
         notes: Vec<super::model_notes::Note>,
         cx: &mut Context<Self>,
@@ -489,6 +490,9 @@ impl AgentChatDemo {
         let resume = self.pending_resume.take();
         self.resume_requested = resume.is_some();
         self.unsent_text = Some(text.clone());
+        self.unsent_images = images.clone();
+        let attachments: Vec<zeeterm_core::ai::agent::ImageAttachment> =
+            images.iter().map(|img| img.to_attachment()).collect();
         let Some(endpoint_id) = self.builtin.endpoint else {
             self.start_failed(super::builtin::missing_text().to_owned(), cx);
             return;
@@ -513,10 +517,11 @@ impl AgentChatDemo {
             session.sync_hosts(&targets);
             // 内置助手在进程内拿密钥，没有"续接后旧密钥还在模型上下文里"的问题，只补改绑 / 终端旁注。
             let wire_text = super::model_notes::compose(&notes, &text);
-            let sent = super::send_unless_cancelled(
+            let sent = super::send_with_images_unless_cancelled(
                 session.conversation.as_ref(),
                 &cancel,
                 &wire_text,
+                &attachments,
                 model.as_deref(),
             )
             .await

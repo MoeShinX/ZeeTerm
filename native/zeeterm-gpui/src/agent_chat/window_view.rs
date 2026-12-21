@@ -310,24 +310,40 @@ impl AgentChatDemo {
     /// （队列块画在对话区底部，见 `queue_view`）；智能体不可用时才禁用。
     fn input_row(&self, running: bool, blocked: bool, cx: &mut Context<Self>) -> AnyElement {
         let send_entity = cx.entity();
+        let paste_entity = cx.entity();
         let disabled = input_disabled(self.real, running, blocked);
-        h_flex()
-            .gap_2()
-            .items_end()
+        let pending_images_bar = self.render_pending_images(cx);
+        v_flex()
+            .gap_1()
+            .capture_key_down(move |event, _window, cx| {
+                if !disabled && crate::clipboard_image::is_paste_keystroke(&event.keystroke) {
+                    let handled =
+                        paste_entity.update(cx, |this, cx| this.try_paste_clipboard_images(cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .children(pending_images_bar)
             .child(
-                Textarea::new(&self.input)
-                    .flex_1()
-                    .h(::gpui::px(72.0))
-                    .overflow_hidden()
-                    .disabled(disabled),
-            )
-            .child(
-                Button::new("agent-chat-send")
-                    .label(t(ChatMsg::Send))
-                    .disabled(disabled)
-                    .on_click(move |_, window, cx| {
-                        send_entity.update(cx, |this, cx| this.send(window, cx));
-                    }),
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        Textarea::new(&self.input)
+                            .flex_1()
+                            .h(::gpui::px(72.0))
+                            .overflow_hidden()
+                            .disabled(disabled),
+                    )
+                    .child(
+                        Button::new("agent-chat-send")
+                            .label(t(ChatMsg::Send))
+                            .disabled(disabled)
+                            .on_click(move |_, window, cx| {
+                                send_entity.update(cx, |this, cx| this.send(window, cx));
+                            }),
+                    ),
             )
             .into_any_element()
     }

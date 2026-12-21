@@ -29,6 +29,7 @@ mod button_focus_tests;
 mod chat_copy;
 #[cfg(unix)]
 mod cli_args;
+mod clipboard_image;
 mod close_confirm;
 mod conn_pool;
 mod crash_report;
