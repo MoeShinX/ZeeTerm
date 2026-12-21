@@ -161,10 +161,11 @@ impl<T> ChannelSlots<T> {
     }
 
     /// 断线之后两个槽都要清：只清 `cached` 的话，之后一直走专用连接的传输会反复拿到那条
-    /// 已经断掉的专用通道，重试永远失败。
-    async fn reset(&self) {
-        self.cached.lock().await.take();
-        self.dedicated.lock().await.take();
+    /// 已经断掉的专用通道，重试永远失败。返回取出的旧通道，方便调用方主动关闭它们。
+    async fn reset(&self) -> (Option<Arc<T>>, Option<Arc<T>>) {
+        let cached = self.cached.lock().await.take();
+        let dedicated = self.dedicated.lock().await.take();
+        (cached, dedicated)
     }
 }
 
@@ -292,8 +293,15 @@ impl TransferChannelProvider for SftpChannelProvider {
 
     fn reset<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            // 丢掉缓存通道和专用连接上的通道；连接死了的话，下一次 `channel()` 会重连。
-            self.slots.reset().await;
+            // 丢掉缓存通道和专用连接上的通道，并主动关闭底层 SFTP 会话：
+            // 仍在途的写/读任务手里还握着 `Arc<SftpChannel>`，不显式 close 的话它们会继续死等 60 秒超时。
+            let (cached, dedicated) = self.slots.reset().await;
+            if let Some(channel) = cached {
+                channel.close();
+            }
+            if let Some(channel) = dedicated {
+                channel.close();
+            }
         })
     }
 

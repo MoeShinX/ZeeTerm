@@ -1042,23 +1042,26 @@ impl TransferEngine {
                 .clone()
                 .unwrap_or_else(|| planned.target.clone());
             // 同一个最终目标同时只让一个任务写；这一轮结束（成功、失败、暂停）就放掉。
-            let _target_guard = match renamed_guard.take() {
+            let target_guard = match renamed_guard.take() {
                 Some(guard) => guard,
                 None => self.lock_target(state.job.direction, &target).await?,
             };
             let pair = match self
-                .endpoints
-                .pair(
-                    state.job.direction,
-                    state.job.peer.as_deref(),
-                    &planned.source,
-                    &target,
-                    &owner,
+                .until_cancelled(
+                    state,
+                    self.endpoints.pair(
+                        state.job.direction,
+                        state.job.peer.as_deref(),
+                        &planned.source,
+                        &target,
+                        &owner,
+                    ),
                 )
                 .await
             {
                 Ok(pair) => pair,
                 Err(err) if err.is_retryable() && attempt < self.options.max_retries => {
+                    drop(target_guard);
                     attempt += 1;
                     self.wait_for_retry(state, attempt, &err).await?;
                     continue;
@@ -1071,7 +1074,10 @@ impl TransferEngine {
             // 冲突：目标已存在时问一次（同一个任务里"都这样处理"只问一次）。
             if renamed_target.is_none() {
                 match self
-                    .resolve_conflict(state, &source, &target_endpoint, planned, &target)
+                    .until_cancelled(
+                        state,
+                        self.resolve_conflict(state, &source, &target_endpoint, planned, &target),
+                    )
                     .await?
                 {
                     ConflictOutcome::Proceed { resume, overwrite } => {
@@ -1106,10 +1112,11 @@ impl TransferEngine {
             // 源大小：已知就是个数；`None` 是源在规划之后被删了（这里直接按「源不存在」失败，
             // 不碰目标），或者服务器没回大小（按读到文件末尾为准，见 `source_size_or_missing`）。
             let source_size = self
-                .source_size_or_missing(&source, &planned.source)
+                .until_cancelled(state, self.source_size_or_missing(&source, &planned.source))
                 .await?;
             let actual_len = if resume_from_partial {
-                target_endpoint.partial_len().await?
+                self.until_cancelled(state, target_endpoint.partial_len())
+                    .await?
             } else {
                 0
             };
@@ -1132,13 +1139,21 @@ impl TransferEngine {
             }
             if source_size.is_some_and(|source_size| resume_len > source_size) {
                 // 临时文件比源还长（源换了 / 上次传的是别的文件）：放弃续传。
-                target_endpoint.remove_partial().await?;
+                self.until_cancelled(state, target_endpoint.remove_partial())
+                    .await?;
                 resume_len = 0;
             }
             if resume_len > 0 && actual_len > resume_len {
                 // 确认的前缀之后可能有乱序落盘的块：先截掉再续。截不动就从头传
                 // （`open_write(0)` 会截断临时文件），不冒险接在一个带洞的文件后面。
-                if target_endpoint.truncate_partial(resume_len).await.is_err() {
+                if self
+                    .until_cancelled(state, target_endpoint.truncate_partial(resume_len))
+                    .await
+                    .is_err()
+                {
+                    if state.is_cancelled() {
+                        return Err(SftpError::Cancelled);
+                    }
                     self.push_note(
                         state,
                         Reason::new(
@@ -1151,13 +1166,17 @@ impl TransferEngine {
                 }
             }
             if resume_len > 0
-                && !tails_match(
-                    &source,
-                    &target_endpoint,
-                    resume_len,
-                    self.options.tail_window,
-                )
-                .await?
+                && !self
+                    .until_cancelled(
+                        state,
+                        tails_match(
+                            &source,
+                            &target_endpoint,
+                            resume_len,
+                            self.options.tail_window,
+                        ),
+                    )
+                    .await?
             {
                 self.push_note(
                     state,
@@ -1167,7 +1186,8 @@ impl TransferEngine {
                     )
                     .with("target", &planned.target),
                 );
-                target_endpoint.remove_partial().await?;
+                self.until_cancelled(state, target_endpoint.remove_partial())
+                    .await?;
                 resume_len = 0;
             }
 
@@ -1331,18 +1351,33 @@ impl TransferEngine {
                 }
                 Ok(CopyOutcome::Paused { .. }) => return Ok(FileOutcome::Paused),
                 Ok(CopyOutcome::Cancelled { .. }) => {
-                    if target_endpoint.remove_partial().await.is_ok() {
+                    // 先放开目标写锁再尽力删本任务带 owner 标识的临时文件（带短超时），
+                    // 避免卡死链路上删临时文件继续占锁 60 秒。
+                    drop(target_guard);
+                    if matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            target_endpoint.remove_partial(),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         state.forget_part(&planned.target, &target);
                     }
                     return Err(SftpError::Cancelled);
                 }
                 Err(err) => {
+                    drop(target_guard);
                     if err.is_disconnect() && attempt < self.options.max_retries {
                         attempt += 1;
                         self.endpoints.reset().await;
                         self.wait_for_retry(state, attempt, &err).await?;
                         resume_from_partial = true;
                         continue;
+                    }
+                    if err.is_transport_failure() {
+                        // 超时或断线耗尽重试：清掉并关闭旧通道，下次手动重试/新上传能拿到新通道。
+                        self.endpoints.reset().await;
                     }
                     return Err(err);
                 }
@@ -1488,18 +1523,22 @@ impl TransferEngine {
         source: &str,
         part_target: &str,
     ) {
-        let pair = self
-            .endpoints
-            .pair(
+        if let Ok(Ok(pair)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.endpoints.pair(
                 state.job.direction,
                 state.job.peer.as_deref(),
                 source,
                 part_target,
                 &self.owner_of(state),
-            )
-            .await;
-        if let Ok(pair) = pair {
-            if pair.target.remove_partial().await.is_ok() {
+            ),
+        )
+        .await
+        {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), pair.target.remove_partial()).await,
+                Ok(Ok(()))
+            ) {
                 state.forget_part(planned_target, part_target);
             }
         }
@@ -1944,6 +1983,30 @@ impl TransferEngine {
         state.control.cancel();
         state.resume_signal.notify_waiters();
         true
+    }
+
+    /// 停掉整个引擎（断线重建 / 关窗口时调用）：取消全部未结束任务并异步关闭缓存的传输通道，
+    /// 避免旧任务卡在死通道上长期占住进程级的 `TargetLocks::remote()`。
+    pub fn shutdown(&self) {
+        let states: Vec<Arc<JobState>> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for state in states {
+            if !self.state_of(&state).is_terminal() {
+                state.control.cancel();
+                state.resume_signal.notify_waiters();
+            }
+        }
+        let endpoints = Arc::clone(&self.endpoints);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                endpoints.reset().await;
+            });
+        }
     }
 
     /// 现在这个任务的状态（诊断 / 测试）。

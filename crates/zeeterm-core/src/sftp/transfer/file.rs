@@ -6,12 +6,19 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use super::endpoint::{FileEndpoint, WriteAt};
 use crate::error::{reason_keys, Reason};
 use crate::sftp::error::SftpError;
+
+/// 取消或断线/超时后关闭句柄与清理临时文件的等待上限：
+/// 正常链路上毫秒级完成；半死/黑洞链路上不至于再连卡 4 个 60 秒并死占目标写锁。
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 任务在传输途中的控制状态（界面点暂停/取消时改它）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +50,8 @@ impl ControlState {
 #[derive(Clone, Default)]
 pub struct ControlFlag {
     state: Arc<AtomicU8>,
+    /// 取消发生时唤醒正在等待 I/O 的传输任务，不必干等整个批次或 60 秒 SFTP 超时。
+    cancelled: Arc<Notify>,
 }
 
 impl ControlFlag {
@@ -67,6 +76,25 @@ impl ControlFlag {
     pub fn cancel(&self) {
         self.state
             .store(ControlState::Cancelled.as_u8(), Ordering::SeqCst);
+        self.cancelled.notify_waiters();
+    }
+
+    /// 等到标志变为 `Cancelled`（先登记再读状态，不丢通知）。
+    pub async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.cancelled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state() == ControlState::Cancelled {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// 等待**接下来**新到达的取消通知（不检查调用前是否已取消，用于已进入收尾或打开阶段时的打断）。
+    async fn wait_cancel_edge(&self) {
+        self.cancelled.notified().await;
     }
 
     /// 回到运行状态（重试一个失败的任务时用：上次失败可能停在暂停 / 取消上）。
@@ -146,21 +174,40 @@ pub async fn tails_match(
 async fn write_batch(
     writer: &Arc<dyn WriteAt>,
     pieces: Vec<(u64, Vec<u8>)>,
-) -> Result<(), SftpError> {
+    control: &ControlFlag,
+) -> Result<bool, SftpError> {
     let mut set: JoinSet<Result<(), SftpError>> = JoinSet::new();
     for (offset, data) in pieces {
         let writer = Arc::clone(writer);
         set.spawn(async move { writer.write_at(offset, data).await });
     }
-    while let Some(joined) = set.join_next().await {
-        joined.map_err(|err| {
-            SftpError::Internal(
-                Reason::new(reason_keys::SFTP_TASK_WRITE, format!("写任务崩了：{err}"))
-                    .with("cause", &err),
-            )
-        })??
+    loop {
+        let joined = tokio::select! {
+            biased;
+            () = control.wait_cancelled() => {
+                set.abort_all();
+                return Ok(true);
+            }
+            joined = set.join_next() => joined,
+        };
+        let Some(joined) = joined else {
+            return Ok(false);
+        };
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                set.abort_all();
+                return Err(err);
+            }
+            Err(err) => {
+                set.abort_all();
+                return Err(SftpError::Internal(
+                    Reason::new(reason_keys::SFTP_TASK_WRITE, format!("写任务崩了：{err}"))
+                        .with("cause", &err),
+                ));
+            }
+        }
     }
-    Ok(())
 }
 
 /// 在 `offset` 处读 `len` 字节：服务器单次返回的字节数比请求少是正常的（各家上限不同），
@@ -232,13 +279,31 @@ pub async fn copy_file_sized(
     let mut done = resume_len;
     on_progress(done, total.unwrap_or(done));
 
-    let reader = source.open_read().await?;
-    let writer = match target.open_write(resume_len).await {
-        Ok(writer) => writer,
-        Err(err) => {
-            // 源句柄已经开了：目标打不开也要关掉它，否则会一直占在复用的 SFTP 通道上。
-            let _ = reader.close().await;
-            return Err(err);
+    // 若调用者在 `open_read` / `open_write` 阻塞期间取消，立即打断返回；
+    // 刚在上面初始 `on_progress` 里取消（如空文件）的测试路径仍走下面的正常开关与取消收尾。
+    let open_cancel = control.wait_cancel_edge();
+    tokio::pin!(open_cancel);
+    let reader = tokio::select! {
+        res = source.open_read() => res?,
+        () = &mut open_cancel => return Ok(CopyOutcome::Cancelled { bytes: 0 }),
+    };
+    let writer = tokio::select! {
+        res = target.open_write(resume_len) => match res {
+            Ok(writer) => writer,
+            Err(err) => {
+                // 源句柄已经开了：目标打不开也要关掉它，否则会一直占在复用的 SFTP 通道上。
+                let limit = if err.is_timeout() {
+                    TIMEOUT_CLEANUP_TIMEOUT
+                } else {
+                    CANCEL_CLEANUP_TIMEOUT
+                };
+                let _ = tokio::time::timeout(limit, reader.close()).await;
+                return Err(err);
+            }
+        },
+        () = &mut open_cancel => {
+            let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, reader.close()).await;
+            return Ok(CopyOutcome::Cancelled { bytes: 0 });
         }
     };
 
@@ -287,7 +352,19 @@ pub async fn copy_file_sized(
         // 读出错不能直接 `?` 返回：要记下最先发生的错误，跳到底部统一关掉两边的句柄。
         let mut pieces: Vec<(u64, Vec<u8>)> = Vec::with_capacity(requests.len());
         let mut read_error: Option<SftpError> = None;
-        while let Some(joined) = set.join_next().await {
+        let mut cancelled_during_read = false;
+        loop {
+            let joined = tokio::select! {
+                biased;
+                () = control.wait_cancelled() => {
+                    cancelled_during_read = true;
+                    break;
+                }
+                joined = set.join_next() => joined,
+            };
+            let Some(joined) = joined else {
+                break;
+            };
             match joined {
                 Ok(Ok(piece)) => pieces.push(piece),
                 Ok(Err(err)) => {
@@ -303,9 +380,20 @@ pub async fn copy_file_sized(
                 }
             }
         }
+        if cancelled_during_read {
+            set.abort_all();
+            result = Ok(CopyOutcome::Cancelled {
+                bytes: done - resume_len,
+            });
+            break 'outer;
+        }
         if let Some(err) = read_error {
-            // 这一批剩下的读请求不要了（等它们收掉再关句柄）。
-            set.shutdown().await;
+            // 这一批剩下的读请求不要了（断线/超时直接丢弃，不干等死通道）。
+            if err.is_transport_failure() {
+                set.abort_all();
+            } else {
+                set.shutdown().await;
+            }
             result = Err(err);
             break 'outer;
         }
@@ -368,15 +456,44 @@ pub async fn copy_file_sized(
         let batch_end = pieces
             .last()
             .map(|(offset, data)| offset + data.len() as u64);
-        if let Err(err) = write_batch(&writer, pieces).await {
-            // 一批里失败时，后面的块可能已经落盘了：截回"确认写好的前缀"，
-            // 否则续传会在文件中间留一个洞（`partial_len` 不再是连续前缀）。
-            // 截不动就把临时文件删掉（下次从头传，慢但不会错）。
-            if target.truncate_partial(done).await.is_err() {
-                let _ = target.remove_partial().await;
+        match write_batch(&writer, pieces, control).await {
+            Ok(true) => {
+                result = Ok(CopyOutcome::Cancelled {
+                    bytes: done - resume_len,
+                });
+                break 'outer;
             }
-            result = Err(err);
-            break 'outer;
+            Ok(false) => {}
+            Err(err) => {
+                // 一批里失败时，后面的块可能已经落盘了：尽力截回"确认写好的前缀"，
+                // 否则续传会在文件中间留一个洞（`partial_len` 不再是连续前缀）。
+                // 但必须带短超时并响应取消：半死/超时链路上绝不再连卡两个 60 秒锁死目标。
+                if control.state() != ControlState::Cancelled {
+                    let limit = if err.is_timeout() {
+                        TIMEOUT_CLEANUP_TIMEOUT
+                    } else {
+                        CANCEL_CLEANUP_TIMEOUT
+                    };
+                    let truncate_outcome = tokio::select! {
+                        biased;
+                        () = control.wait_cancelled() => None,
+                        res = tokio::time::timeout(limit, target.truncate_partial(done)) => Some(res),
+                    };
+                    // 只有在截断明确返回错误（非超时、非取消）时才尝试删临时文件；
+                    // 截断本身都超时了，说明通道已经黑洞，再发 remove 只会白等。
+                    if matches!(truncate_outcome, Some(Ok(Err(_))))
+                        && control.state() != ControlState::Cancelled
+                    {
+                        let _ = tokio::select! {
+                            biased;
+                            () = control.wait_cancelled() => Ok(Ok(())),
+                            res = tokio::time::timeout(limit, target.remove_partial()) => res,
+                        };
+                    }
+                }
+                result = Err(err);
+                break 'outer;
+            }
         }
         // 到这里整批都读满、写好了，且从 `done` 开始首尾相接：已确认的连续前缀又往前走了这一批。
         done = batch_end.unwrap_or(done);
@@ -387,9 +504,21 @@ pub async fn copy_file_sized(
     }
 
     // 统一收尾：不管怎么走到这里（完成、暂停、取消、读错、写错），两边已经打开的句柄都要关。
-    // `finish` 自己保证 fsync 失败也会继续关句柄；错误以最先发生的为准，
-    // 所以只有"本来是成功完成"时 fsync 的错才会变成结果，其余路径上的关闭错误一律丢掉。
-    let finished = writer.finish().await;
+    // 若已取消或遇断线/超时，收尾加短超时（健康/内存链路毫秒级完成，黑洞链路不再连卡 120 秒锁死目标）。
+    let cleanup_limit = match &result {
+        Err(err) if err.is_timeout() => Some(TIMEOUT_CLEANUP_TIMEOUT),
+        Err(err) if err.is_disconnect() => Some(CANCEL_CLEANUP_TIMEOUT),
+        Ok(CopyOutcome::Cancelled { .. }) => Some(CANCEL_CLEANUP_TIMEOUT),
+        _ if control.state() == ControlState::Cancelled => Some(CANCEL_CLEANUP_TIMEOUT),
+        _ => None,
+    };
+    let finished = match cleanup_limit {
+        Some(limit) => match tokio::time::timeout(limit, writer.finish()).await {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        },
+        None => writer.finish().await,
+    };
     // 最后一批（包括空文件 / 已传满的续传）不会再进循环，收尾期间也可能取消。
     // 先保留取消结果，避免把取消后的 fsync 失败当作可重试的传输错误。
     if result.is_ok() && control.state() == ControlState::Cancelled {
@@ -400,7 +529,16 @@ pub async fn copy_file_sized(
     if let (Ok(CopyOutcome::Completed { .. }), Err(err)) = (&result, finished) {
         result = Err(err);
     }
-    let _ = reader.close().await;
+    let close_limit = cleanup_limit
+        .or_else(|| (control.state() == ControlState::Cancelled).then_some(CANCEL_CLEANUP_TIMEOUT));
+    match close_limit {
+        Some(limit) => {
+            let _ = tokio::time::timeout(limit, reader.close()).await;
+        }
+        None => {
+            let _ = reader.close().await;
+        }
+    }
     if result.is_ok() && control.state() == ControlState::Cancelled {
         return Ok(CopyOutcome::Cancelled {
             bytes: done - resume_len,
@@ -1324,5 +1462,261 @@ mod tests {
         assert_eq!(Handles::count(&pair.source_handles.reads_opened), 2);
         assert_eq!(Handles::count(&pair.source_handles.reads_closed), 2);
         assert_eq!(Handles::count(&pair.target_handles.writes_finished), 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_a_stalled_write_batch_without_waiting_for_timeout() {
+        struct HangingWriter {
+            entered: Arc<Notify>,
+        }
+        impl WriteAt for HangingWriter {
+            fn write_at<'a>(
+                &'a self,
+                _offset: u64,
+                _data: Vec<u8>,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                let entered = Arc::clone(&self.entered);
+                Box::pin(async move {
+                    entered.notify_waiters();
+                    std::future::pending::<Result<(), SftpError>>().await
+                })
+            }
+            fn finish<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct HangingTarget {
+            inner: Arc<dyn FileEndpoint>,
+            entered: Arc<Notify>,
+        }
+        impl FileEndpoint for HangingTarget {
+            fn describe(&self) -> String {
+                self.inner.describe()
+            }
+            fn size<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+                self.inner.size()
+            }
+            fn open_read<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<
+                'a,
+                Result<Arc<dyn super::super::endpoint::ReadAt>, SftpError>,
+            > {
+                self.inner.open_read()
+            }
+            fn open_write<'a>(
+                &'a self,
+                _resume_len: u64,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>> {
+                let entered = Arc::clone(&self.entered);
+                Box::pin(async move { Ok(Arc::new(HangingWriter { entered }) as Arc<dyn WriteAt>) })
+            }
+            fn commit<'a>(
+                &'a self,
+                total: u64,
+                overwrite: bool,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.inner.commit(total, overwrite)
+            }
+            fn existing_size<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+                self.inner.existing_size()
+            }
+            fn remove_existing<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.inner.remove_existing()
+            }
+            fn remove_partial<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.inner.remove_partial()
+            }
+            fn partial_len<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<u64, SftpError>> {
+                self.inner.partial_len()
+            }
+            fn truncate_partial<'a>(
+                &'a self,
+                len: u64,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.inner.truncate_partial(len)
+            }
+            fn read_partial<'a>(
+                &'a self,
+                offset: u64,
+                len: u32,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+                self.inner.read_partial(offset, len)
+            }
+            fn set_attributes<'a>(
+                &'a self,
+                mtime: Option<u32>,
+                permissions: Option<u32>,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.inner.set_attributes(mtime, permissions)
+            }
+            fn attributes<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<
+                'a,
+                Result<super::super::endpoint::FileAttributesPair, SftpError>,
+            > {
+                self.inner.attributes()
+            }
+        }
+
+        let source = MemoryEndpoint::new("source", vec![1u8; 4096]).as_endpoint();
+        let entered = Arc::new(Notify::new());
+        let target: Arc<dyn FileEndpoint> = Arc::new(HangingTarget {
+            inner: MemoryEndpoint::new("target", Vec::new()).as_endpoint(),
+            entered: Arc::clone(&entered),
+        });
+        let control = ControlFlag::new();
+        let copy = copy_file(
+            source,
+            target,
+            4096,
+            0,
+            tuning(1024, 4),
+            &control,
+            |_, _| {},
+        );
+        let cancel = async {
+            entered.notified().await;
+            control.cancel();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(copy, cancel)
+        })
+        .await
+        .expect("取消必须立刻打断挂起的写批次，不能干等超时");
+        assert_eq!(outcome.unwrap(), CopyOutcome::Cancelled { bytes: 0 });
+    }
+
+    #[tokio::test]
+    async fn timeout_error_during_write_does_not_hang_in_cleanup() {
+        struct TimeoutWriter;
+        impl WriteAt for TimeoutWriter {
+            fn write_at<'a>(
+                &'a self,
+                _offset: u64,
+                _data: Vec<u8>,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                Box::pin(async { Err(crate::sftp::error::timeout_error(60)) })
+            }
+            fn finish<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                // 模拟通道已黑洞：finish 永远不回。
+                Box::pin(std::future::pending())
+            }
+        }
+        struct BlackholeTarget(Arc<dyn FileEndpoint>);
+        impl FileEndpoint for BlackholeTarget {
+            fn describe(&self) -> String {
+                self.0.describe()
+            }
+            fn size<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+                self.0.size()
+            }
+            fn open_read<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<
+                'a,
+                Result<Arc<dyn super::super::endpoint::ReadAt>, SftpError>,
+            > {
+                self.0.open_read()
+            }
+            fn open_write<'a>(
+                &'a self,
+                _resume_len: u64,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>> {
+                Box::pin(async { Ok(Arc::new(TimeoutWriter) as Arc<dyn WriteAt>) })
+            }
+            fn commit<'a>(
+                &'a self,
+                total: u64,
+                overwrite: bool,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.0.commit(total, overwrite)
+            }
+            fn existing_size<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+                self.0.existing_size()
+            }
+            fn remove_existing<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.0.remove_existing()
+            }
+            fn remove_partial<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                Box::pin(std::future::pending())
+            }
+            fn partial_len<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<u64, SftpError>> {
+                self.0.partial_len()
+            }
+            fn truncate_partial<'a>(
+                &'a self,
+                _len: u64,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                Box::pin(std::future::pending())
+            }
+            fn read_partial<'a>(
+                &'a self,
+                offset: u64,
+                len: u32,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+                self.0.read_partial(offset, len)
+            }
+            fn set_attributes<'a>(
+                &'a self,
+                mtime: Option<u32>,
+                permissions: Option<u32>,
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+                self.0.set_attributes(mtime, permissions)
+            }
+            fn attributes<'a>(
+                &'a self,
+            ) -> super::super::endpoint::EndpointFuture<
+                'a,
+                Result<super::super::endpoint::FileAttributesPair, SftpError>,
+            > {
+                self.0.attributes()
+            }
+        }
+
+        let source = MemoryEndpoint::new("source", vec![1u8; 4096]).as_endpoint();
+        let target: Arc<dyn FileEndpoint> =
+            Arc::new(BlackholeTarget(MemoryEndpoint::new("target", Vec::new()).as_endpoint()));
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            copy_file(
+                source,
+                target,
+                4096,
+                0,
+                tuning(1024, 2),
+                &ControlFlag::new(),
+                |_, _| {},
+            ),
+        )
+        .await
+        .expect("超时后的收尾不能死等黑洞通道")
+        .expect_err("应返回超时错误");
+        assert!(err.is_timeout(), "{err}");
     }
 }

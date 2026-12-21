@@ -4665,3 +4665,214 @@ async fn endpoint_exists_tells_a_missing_file_from_a_file_without_size() {
         .await
         .unwrap());
 }
+
+/// 写批次在慢网络上卡住时，取消（或断线调用 `shutdown`）必须立刻打断并释放远端写锁，
+/// 随后重建引擎重新上传同一个文件不能再报「另一个传输任务正在写」。
+#[tokio::test]
+async fn shutdown_on_stalled_upload_releases_the_remote_target_lock_immediately() {
+    struct StalledWriter {
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl endpoint::WriteAt for StalledWriter {
+        fn write_at<'a>(
+            &'a self,
+            _offset: u64,
+            _data: Vec<u8>,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                entered.notify_waiters();
+                std::future::pending().await
+            })
+        }
+        fn finish<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    struct StalledTarget {
+        inner: Arc<dyn endpoint::FileEndpoint>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl endpoint::FileEndpoint for StalledTarget {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn size<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            self.inner.size()
+        }
+        fn open_read<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<Arc<dyn endpoint::ReadAt>, SftpError>> {
+            self.inner.open_read()
+        }
+        fn open_write<'a>(
+            &'a self,
+            _resume_len: u64,
+        ) -> endpoint::EndpointFuture<'a, Result<Arc<dyn endpoint::WriteAt>, SftpError>> {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                Ok(Arc::new(StalledWriter { entered }) as Arc<dyn endpoint::WriteAt>)
+            })
+        }
+        fn commit<'a>(
+            &'a self,
+            total: u64,
+            overwrite: bool,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.commit(total, overwrite)
+        }
+        fn existing_size<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            self.inner.existing_size()
+        }
+        fn remove_existing<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.remove_existing()
+        }
+        fn remove_partial<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            Box::pin(std::future::pending())
+        }
+        fn partial_len<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<u64, SftpError>> {
+            self.inner.partial_len()
+        }
+        fn truncate_partial<'a>(
+            &'a self,
+            _len: u64,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            Box::pin(std::future::pending())
+        }
+        fn read_partial<'a>(
+            &'a self,
+            offset: u64,
+            len: u32,
+        ) -> endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+            self.inner.read_partial(offset, len)
+        }
+        fn set_attributes<'a>(
+            &'a self,
+            mtime: Option<u32>,
+            permissions: Option<u32>,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.set_attributes(mtime, permissions)
+        }
+        fn attributes<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<endpoint::FileAttributesPair, SftpError>> {
+            self.inner.attributes()
+        }
+    }
+    struct StalledEndpoints {
+        inner: Arc<MemoryEndpoints>,
+        entered: Arc<tokio::sync::Notify>,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl backend::RemoteLister for StalledEndpoints {
+        fn list_dir<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<crate::sftp::fs::DirEntry>, SftpError>> {
+            self.inner.list_dir(path)
+        }
+        fn stat_remote<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<russh_sftp::protocol::FileAttributes, SftpError>> {
+            self.inner.stat_remote(path)
+        }
+    }
+    impl backend::TransferEndpoints for StalledEndpoints {
+        fn pair<'a>(
+            &'a self,
+            direction: Direction,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<backend::FilePair, SftpError>> {
+            let inner = Arc::clone(&self.inner);
+            let entered = Arc::clone(&self.entered);
+            let peer = peer.map(str::to_owned);
+            let (source, target, owner) = (source.to_owned(), target.to_owned(), owner.to_owned());
+            Box::pin(async move {
+                let mut pair = inner
+                    .pair(direction, peer.as_deref(), &source, &target, &owner)
+                    .await?;
+                pair.target = Arc::new(StalledTarget {
+                    inner: pair.target,
+                    entered,
+                });
+                Ok(pair)
+            })
+        }
+        fn plan_remote_copy<'a>(
+            &'a self,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            recursive: bool,
+        ) -> BoxFuture<'a, Result<plan::TransferPlan, SftpError>> {
+            self.inner.plan_remote_copy(peer, source, target, recursive)
+        }
+        fn create_target_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+            self.inner.create_target_dir(path)
+        }
+        fn reset<'a>(&'a self) -> BoxFuture<'a, ()> {
+            let resets = Arc::clone(&self.resets);
+            Box::pin(async move {
+                resets.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+        fn server_identity<'a>(&'a self) -> BoxFuture<'a, Result<String, SftpError>> {
+            self.inner.server_identity()
+        }
+    }
+
+    let root = temp_root("stalled-upload-shutdown");
+    let source = root.join("all.zip");
+    std::fs::write(&source, vec![42u8; 4096]).unwrap();
+
+    let shared_remote = Arc::new(MemoryEndpoints::new("/remote"));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stalled = Arc::new(StalledEndpoints {
+        inner: Arc::clone(&shared_remote),
+        entered: Arc::clone(&entered),
+        resets: Arc::clone(&resets),
+    });
+
+    let (old_engine, mut old_events) =
+        TransferEngine::new(stalled, Arc::new(OverwriteAll), local_options());
+    let old_id = old_engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: source.display().to_string(),
+        target: "/remote/all.zip".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("应该已经进入写批次");
+
+    // 模拟断线停掉旧引擎：立刻打断写批次并释放远端写锁。
+    old_engine.shutdown();
+    let old_report = drain_until_finished(&mut old_events, old_id, Duration::from_secs(5)).await;
+    assert_eq!(old_report.state, TransferState::Cancelled, "{old_report:?}");
+    assert!(
+        resets.load(Ordering::SeqCst) >= 1,
+        "shutdown 应当触发数据面 reset 关闭旧通道"
+    );
+
+    // 紧接着用新引擎重试上传同一个远端目标，必须立刻成功，不能被旧锁卡死。
+    let (new_engine, mut new_events) =
+        TransferEngine::new(shared_remote.clone(), Arc::new(OverwriteAll), local_options());
+    let new_id = new_engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: source.display().to_string(),
+        target: "/remote/all.zip".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let new_report = drain_until_finished(&mut new_events, new_id, Duration::from_secs(5)).await;
+    assert_eq!(new_report.state, TransferState::Done, "{new_report:?}");
+    assert_eq!(shared_remote.remote_contents("/remote/all.zip").len(), 4096);
+}

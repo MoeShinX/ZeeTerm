@@ -2537,10 +2537,11 @@ impl SftpDemo {
         // 输入法登记跟着窗口走；真正关窗口才注销（用户在确认条上选"继续传输"时不会走到这里）。
         crate::ime::window_destroyed(&self.ime_key);
         if let Some(engine) = &self.engine {
-            for row in &self.transfers {
-                if !row.state.is_terminal() {
-                    engine.cancel(row.id);
-                }
+            if let Ok(rt) = runtime() {
+                let _guard = rt.enter();
+                engine.shutdown();
+            } else {
+                engine.shutdown();
             }
         }
         // 还在等回答的冲突按跳过收尾：引擎的后台任务不会一直挂在 `decide()` 上。
