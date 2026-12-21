@@ -4863,8 +4863,11 @@ async fn shutdown_on_stalled_upload_releases_the_remote_target_lock_immediately(
     );
 
     // 紧接着用新引擎重试上传同一个远端目标，必须立刻成功，不能被旧锁卡死。
-    let (new_engine, mut new_events) =
-        TransferEngine::new(shared_remote.clone(), Arc::new(OverwriteAll), local_options());
+    let (new_engine, mut new_events) = TransferEngine::new(
+        shared_remote.clone(),
+        Arc::new(OverwriteAll),
+        local_options(),
+    );
     let new_id = new_engine.submit(TransferJob {
         direction: Direction::Upload,
         source: source.display().to_string(),

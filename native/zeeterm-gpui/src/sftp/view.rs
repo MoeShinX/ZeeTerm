@@ -2273,8 +2273,7 @@ impl SftpDemo {
                         .hover(|s| s.underline())
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
-                            open_entity
-                                .update(cx, |this, cx| this.reveal_transfer_target(id, cx));
+                            open_entity.update(cx, |this, cx| this.reveal_transfer_target(id, cx));
                         })
                         .into_any_element()
                 } else {
