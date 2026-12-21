@@ -153,14 +153,17 @@ impl SftpDemo {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // 旧引擎的任务号以后不会再有行（新引擎另起任务号），暂存的早到报告一并作废。
         self.orphan_reports.clear();
-        let interrupted = interrupt_rows(
+        let _interrupted = interrupt_rows(
             &mut self.transfers,
             t(SftpMsg::TransferInterrupted),
             Instant::now(),
         );
         if let Some(engine) = &self.engine {
-            for id in interrupted {
-                engine.cancel(id);
+            if let Ok(rt) = runtime() {
+                let _guard = rt.enter();
+                engine.shutdown();
+            } else {
+                engine.shutdown();
             }
         }
         if let Some(resolver) = self.resolver.take() {
