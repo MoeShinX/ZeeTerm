@@ -37,7 +37,7 @@ use backend::TransferEndpoints;
 use endpoint::FileEndpoint;
 #[cfg(test)]
 use file::copy_file;
-use file::{copy_file_sized, tails_match, ControlFlag, CopyOutcome, CopyTuning};
+use file::{tails_match, ControlFlag, CopyOutcome, CopyTuning};
 
 /// 任务编号。
 pub type TransferId = u64;
@@ -1213,7 +1213,7 @@ impl TransferEngine {
             }
             let confirmed_key = target.clone();
             let planned_key = planned.target.clone();
-            let outcome = copy_file_sized(
+            let outcome = file::copy_file_sized_with_status(
                 Arc::clone(&source),
                 Arc::clone(&target_endpoint),
                 source_size,
@@ -1235,7 +1235,7 @@ impl TransferEngine {
             .await;
 
             match outcome {
-                Ok(CopyOutcome::Completed { bytes }) => {
+                Ok((CopyOutcome::Completed { bytes }, _)) => {
                     // 大小未知时，读到的字节数就是文件大小（resume_len 一定是 0）。
                     let copied_len = source_size.unwrap_or(resume_len + bytes);
                     // 收尾：把临时文件改名成最终名字。只有用户同意过覆盖才允许替换；
@@ -1349,20 +1349,33 @@ impl TransferEngine {
                     self.lock_progress(state).current = None;
                     return Ok(FileOutcome::Done);
                 }
-                Ok(CopyOutcome::Paused { .. }) => return Ok(FileOutcome::Paused),
-                Ok(CopyOutcome::Cancelled { .. }) => {
+                Ok((CopyOutcome::Paused { .. }, _)) => return Ok(FileOutcome::Paused),
+                Ok((CopyOutcome::Cancelled { .. }, cleanup_stalled)) => {
                     // 先放开目标写锁再尽力删本任务带 owner 标识的临时文件（带短超时），
                     // 避免卡死链路上删临时文件继续占锁 60 秒。
                     drop(target_guard);
-                    if matches!(
-                        tokio::time::timeout(
-                            Duration::from_secs(2),
+                    if cleanup_stalled {
+                        // 关句柄已超时或通道已坏：不再对同一死通道做 remove_partial 二次等待，
+                        // 直接重置并关闭缓存的 SftpChannel，让紧接着的重传/重试拿到全新通道。
+                        self.endpoints.reset().await;
+                    } else {
+                        match tokio::time::timeout(
+                            Duration::from_secs(1),
                             target_endpoint.remove_partial(),
                         )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        state.forget_part(&planned.target, &target);
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                state.forget_part(&planned.target, &target);
+                            }
+                            Err(_) => {
+                                self.endpoints.reset().await;
+                            }
+                            Ok(Err(err)) if err.is_transport_failure() => {
+                                self.endpoints.reset().await;
+                            }
+                            Ok(Err(_)) => {}
+                        }
                     }
                     return Err(SftpError::Cancelled);
                 }
@@ -1452,20 +1465,12 @@ impl TransferEngine {
         let target = state
             .actual_target(&planned.target)
             .unwrap_or_else(|| planned.target.clone());
-        if let Ok(pair) = self
-            .endpoints
-            .pair(
-                state.job.direction,
-                state.job.peer.as_deref(),
-                &planned.source,
-                &target,
-                &self.owner_of(state),
-            )
+        if self
+            .remove_part_at(state, &planned.target, &planned.source, &target)
             .await
         {
-            if pair.target.remove_partial().await.is_ok() {
-                state.forget_part(&planned.target, &target);
-            }
+            self.endpoints.reset().await;
+            return;
         }
         // 前几次尝试用别的名字留下的也一并清（取消之后它们不会再有人续传）。
         self.reap_parts(state, planned, None).await;
@@ -1484,8 +1489,13 @@ impl TransferEngine {
     ) {
         let (_, stale) = state.stale_parts(&planned.target, keep);
         for part_target in stale {
-            self.remove_part_at(state, &planned.target, &planned.source, &part_target)
-                .await;
+            if self
+                .remove_part_at(state, &planned.target, &planned.source, &part_target)
+                .await
+            {
+                self.endpoints.reset().await;
+                return;
+            }
         }
     }
 
@@ -1510,21 +1520,27 @@ impl TransferEngine {
         };
         for (planned_target, source, parts) in pending {
             for part_target in parts {
-                self.remove_part_at(state, &planned_target, &source, &part_target)
-                    .await;
+                if self
+                    .remove_part_at(state, &planned_target, &source, &part_target)
+                    .await
+                {
+                    self.endpoints.reset().await;
+                    return;
+                }
             }
         }
     }
 
+    /// 返回 `true` 表示清理遇到超时或底层通道失效（调用方应重置通道并停止继续遍历）。
     async fn remove_part_at(
         &self,
         state: &Arc<JobState>,
         planned_target: &str,
         source: &str,
         part_target: &str,
-    ) {
-        if let Ok(Ok(pair)) = tokio::time::timeout(
-            Duration::from_secs(2),
+    ) -> bool {
+        match tokio::time::timeout(
+            Duration::from_secs(1),
             self.endpoints.pair(
                 state.job.direction,
                 state.job.peer.as_deref(),
@@ -1535,12 +1551,20 @@ impl TransferEngine {
         )
         .await
         {
-            if matches!(
-                tokio::time::timeout(Duration::from_secs(2), pair.target.remove_partial()).await,
-                Ok(Ok(()))
-            ) {
-                state.forget_part(planned_target, part_target);
+            Ok(Ok(pair)) => {
+                match tokio::time::timeout(Duration::from_secs(1), pair.target.remove_partial())
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        state.forget_part(planned_target, part_target);
+                        false
+                    }
+                    Ok(Err(err)) => err.is_transport_failure(),
+                    Err(_) => true,
+                }
             }
+            Ok(Err(err)) => err.is_transport_failure(),
+            Err(_) => true,
         }
     }
 

@@ -135,6 +135,7 @@ impl SftpDemo {
         self.channel = None;
         self.factory = None;
         self.remote.loading = false;
+        self.remote.pending_path = None;
         self.warn(t(SftpMsg::DisconnectedStatus));
         let now = Instant::now();
         if auto_reconnect_due(self.last_auto_reconnect, now) {

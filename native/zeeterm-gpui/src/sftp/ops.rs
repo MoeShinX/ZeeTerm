@@ -1349,6 +1349,10 @@ impl SftpDemo {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.remote.is_switching_dir() {
+            self.warn(t(SftpMsg::OpsRemoteDirSwitching));
+            return;
+        }
         // 先记下点菜单那一刻的远端目录，不随着对话框打开期间的目录变化漂移。
         let remote_dir = self.remote.path.clone();
         if remote_dir.is_empty() {
@@ -1829,6 +1833,10 @@ impl SftpDemo {
                 self.download_entries(entries, dir);
             }
             Side::Local => {
+                if self.remote.is_switching_dir() {
+                    self.warn(t(SftpMsg::OpsRemoteDirSwitching));
+                    return;
+                }
                 let remote_dir = self.remote.path.clone();
                 self.upload_entries(entries, &remote_dir);
             }

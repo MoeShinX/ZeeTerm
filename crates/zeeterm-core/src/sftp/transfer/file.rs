@@ -17,7 +17,7 @@ use crate::sftp::error::SftpError;
 
 /// 取消或断线/超时后关闭句柄与清理临时文件的等待上限：
 /// 正常链路上毫秒级完成；半死/黑洞链路上不至于再连卡 4 个 60 秒并死占目标写锁。
-const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const TIMEOUT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 任务在传输途中的控制状态（界面点暂停/取消时改它）。
@@ -274,8 +274,32 @@ pub async fn copy_file_sized(
     resume_len: u64,
     tuning: CopyTuning,
     control: &ControlFlag,
-    mut on_progress: impl FnMut(u64, u64) + Send,
+    on_progress: impl FnMut(u64, u64) + Send,
 ) -> Result<CopyOutcome, SftpError> {
+    copy_file_sized_with_status(
+        source,
+        target,
+        total,
+        resume_len,
+        tuning,
+        control,
+        on_progress,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+/// 同 [`copy_file_sized`]，额外返回收尾关句柄时是否遭遇了超时或底层通道失效（`true` 表示通道已失响应，
+/// 调用方应跳过同一死通道上的后续清理并主动 `reset` 缓存通道）。
+pub(super) async fn copy_file_sized_with_status(
+    source: Arc<dyn FileEndpoint>,
+    target: Arc<dyn FileEndpoint>,
+    total: Option<u64>,
+    resume_len: u64,
+    tuning: CopyTuning,
+    control: &ControlFlag,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<(CopyOutcome, bool), SftpError> {
     let mut done = resume_len;
     on_progress(done, total.unwrap_or(done));
 
@@ -285,7 +309,7 @@ pub async fn copy_file_sized(
     tokio::pin!(open_cancel);
     let reader = tokio::select! {
         res = source.open_read() => res?,
-        () = &mut open_cancel => return Ok(CopyOutcome::Cancelled { bytes: 0 }),
+        () = &mut open_cancel => return Ok((CopyOutcome::Cancelled { bytes: 0 }, false)),
     };
     let writer = tokio::select! {
         res = target.open_write(resume_len) => match res {
@@ -302,8 +326,12 @@ pub async fn copy_file_sized(
             }
         },
         () = &mut open_cancel => {
-            let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, reader.close()).await;
-            return Ok(CopyOutcome::Cancelled { bytes: 0 });
+            let close_stalled = match tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, reader.close()).await {
+                Ok(Ok(())) => false,
+                Ok(Err(err)) => err.is_transport_failure(),
+                Err(_) => true,
+            };
+            return Ok((CopyOutcome::Cancelled { bytes: 0 }, close_stalled));
         }
     };
 
@@ -512,10 +540,19 @@ pub async fn copy_file_sized(
         _ if control.state() == ControlState::Cancelled => Some(CANCEL_CLEANUP_TIMEOUT),
         _ => None,
     };
+    let mut cleanup_stalled = false;
     let finished = match cleanup_limit {
         Some(limit) => match tokio::time::timeout(limit, writer.finish()).await {
-            Ok(res) => res,
-            Err(_) => Ok(()),
+            Ok(res) => {
+                if res.as_ref().is_err_and(SftpError::is_transport_failure) {
+                    cleanup_stalled = true;
+                }
+                res
+            }
+            Err(_) => {
+                cleanup_stalled = true;
+                Ok(())
+            }
         },
         None => writer.finish().await,
     };
@@ -529,27 +566,47 @@ pub async fn copy_file_sized(
     if let (Ok(CopyOutcome::Completed { .. }), Err(err)) = (&result, finished) {
         result = Err(err);
     }
-    let close_limit = cleanup_limit
-        .or_else(|| (control.state() == ControlState::Cancelled).then_some(CANCEL_CLEANUP_TIMEOUT));
+    let close_limit = if cleanup_stalled {
+        Some(TIMEOUT_CLEANUP_TIMEOUT)
+    } else {
+        cleanup_limit.or_else(|| {
+            (control.state() == ControlState::Cancelled).then_some(CANCEL_CLEANUP_TIMEOUT)
+        })
+    };
     match close_limit {
-        Some(limit) => {
-            let _ = tokio::time::timeout(limit, reader.close()).await;
-        }
+        Some(limit) => match tokio::time::timeout(limit, reader.close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if err.is_transport_failure() {
+                    cleanup_stalled = true;
+                }
+            }
+            Err(_) => {
+                cleanup_stalled = true;
+            }
+        },
         None => {
             let _ = reader.close().await;
         }
     }
     if result.is_ok() && control.state() == ControlState::Cancelled {
-        return Ok(CopyOutcome::Cancelled {
-            bytes: done - resume_len,
-        });
+        return Ok((
+            CopyOutcome::Cancelled {
+                bytes: done - resume_len,
+            },
+            cleanup_stalled,
+        ));
     }
 
     match result {
-        Ok(CopyOutcome::Completed { .. }) => Ok(CopyOutcome::Completed {
-            bytes: done - resume_len,
-        }),
-        other => other,
+        Ok(CopyOutcome::Completed { .. }) => Ok((
+            CopyOutcome::Completed {
+                bytes: done - resume_len,
+            },
+            cleanup_stalled,
+        )),
+        Ok(other) => Ok((other, cleanup_stalled)),
+        Err(err) => Err(err),
     }
 }
 

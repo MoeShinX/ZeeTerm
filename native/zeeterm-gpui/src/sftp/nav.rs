@@ -199,6 +199,7 @@ impl SftpDemo {
         let target = normalize(&join(&self.remote.path, trimmed));
         self.say(format!("{}{target}", t(SftpMsg::NavReadingPrefix)));
         self.remote.loading = true;
+        self.remote.pending_path = (target != self.remote.path).then(|| target.clone());
         // 每次读取取一个新序号：之前还没回来的读取从这一刻起作废。
         let seq = self.listing.next();
         match runtime() {
@@ -226,6 +227,7 @@ impl SftpDemo {
             }
             Err(err) => {
                 self.remote.loading = false;
+                self.remote.pending_path = None;
                 self.warn(err);
             }
         }

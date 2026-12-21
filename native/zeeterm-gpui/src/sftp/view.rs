@@ -1392,9 +1392,9 @@ impl SftpDemo {
                 // 拖动：条目取松手时的选择（按下时没选中的会先被换成它）；落在目录行上就传进那个目录。
                 let drag_payload = self.drag_payload(cx, side, &entry.path);
                 let view_id = self.view_id;
-                let drop_dir = matches!(entry.kind, EntryKind::Dir | EntryKind::Drive)
-                    .then(|| entry.path.clone());
-                let drop_external_dir = (side == Side::Remote && entry.kind == EntryKind::Dir)
+                let drop_dir =
+                    pane_row_accepts_internal_drop(operable, &entry).then(|| entry.path.clone());
+                let drop_external_dir = remote_row_accepts_external_drop(operable, side, &entry)
                     .then(|| entry.path.clone());
                 let drag_over_bg = tokens.accent_soft;
                 h_flex()
@@ -2261,12 +2261,14 @@ impl SftpDemo {
             })
             .children(done_path_line.map(|(prefix, path, can_open)| {
                 let open_entity = entity.clone();
+                let tip_path: SharedString = path.clone().into();
                 let line = div()
                     .id(("xfer-done-path", index))
                     .min_w_0()
                     .truncate()
                     .typo(Role::Caption, tokens)
                     .text_color(tokens.text_muted)
+                    .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
                     .child(format!("{prefix}{path}"));
                 if can_open {
                     line.cursor_pointer()
@@ -2312,9 +2314,74 @@ impl SftpDemo {
     }
 }
 
+fn pane_row_accepts_internal_drop(operable: bool, entry: &Entry) -> bool {
+    operable && entry.is_enterable()
+}
+
+fn remote_row_accepts_external_drop(operable: bool, side: Side, entry: &Entry) -> bool {
+    operable && side == Side::Remote && entry.is_enterable() && !entry.is_drive()
+}
+
 #[cfg(test)]
 mod list_size_tests {
+    use super::super::menu::Side;
+    use super::super::model::{Entry, EntryKind, TargetKind};
     use crate::typography::Role;
+
+    #[test]
+    fn drop_target_rows_require_utf8_and_support_directory_symlinks() {
+        let make = |kind: EntryKind, target_kind: Option<TargetKind>, utf8: bool| Entry {
+            name: "sub".to_owned(),
+            path: "/srv/sub".to_owned(),
+            kind,
+            size: None,
+            mtime: None,
+            permissions: None,
+            owner: None,
+            hidden: false,
+            link_target: None,
+            target_kind,
+            name_is_utf8: utf8,
+        };
+        let dir = make(EntryKind::Dir, None, true);
+        let dir_link = make(EntryKind::Symlink, Some(TargetKind::Dir), true);
+        let file_link = make(EntryKind::Symlink, Some(TargetKind::File), true);
+        let broken_link = make(EntryKind::Symlink, None, true);
+        let bad_utf8_dir = make(EntryKind::Dir, None, false);
+
+        assert!(super::remote_row_accepts_external_drop(
+            true,
+            Side::Remote,
+            &dir
+        ));
+        assert!(super::remote_row_accepts_external_drop(
+            true,
+            Side::Remote,
+            &dir_link
+        ));
+        assert!(!super::remote_row_accepts_external_drop(
+            true,
+            Side::Local,
+            &dir
+        ));
+        assert!(!super::remote_row_accepts_external_drop(
+            true,
+            Side::Remote,
+            &file_link
+        ));
+        assert!(!super::remote_row_accepts_external_drop(
+            true,
+            Side::Remote,
+            &broken_link
+        ));
+        assert!(!super::remote_row_accepts_external_drop(
+            false,
+            Side::Remote,
+            &bad_utf8_dir
+        ));
+        assert!(super::pane_row_accepts_internal_drop(true, &dir_link));
+        assert!(!super::pane_row_accepts_internal_drop(false, &bad_utf8_dir));
+    }
 
     #[test]
     fn only_a_narrow_docked_view_stacks_the_transfer_row() {
