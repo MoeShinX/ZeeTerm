@@ -241,7 +241,7 @@ pub fn build_body(request: &ChatRequest, options: &OpenAiOptions) -> Value {
             Message::User { text } => messages.push(json!({"role": "user", "content": text})),
             Message::UserWithImages { text, images } => {
                 let mut parts = Vec::with_capacity(images.len() + 1);
-                if !text.is_empty() {
+                if !text.trim().is_empty() || images.is_empty() {
                     parts.push(json!({"type": "text", "text": text}));
                 }
                 for image in images {

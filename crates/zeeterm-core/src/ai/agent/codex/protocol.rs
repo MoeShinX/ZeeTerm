@@ -199,7 +199,7 @@ pub fn turn_start_params_with_images(
     effort: Option<&str>,
 ) -> Value {
     let mut input = Vec::with_capacity(images.len() + 1);
-    if !text.is_empty() || images.is_empty() {
+    if !text.trim().is_empty() || images.is_empty() {
         input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
     }
     for image in images {

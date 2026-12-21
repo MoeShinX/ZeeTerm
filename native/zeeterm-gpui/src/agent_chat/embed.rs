@@ -2381,15 +2381,6 @@ impl AgentChatDemo {
                 tokens.border
             })
             .bg(tokens.background)
-            .capture_key_down(move |event, _window, cx| {
-                if !blocked && crate::clipboard_image::is_paste_keystroke(&event.keystroke) {
-                    let handled =
-                        paste_entity.update(cx, |this, cx| this.try_paste_clipboard_images(cx));
-                    if handled {
-                        cx.stop_propagation();
-                    }
-                }
-            })
             .children(pending_images_bar)
             // 回合进行中输入框也能用：Enter 把话放进待发送队列（V2-U1）。
             .child(
@@ -2399,7 +2390,10 @@ impl AgentChatDemo {
                     .overflow_hidden()
                     .appearance(false)
                     .bordered(false)
-                    .disabled(blocked),
+                    .disabled(blocked)
+                    .on_paste(move |item, _window, cx| {
+                        paste_entity.update(cx, |this, cx| this.handle_clipboard_paste(item, cx))
+                    }),
             )
             .child(
                 h_flex()

@@ -97,6 +97,8 @@ struct Inner {
     resume_unverified: bool,
     /// 续接没确认之前发出的那条消息：续不上时用新会话重发它，用户不用再打一遍。
     retry_text: Option<String>,
+    /// 续接没确认之前随首条消息附带的图片：回退新会话时一并重发。
+    retry_images: Vec<crate::ai::agent::ImageAttachment>,
     /// 已经在退回新会话重发了（发消息那边写失败时不要再报错）。
     fallback_inflight: bool,
     /// 回合序号（每次发消息加一）：重试超限后的延时收尾任务靠它确认还是同一个回合，
@@ -373,6 +375,7 @@ impl ClaudeConversation {
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty()),
                 retry_text: None,
+                retry_images: Vec::new(),
                 fallback_inflight: false,
                 turn_seq: 0,
             }),
@@ -599,6 +602,7 @@ impl ClaudeConversation {
             if inner.gen == gen {
                 inner.resume_unverified = false;
                 inner.retry_text = None;
+                inner.retry_images.clear();
             }
         }
         // 会话 id / MCP 清单：第一条 system/init 就记下来（中途停止也不丢）。
@@ -806,6 +810,7 @@ impl ClaudeConversation {
                 let mut inner = self.lock();
                 if resume.is_some() && inner.resume_unverified {
                     inner.retry_text = Some(text.to_string());
+                    inner.retry_images = images.to_vec();
                 }
             }
             if let Err(err) = self.spawn_process(resume, choice).await {
@@ -872,7 +877,7 @@ impl ClaudeConversation {
     /// 上下文没有带给 AI"）、在后台杀掉旧进程并用新会话重发那条消息。不是这种情况返回 false。
     /// 不把历史文本拼进提示词：续不上就是新会话。
     fn begin_resume_fallback(&self, gen: u64) -> bool {
-        let (old_child, text, choice) = {
+        let (old_child, text, images, choice) = {
             let mut inner = self.lock();
             if inner.gen != gen || !inner.resume_unverified || inner.spawned_resume.is_none() {
                 return false;
@@ -884,8 +889,14 @@ impl ClaudeConversation {
             inner.gen += 1;
             inner.stdin = None;
             let text = inner.retry_text.take();
+            let images = std::mem::take(&mut inner.retry_images);
             inner.fallback_inflight = text.is_some();
-            (inner.child.take(), text, inner.spawned_choice.clone())
+            (
+                inner.child.take(),
+                text,
+                images,
+                inner.spawned_choice.clone(),
+            )
         };
         tracing::info!("claude 续接历史会话失败（会话已经不在），改用新会话");
         let _ = self.events.send(AgentEvent::ResumeFailed);
@@ -898,7 +909,7 @@ impl ClaudeConversation {
                 return;
             };
             match text {
-                Some(text) => conversation.retry_fresh(&text, choice).await,
+                Some(text) => conversation.retry_fresh(&text, &images, choice).await,
                 None => {
                     conversation.busy.store(false, Ordering::SeqCst);
                     let _ = conversation.events.send(AgentEvent::TurnEnd);
@@ -909,7 +920,12 @@ impl ClaudeConversation {
     }
 
     /// 用新会话重发续接失败时的那条消息。
-    async fn retry_fresh(&self, text: &str, choice: ModelChoice) {
+    async fn retry_fresh(
+        &self,
+        text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
+        choice: ModelChoice,
+    ) {
         let _sending = self.send_lock.lock().await;
         let result = if self.closed.load(Ordering::SeqCst) {
             Err(AgentError::Transport(Reason::new(
@@ -918,7 +934,7 @@ impl ClaudeConversation {
             )))
         } else {
             match self.spawn_process(None, choice).await {
-                Ok(()) => self.write_user_message(text, &[]).await,
+                Ok(()) => self.write_user_message(text, images).await,
                 Err(err) => Err(err),
             }
         };

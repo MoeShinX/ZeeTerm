@@ -67,13 +67,14 @@ impl AgentChatDemo {
         cx.emit(AgentChatEvent::SaveQuickCommand(code));
     }
 
-    /// 尝试把剪贴板里的图片作为附件加入输入框；若剪贴板是普通文本或为空则返回 `false`，
-    /// 让 `Textarea` 继续走默认文本粘贴。
-    pub(super) fn try_paste_clipboard_images(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-        match crate::clipboard_image::extract_clipboard(&item) {
+    /// 拦截 `Textarea` 的粘贴载荷（快捷键 `Ctrl+V`/`Cmd+V`/`Shift+Insert` 及右键菜单「粘贴」均走这里）：
+    /// 若剪贴板是图片（或复制的图片文件）则收进待发附件列表并消费本次粘贴；普通文本或空内容返回 `false` 交给输入框照常插入。
+    pub(super) fn handle_clipboard_paste(
+        &mut self,
+        item: &::gpui::ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match crate::clipboard_image::extract_clipboard(item) {
             crate::clipboard_image::ClipboardPayload::Images(images) => {
                 let overflow = self.append_pending_images(images);
                 if overflow > 0 {

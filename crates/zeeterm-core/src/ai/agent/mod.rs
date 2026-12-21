@@ -178,6 +178,16 @@ impl ImageAttachment {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(&self.data)
     }
+
+    /// 按 MIME 推导文件扩展名（用于 OpenCode 等需要带 `filename` / `name` 的接口）。
+    pub fn extension(&self) -> &'static str {
+        match self.mime.as_str() {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        }
+    }
 }
 
 /// 一个对话的驱动句柄。opencode 实现它；AI-3/AI-4 的驱动也实现它。

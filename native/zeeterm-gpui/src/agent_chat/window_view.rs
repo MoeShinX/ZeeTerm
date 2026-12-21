@@ -315,15 +315,6 @@ impl AgentChatDemo {
         let pending_images_bar = self.render_pending_images(cx);
         v_flex()
             .gap_1()
-            .capture_key_down(move |event, _window, cx| {
-                if !disabled && crate::clipboard_image::is_paste_keystroke(&event.keystroke) {
-                    let handled =
-                        paste_entity.update(cx, |this, cx| this.try_paste_clipboard_images(cx));
-                    if handled {
-                        cx.stop_propagation();
-                    }
-                }
-            })
             .children(pending_images_bar)
             .child(
                 h_flex()
@@ -334,7 +325,11 @@ impl AgentChatDemo {
                             .flex_1()
                             .h(::gpui::px(72.0))
                             .overflow_hidden()
-                            .disabled(disabled),
+                            .disabled(disabled)
+                            .on_paste(move |item, _window, cx| {
+                                paste_entity
+                                    .update(cx, |this, cx| this.handle_clipboard_paste(item, cx))
+                            }),
                     )
                     .child(
                         Button::new("agent-chat-send")

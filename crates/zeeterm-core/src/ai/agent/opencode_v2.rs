@@ -722,19 +722,43 @@ pub(crate) async fn set_session_model(
     Ok(())
 }
 
+/// 构造 `POST /api/session/{id}/prompt` 的请求体（遵循 OpenCode 2.6 OpenAPI `PromptInput` 规范：
+/// `text` 必填；带图片时通过 `files` 附带 `data:` URI）。
+pub(crate) fn prompt_body(text: &str, images: &[crate::ai::agent::ImageAttachment]) -> Value {
+    if images.is_empty() {
+        return json!({ "text": text });
+    }
+    let files: Vec<Value> = images
+        .iter()
+        .enumerate()
+        .map(|(idx, img)| {
+            json!({
+                "uri": img.data_url(),
+                "name": format!("image-{}.{}", idx + 1, img.extension()),
+            })
+        })
+        .collect();
+    json!({
+        "text": text,
+        "files": files,
+    })
+}
+
 /// 发送一轮用户消息（`POST /api/session/{id}/prompt`）。
 pub(crate) async fn post_prompt(
     http: &Http,
     session_id: &str,
     text: &str,
+    images: &[crate::ai::agent::ImageAttachment],
 ) -> Result<(), AgentError> {
     let url = format!("{}/api/session/{}/prompt", http.base_url, session_id);
+    let body = prompt_body(text, images);
     let resp = http
         .client
         .post(&url)
         .header("Authorization", &http.auth_header)
         .timeout(REQUEST_TIMEOUT)
-        .json(&json!({ "text": text }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| {
@@ -1850,5 +1874,22 @@ mod tests {
         assert_eq!(usages.len(), 2, "两步 LLM 应各产出一条上下文用量");
         assert_eq!(usages[1].used, 112 + 3 + 139 + 512);
         assert_eq!(turn_ends, 1, "整个回合只收尾一次");
+    }
+
+    #[test]
+    fn v2_prompt_body_includes_required_text_and_file_attachments() {
+        let plain = prompt_body("你好", &[]);
+        assert_eq!(plain, json!({ "text": "你好" }));
+
+        let img = crate::ai::agent::ImageAttachment {
+            mime: "image/jpeg".to_owned(),
+            data: vec![0xff, 0xd8, 0xff],
+        };
+        let with_img = prompt_body("", std::slice::from_ref(&img));
+        assert_eq!(with_img["text"], "");
+        let files = with_img["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "image-1.jpg");
+        assert_eq!(files[0]["uri"], img.data_url());
     }
 }

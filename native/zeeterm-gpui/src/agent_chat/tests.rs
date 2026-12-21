@@ -2601,6 +2601,64 @@ mod input_overflow_tests {
             msg_bounds.bottom()
         );
     }
+
+    #[::gpui::test]
+    fn paste_action_on_textarea_attaches_image_without_inserting_path_text(
+        cx: &mut TestAppContext,
+    ) {
+        use ::gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shot = dir.path().join("screen.png");
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        std::fs::write(&shot, &png_bytes).expect("write png");
+
+        let mut chat_entity = None;
+        let window = cx.open_window(size(px(460.0), px(340.0)), |window, cx| {
+            let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+            demo.real = false;
+            let focus = demo.input_focus_handle(cx);
+            window.focus(&focus, cx);
+            chat_entity = Some(cx.entity());
+            demo
+        });
+        let chat = chat_entity.expect("chat");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        // 复制了本地图片文件（同时走快捷键与右键菜单「粘贴」的 `gpui_base::input::Paste`）：
+        // 必须收进 `pending_images`，且不得把本地路径当作纯文本塞进输入框。
+        vcx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                vec![shot].into(),
+            ))],
+        });
+        vcx.dispatch_action(gpui_kit::base::input::Paste);
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+
+        let (attached, text) = vcx.read(|cx| {
+            let d = chat.read(cx);
+            (d.pending_images.len(), d.input.read(cx).value().to_string())
+        });
+        assert_eq!(attached, 1, "Paste 动作应把图片加入待发附件");
+        assert!(
+            text.is_empty(),
+            "不得把图片本地文件路径当普通文字粘进输入框（got {text:?}）"
+        );
+    }
 }
 
 #[test]

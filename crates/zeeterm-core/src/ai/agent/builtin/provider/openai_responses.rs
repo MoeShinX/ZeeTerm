@@ -120,7 +120,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
             }
             Message::UserWithImages { text, images } => {
                 let mut parts = Vec::with_capacity(images.len() + 1);
-                if !text.is_empty() {
+                if !text.trim().is_empty() || images.is_empty() {
                     parts.push(json!({"type": "input_text", "text": text}));
                 }
                 for image in images {
