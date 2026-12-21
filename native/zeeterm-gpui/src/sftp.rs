@@ -290,6 +290,7 @@ enum SftpMsg {
     MenuTransferResume,
     MenuTransferCancel,
     MenuTransferOpenFolder,
+    OpsRemoteDirSwitching,
     // ---- 对话框 ----
     DialogNameEmpty,
     DialogNameSlash,
@@ -800,6 +801,7 @@ impl Msg for SftpMsg {
             Self::MenuTransferResume => "继续",
             Self::MenuTransferCancel => "取消",
             Self::MenuTransferOpenFolder => "打开所在文件夹",
+            Self::OpsRemoteDirSwitching => "正在读取目标目录，请等列表加载完成后再上传",
             Self::DialogNameEmpty => "名字不能为空",
             Self::DialogNameSlash => "名字里不能有 /",
             Self::DialogNameBackslash => "名字里不能有 \\",
@@ -1328,6 +1330,9 @@ impl Msg for SftpMsg {
             Self::MenuTransferResume => "Resume",
             Self::MenuTransferCancel => "Cancel",
             Self::MenuTransferOpenFolder => "Open Containing Folder",
+            Self::OpsRemoteDirSwitching => {
+                "Loading target directory — wait for it to finish before uploading"
+            }
             Self::DialogNameEmpty => "The name cannot be empty",
             Self::DialogNameSlash => "The name cannot contain /",
             Self::DialogNameBackslash => "The name cannot contain \\",
@@ -2699,6 +2704,7 @@ impl SftpDemo {
             } => {
                 if self.listing.is_latest(seq) {
                     self.remote.loading = false;
+                    self.remote.pending_path = None;
                     // 后退 / 前进去不了的目录从历史里拿掉，免得一直撞墙。
                     if mode == NavMode::History && !disconnected {
                         self.remote.history.forget(&path);

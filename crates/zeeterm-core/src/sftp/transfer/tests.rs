@@ -4879,3 +4879,224 @@ async fn shutdown_on_stalled_upload_releases_the_remote_target_lock_immediately(
     assert_eq!(new_report.state, TransferState::Done, "{new_report:?}");
     assert_eq!(shared_remote.remote_contents("/remote/all.zip").len(), 4096);
 }
+
+/// 单个上传在半死通道上卡住、用户手动点「取消」（整条 SSH 连接尚未断开，不调 `shutdown`）：
+/// 收尾关句柄超时后必须主动 `reset` 底层数据面并释放目标写锁，随后在**同一个引擎**里重新上传同名文件即可拿到好通道成功完成。
+#[tokio::test]
+async fn cancelling_a_single_stalled_upload_resets_the_wedged_channel_and_unlocks_target() {
+    struct WedgedWriter {
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl endpoint::WriteAt for WedgedWriter {
+        fn write_at<'a>(
+            &'a self,
+            _offset: u64,
+            _data: Vec<u8>,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                entered.notify_waiters();
+                std::future::pending().await
+            })
+        }
+        fn finish<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    struct WedgedTarget {
+        inner: Arc<dyn endpoint::FileEndpoint>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl endpoint::FileEndpoint for WedgedTarget {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn size<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            self.inner.size()
+        }
+        fn open_read<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<Arc<dyn endpoint::ReadAt>, SftpError>> {
+            self.inner.open_read()
+        }
+        fn open_write<'a>(
+            &'a self,
+            _resume_len: u64,
+        ) -> endpoint::EndpointFuture<'a, Result<Arc<dyn endpoint::WriteAt>, SftpError>> {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(
+                async move { Ok(Arc::new(WedgedWriter { entered }) as Arc<dyn endpoint::WriteAt>) },
+            )
+        }
+        fn commit<'a>(
+            &'a self,
+            total: u64,
+            overwrite: bool,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.commit(total, overwrite)
+        }
+        fn existing_size<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            self.inner.existing_size()
+        }
+        fn remove_existing<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.remove_existing()
+        }
+        fn remove_partial<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            Box::pin(std::future::pending())
+        }
+        fn partial_len<'a>(&'a self) -> endpoint::EndpointFuture<'a, Result<u64, SftpError>> {
+            self.inner.partial_len()
+        }
+        fn truncate_partial<'a>(
+            &'a self,
+            len: u64,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.truncate_partial(len)
+        }
+        fn read_partial<'a>(
+            &'a self,
+            offset: u64,
+            len: u32,
+        ) -> endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+            self.inner.read_partial(offset, len)
+        }
+        fn set_attributes<'a>(
+            &'a self,
+            mtime: Option<u32>,
+            permissions: Option<u32>,
+        ) -> endpoint::EndpointFuture<'a, Result<(), SftpError>> {
+            self.inner.set_attributes(mtime, permissions)
+        }
+        fn attributes<'a>(
+            &'a self,
+        ) -> endpoint::EndpointFuture<'a, Result<endpoint::FileAttributesPair, SftpError>> {
+            self.inner.attributes()
+        }
+    }
+    struct HealOnResetEndpoints {
+        inner: Arc<MemoryEndpoints>,
+        entered: Arc<tokio::sync::Notify>,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl backend::RemoteLister for HealOnResetEndpoints {
+        fn list_dir<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<crate::sftp::fs::DirEntry>, SftpError>> {
+            self.inner.list_dir(path)
+        }
+        fn stat_remote<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<russh_sftp::protocol::FileAttributes, SftpError>> {
+            self.inner.stat_remote(path)
+        }
+    }
+    impl backend::TransferEndpoints for HealOnResetEndpoints {
+        fn pair<'a>(
+            &'a self,
+            direction: Direction,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<backend::FilePair, SftpError>> {
+            let inner = Arc::clone(&self.inner);
+            let entered = Arc::clone(&self.entered);
+            let wedged = self.resets.load(Ordering::SeqCst) == 0;
+            let peer = peer.map(str::to_owned);
+            let (source, target, owner) = (source.to_owned(), target.to_owned(), owner.to_owned());
+            Box::pin(async move {
+                let mut pair = inner
+                    .pair(direction, peer.as_deref(), &source, &target, &owner)
+                    .await?;
+                if wedged {
+                    pair.target = Arc::new(WedgedTarget {
+                        inner: pair.target,
+                        entered,
+                    });
+                }
+                Ok(pair)
+            })
+        }
+        fn plan_remote_copy<'a>(
+            &'a self,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            recursive: bool,
+        ) -> BoxFuture<'a, Result<plan::TransferPlan, SftpError>> {
+            self.inner.plan_remote_copy(peer, source, target, recursive)
+        }
+        fn create_target_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+            self.inner.create_target_dir(path)
+        }
+        fn reset<'a>(&'a self) -> BoxFuture<'a, ()> {
+            let resets = Arc::clone(&self.resets);
+            Box::pin(async move {
+                resets.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+        fn server_identity<'a>(&'a self) -> BoxFuture<'a, Result<String, SftpError>> {
+            self.inner.server_identity()
+        }
+    }
+
+    let root = temp_root("single-cancel-reset");
+    let source = root.join("all.zip");
+    std::fs::write(&source, vec![7u8; 4096]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoints = Arc::new(HealOnResetEndpoints {
+        inner: Arc::clone(&memory),
+        entered: Arc::clone(&entered),
+        resets: Arc::clone(&resets),
+    });
+
+    let (engine, mut events) =
+        TransferEngine::new(endpoints, Arc::new(OverwriteAll), local_options());
+    let first_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: source.display().to_string(),
+        target: "/remote/all.zip".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("应该已进入写批次");
+
+    // 用户手动取消单个卡住的任务（不调 shutdown）：必须跳过二次 remove 超时并主动 reset 通道。
+    assert!(engine.cancel(first_id));
+    let first_report = drain_until_finished(&mut events, first_id, Duration::from_secs(3)).await;
+    assert_eq!(
+        first_report.state,
+        TransferState::Cancelled,
+        "{first_report:?}"
+    );
+    assert_eq!(
+        resets.load(Ordering::SeqCst),
+        1,
+        "收尾关句柄超时后必须主动 reset 数据面"
+    );
+
+    // 同一个引擎上紧接着重新上传同一目标，拿到重置后的新通道立即成功。
+    let second_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: source.display().to_string(),
+        target: "/remote/all.zip".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let second_report = drain_until_finished(&mut events, second_id, Duration::from_secs(5)).await;
+    assert_eq!(
+        second_report.state,
+        TransferState::Done,
+        "{second_report:?}"
+    );
+    assert_eq!(memory.remote_contents("/remote/all.zip").len(), 4096);
+}

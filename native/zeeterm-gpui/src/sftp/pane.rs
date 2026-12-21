@@ -34,6 +34,8 @@ pub(super) struct Pane {
     pub(super) history: NavHistory,
     /// 正在读目录。
     pub(super) loading: bool,
+    /// 正在切换前往的新目录（仅当目标目录与当前 `path` 不同时有值；同目录刷新为 `None`）。
+    pub(super) pending_path: Option<String>,
     pub(super) path_edit: Option<PathEdit>,
     pub(super) scroll: UniformListScrollHandle,
     pub(super) focus: FocusHandle,
@@ -71,6 +73,7 @@ impl Pane {
             selection: Selection::default(),
             history: NavHistory::default(),
             loading: false,
+            pending_path: None,
             path_edit: None,
             scroll: UniformListScrollHandle::new(),
             focus,
@@ -108,7 +111,13 @@ impl Pane {
         self.path = path;
         self.raw = raw;
         self.loading = false;
+        self.pending_path = None;
         self.rebuild();
+    }
+
+    /// 是否正处于切换到另一个目录的读取途中（同目录刷新不算）。
+    pub(super) fn is_switching_dir(&self) -> bool {
+        self.loading && self.pending_path.is_some()
     }
 
     /// 选中的条目（克隆；菜单和操作都拿副本，免得借着 `self` 去改 `self`）。

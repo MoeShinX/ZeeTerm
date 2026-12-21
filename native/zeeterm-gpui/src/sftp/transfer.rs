@@ -553,6 +553,11 @@ impl SftpDemo {
         onto_dir: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if onto_dir.is_none() && self.remote.is_switching_dir() {
+            self.warn(t(SftpMsg::OpsRemoteDirSwitching));
+            cx.notify();
+            return;
+        }
         // 落在目录行上就传进那个目录，否则是远端栏的当前目录。
         let remote_dir = onto_dir.unwrap_or_else(|| self.remote.path.clone());
         self.upload_local_paths(paths.paths(), &remote_dir, UploadSource::Drop, cx);

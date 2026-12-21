@@ -158,6 +158,11 @@ impl SftpDemo {
             cx.notify();
             return;
         }
+        if target == Side::Remote && onto.is_none() && self.remote.is_switching_dir() {
+            self.warn(t(super::SftpMsg::OpsRemoteDirSwitching));
+            cx.notify();
+            return;
+        }
         let dir = onto.unwrap_or_else(|| self.pane(target).path.clone());
         match target {
             Side::Remote => self.upload_entries(&entries, &dir),
