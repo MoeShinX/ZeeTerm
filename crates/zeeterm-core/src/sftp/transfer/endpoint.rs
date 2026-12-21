@@ -346,7 +346,8 @@ impl FileEndpoint for RemoteEndpoint {
     fn existing_size<'a>(&'a self) -> EndpointFuture<'a, Result<Option<u64>, SftpError>> {
         Box::pin(async move {
             match self.channel.lstat(&self.path).await {
-                Ok(attrs) => Ok(attrs.size),
+                // `lstat` 成功即说明路径已存在；即使非标准服务器没填 `size` 也不能当作不存在而跳过冲突确认。
+                Ok(attrs) => Ok(Some(attrs.size.unwrap_or(0))),
                 Err(SftpError::NotFound { .. }) => Ok(None),
                 Err(err) => Err(err),
             }
