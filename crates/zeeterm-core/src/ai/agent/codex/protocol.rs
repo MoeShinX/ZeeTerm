@@ -184,9 +184,30 @@ pub fn turn_start_params(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Value {
+    turn_start_params_with_images(thread_id, cwd, text, &[], model, effort)
+}
+
+/// 发一条可附带图片的用户消息、开一个回合的参数。
+/// 图片按 `ImageUserInput`（`{ "type": "image", "url": "data:<mime>;base64,..." }`）内联传递，
+/// 不依赖只读沙箱对本机临时目录的读取权限。
+pub fn turn_start_params_with_images(
+    thread_id: &str,
+    cwd: &str,
+    text: &str,
+    images: &[crate::ai::agent::ImageAttachment],
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Value {
+    let mut input = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() || images.is_empty() {
+        input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+    }
+    for image in images {
+        input.push(json!({ "type": "image", "url": image.data_url() }));
+    }
     json!({
         "threadId": thread_id,
-        "input": [{ "type": "text", "text": text, "text_elements": [] }],
+        "input": input,
         "cwd": cwd,
         "approvalPolicy": "on-request",
         "approvalsReviewer": "user",
@@ -343,6 +364,63 @@ mod tests {
         ] {
             assert!(notifications.contains(method), "schema 里没有通知 {method}");
         }
+    }
+
+    #[test]
+    fn turn_start_params_with_images_matches_image_user_input_schema() {
+        let v2 = schema_value(V2_SCHEMA);
+        let user_input_variants = v2["definitions"]["UserInput"]["oneOf"]
+            .as_array()
+            .expect("UserInput oneOf");
+        let image_variant = user_input_variants
+            .iter()
+            .find(|v| v["title"].as_str() == Some("ImageUserInput"))
+            .expect("ImageUserInput variant in UserInput");
+        let mut allowed: BTreeSet<String> = image_variant["properties"]
+            .as_object()
+            .expect("ImageUserInput properties")
+            .keys()
+            .cloned()
+            .collect();
+        let url_variant = image_variant["anyOf"]
+            .as_array()
+            .expect("ImageUserInput anyOf")
+            .iter()
+            .find(|v| v["title"].as_str() == Some("UrlUserInput"))
+            .expect("UrlUserInput variant");
+        for key in url_variant["properties"]
+            .as_object()
+            .expect("UrlUserInput properties")
+            .keys()
+        {
+            allowed.insert(key.clone());
+        }
+        let attachment = crate::ai::agent::ImageAttachment {
+            mime: "image/png".to_owned(),
+            data: vec![137, 80, 78, 71],
+        };
+        let params = turn_start_params_with_images(
+            "t-1",
+            "/tmp",
+            "看图",
+            &[attachment],
+            Some("gpt-5"),
+            Some("medium"),
+        );
+        assert_keys_belong(
+            &params,
+            &properties_of(&v2, "TurnStartParams"),
+            "turn/start",
+        );
+        let items = params["input"].as_array().expect("input array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "text");
+        assert_eq!(items[1]["type"], "image");
+        assert!(items[1]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_keys_belong(&items[1], &allowed, "ImageUserInput");
     }
 
     #[test]

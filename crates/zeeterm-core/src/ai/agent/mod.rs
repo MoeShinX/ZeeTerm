@@ -156,6 +156,30 @@ impl ErrorWithCode for AgentError {
     }
 }
 
+/// 用户随消息附带的图片（剪贴板粘贴等）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachment {
+    /// MIME 类型，例如 `image/png`、`image/jpeg`、`image/webp`、`image/gif`。
+    pub mime: String,
+    /// 编码后的图片原始字节。
+    pub data: Vec<u8>,
+}
+
+impl ImageAttachment {
+    /// 拼成 RFC 2397 `data:<mime>;base64,...` URI。
+    pub fn data_url(&self) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&self.data);
+        format!("data:{};base64,{encoded}", self.mime)
+    }
+
+    /// 只取纯 base64 内容（Anthropic / Claude Code 的 `source.data` 格式）。
+    pub fn base64_data(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&self.data)
+    }
+}
+
 /// 一个对话的驱动句柄。opencode 实现它；AI-3/AI-4 的驱动也实现它。
 pub trait AgentConversation: Send + Sync {
     /// 智能体侧的会话 id（opencode 就是 `ses_...`）。
@@ -188,6 +212,17 @@ pub trait AgentConversation: Send + Sync {
         text: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), AgentError>>;
+
+    /// 发一条可附带图片的用户消息。默认实现退回纯文本 `send`（由各驱动按协议覆写）。
+    fn send_with_images<'a>(
+        &'a self,
+        text: &'a str,
+        images: &'a [ImageAttachment],
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let _ = images;
+        self.send(text, model)
+    }
 
     /// 停止当前回合。没有回合在跑时是空操作。
     fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), AgentError>>;

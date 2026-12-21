@@ -548,8 +548,17 @@ impl AgentConversation for BuiltinConversation {
         text: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), AgentError>> {
+        self.send_with_images(text, &[], model)
+    }
+
+    fn send_with_images<'a>(
+        &'a self,
+        text: &'a str,
+        images: &'a [crate::ai::agent::ImageAttachment],
+        model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && images.is_empty() {
                 return Err(AgentError::Other("消息是空的".into()));
             }
             let cancel = Arc::new(Cancel::new());
@@ -570,10 +579,11 @@ impl AgentConversation for BuiltinConversation {
             self.inner.bridge.resume_scope(self.inner.scope.scope_id());
             let inner = Arc::clone(&self.inner);
             let text = text.to_owned();
+            let images = images.to_vec();
             let selection = model.map(str::to_owned);
             let task_cancel = Arc::clone(&cancel);
             let handle = tokio::spawn(async move {
-                inner.run_turn(text, selection, task_cancel).await;
+                inner.run_turn(text, images, selection, task_cancel).await;
             });
             let mut state = self.inner.lock();
             match state.running.as_mut() {
@@ -632,10 +642,13 @@ impl Inner {
     async fn run_turn(
         self: Arc<Self>,
         text: String,
+        images: Vec<crate::ai::agent::ImageAttachment>,
         selection: Option<String>,
         cancel: Arc<Cancel>,
     ) {
-        let outcome = self.turn_body(&text, selection.as_deref(), &cancel).await;
+        let outcome = self
+            .turn_body(&text, &images, selection.as_deref(), &cancel)
+            .await;
         match outcome {
             Ok(()) | Err(Abort::Stopped) => {}
             Err(Abort::Failed(message)) => self.emit(AgentEvent::Error { message }),
@@ -649,6 +662,7 @@ impl Inner {
     async fn turn_body(
         &self,
         text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
         selection: Option<&str>,
         cancel: &Cancel,
     ) -> Result<(), Abort> {
@@ -680,9 +694,16 @@ impl Inner {
 
         {
             let mut state = self.lock();
-            state.messages.push(Message::User {
-                text: text.to_owned(),
-            });
+            if images.is_empty() {
+                state.messages.push(Message::User {
+                    text: text.to_owned(),
+                });
+            } else {
+                state.messages.push(Message::UserWithImages {
+                    text: text.to_owned(),
+                    images: images.to_vec(),
+                });
+            }
             state.last_model = Some(model.clone());
         }
         let mut got_reply = false;
@@ -768,7 +789,11 @@ impl Inner {
             // 第一次请求就失败 / 被停：这条消息没有得到任何回应，从历史里拿掉，
             // 用户重发同一句话时模型不会看到两遍。
             let mut state = self.lock();
-            if matches!(state.messages.last(), Some(Message::User { text: last }) if last == text) {
+            if matches!(
+                state.messages.last(),
+                Some(Message::User { text: last } | Message::UserWithImages { text: last, .. })
+                    if last == text
+            ) {
                 state.messages.pop();
             }
         }

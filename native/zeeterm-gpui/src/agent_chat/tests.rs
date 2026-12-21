@@ -2602,3 +2602,39 @@ mod input_overflow_tests {
         );
     }
 }
+
+#[test]
+fn pending_images_are_capped_and_overflow_is_reported() {
+    use crate::clipboard_image::{MAX_CHAT_IMAGES, PastedImage};
+
+    let make = |n: u8| PastedImage {
+        mime: "image/png".to_owned(),
+        ext: "png",
+        bytes: vec![n],
+        name: None,
+    };
+    let mut pending = Vec::new();
+    let overflow =
+        super::actions::append_pending_images_capped(&mut pending, vec![make(1), make(2), make(3)]);
+    assert_eq!(overflow, 0);
+    assert_eq!(pending.len(), 3);
+
+    let overflow = super::actions::append_pending_images_capped(
+        &mut pending,
+        vec![make(4), make(5), make(6), make(7)],
+    );
+    assert_eq!(pending.len(), MAX_CHAT_IMAGES);
+    assert_eq!(overflow, 2);
+}
+
+#[test]
+fn user_display_text_marks_image_attachments() {
+    assert_eq!(super::session::user_display_text("  你好  ", 0), "你好");
+
+    let one_only = super::session::user_display_text("   ", 1);
+    assert!(one_only.contains("图片") || one_only.contains("Image"));
+
+    let two_with_text = super::session::user_display_text("帮我看报错", 2);
+    assert!(two_with_text.contains("2"));
+    assert!(two_with_text.ends_with("\n帮我看报错"));
+}

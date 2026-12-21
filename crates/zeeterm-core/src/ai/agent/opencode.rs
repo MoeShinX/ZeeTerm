@@ -591,7 +591,12 @@ impl OpenCodeConversation {
         self.runtime.shared.touch();
     }
 
-    async fn send_inner(&self, text: &str, model: Option<&str>) -> Result<(), AgentError> {
+    async fn send_inner(
+        &self,
+        text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
+        model: Option<&str>,
+    ) -> Result<(), AgentError> {
         let shared = &self.runtime.shared;
         if shared.closed.load(Ordering::SeqCst) {
             return Err(AgentError::Transport(
@@ -618,7 +623,7 @@ impl OpenCodeConversation {
             (inner.turn_seq, inner.retired)
         };
         shared.touch();
-        let result = self.send_turn(text, model, retired).await;
+        let result = self.send_turn(text, images, model, retired).await;
         if result.is_err() {
             let inner = self.entry.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.turn_seq != seq || !self.entry.busy.load(Ordering::SeqCst) {
@@ -632,6 +637,7 @@ impl OpenCodeConversation {
     async fn send_turn(
         &self,
         text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
         model: Option<&str>,
         retired: bool,
     ) -> Result<(), AgentError> {
@@ -641,8 +647,20 @@ impl OpenCodeConversation {
         let shared = &self.runtime.shared;
 
         // 系统提示里带上能力密钥：模型每次调 zeeterm 工具都要把它作为 capability 参数。
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() || images.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        for (idx, image) in images.iter().enumerate() {
+            parts.push(json!({
+                "type": "file",
+                "mime": image.mime,
+                "url": image.data_url(),
+                "filename": format!("image-{}.png", idx + 1),
+            }));
+        }
         let mut body = json!({
-            "parts": [{ "type": "text", "text": text }],
+            "parts": parts,
         });
         if let Some(model_ref) = model {
             if needs_variant_lookup(model_ref, shared.variants_loaded.load(Ordering::SeqCst)) {
@@ -908,7 +926,16 @@ impl AgentConversation for OpenCodeConversation {
         text: &'a str,
         model: Option<&'a str>,
     ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
-        Box::pin(async move { self.send_inner(text, model).await })
+        Box::pin(async move { self.send_inner(text, &[], model).await })
+    }
+
+    fn send_with_images<'a>(
+        &'a self,
+        text: &'a str,
+        images: &'a [crate::ai::agent::ImageAttachment],
+        model: Option<&'a str>,
+    ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move { self.send_inner(text, images, model).await })
     }
 
     fn stop<'a>(&'a self) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {

@@ -118,6 +118,19 @@ pub fn build_body(request: &ChatRequest) -> Value {
             Message::User { text } => {
                 input.push(json!({"role": "user", "content": text}));
             }
+            Message::UserWithImages { text, images } => {
+                let mut parts = Vec::with_capacity(images.len() + 1);
+                if !text.is_empty() {
+                    parts.push(json!({"type": "input_text", "text": text}));
+                }
+                for image in images {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": image.data_url(),
+                    }));
+                }
+                input.push(json!({"role": "user", "content": parts}));
+            }
             Message::Assistant(assistant) => push_assistant_items(&mut input, assistant),
             Message::ToolResult {
                 call_id, content, ..

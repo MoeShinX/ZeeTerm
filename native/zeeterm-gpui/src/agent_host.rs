@@ -1412,19 +1412,33 @@ impl AgentSession {
 
 /// 发第一条消息：启动期间用户点了停止 / 新对话（`cancel` 置位）就不发，
 /// 返回 `Ok(false)`。会话随后会被窗口关掉，模型根本没收到这条消息。
+#[allow(dead_code)]
 pub async fn send_unless_cancelled(
     conversation: &dyn AgentConversation,
     cancel: &AtomicBool,
     text: &str,
     model: Option<&str>,
 ) -> Result<bool, String> {
+    send_with_images_unless_cancelled(conversation, cancel, text, &[], model).await
+}
+
+/// 同 [`send_unless_cancelled`]，支持随第一条消息附带多模态图片。
+pub async fn send_with_images_unless_cancelled(
+    conversation: &dyn AgentConversation,
+    cancel: &AtomicBool,
+    text: &str,
+    images: &[zeeterm_core::ai::agent::ImageAttachment],
+    model: Option<&str>,
+) -> Result<bool, String> {
     if cancel.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    conversation
-        .send(text, model)
-        .await
-        .map_err(|err| crate::error_text::error_text(&err))?;
+    let res = if images.is_empty() {
+        conversation.send(text, model).await
+    } else {
+        conversation.send_with_images(text, images, model).await
+    };
+    res.map_err(|err| crate::error_text::error_text(&err))?;
     Ok(true)
 }
 

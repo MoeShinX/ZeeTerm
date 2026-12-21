@@ -13,6 +13,17 @@ pub(super) fn merge_prefill_prompt(existing: &str, prompt: &str) -> String {
     }
 }
 
+/// 把新粘贴的图片追加进待发列表，最多保留 `MAX_CHAT_IMAGES` 张，返回因超限而丢弃的张数。
+pub(super) fn append_pending_images_capped(
+    pending: &mut Vec<crate::clipboard_image::PastedImage>,
+    incoming: Vec<crate::clipboard_image::PastedImage>,
+) -> usize {
+    let remaining = crate::clipboard_image::MAX_CHAT_IMAGES.saturating_sub(pending.len());
+    let overflow = incoming.len().saturating_sub(remaining);
+    pending.extend(incoming.into_iter().take(remaining));
+    overflow
+}
+
 impl AgentChatDemo {
     /// 当前模式下生效的执行模式。
     pub(super) fn current_mode(&self) -> ExecMode {
@@ -54,6 +65,120 @@ impl AgentChatDemo {
             return;
         }
         cx.emit(AgentChatEvent::SaveQuickCommand(code));
+    }
+
+    /// 尝试把剪贴板里的图片作为附件加入输入框；若剪贴板是普通文本或为空则返回 `false`，
+    /// 让 `Textarea` 继续走默认文本粘贴。
+    pub(super) fn try_paste_clipboard_images(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        match crate::clipboard_image::extract_clipboard(&item) {
+            crate::clipboard_image::ClipboardPayload::Images(images) => {
+                let overflow = self.append_pending_images(images);
+                if overflow > 0 {
+                    self.footer_error = Some(format!(
+                        "{}{}{}",
+                        t(ChatMsg::ImageCountLimitPrefix),
+                        crate::clipboard_image::MAX_CHAT_IMAGES,
+                        t(ChatMsg::ImageCountLimitSuffix)
+                    ));
+                } else {
+                    self.footer_error = None;
+                }
+                cx.notify();
+                true
+            }
+            crate::clipboard_image::ClipboardPayload::Error(reason) => {
+                self.footer_error = Some(reason);
+                cx.notify();
+                true
+            }
+            crate::clipboard_image::ClipboardPayload::Text(_)
+            | crate::clipboard_image::ClipboardPayload::Empty => false,
+        }
+    }
+
+    /// 把一批图片放进待发附件列表，超出上限的丢弃并返回丢弃数量。
+    pub(super) fn append_pending_images(
+        &mut self,
+        images: Vec<crate::clipboard_image::PastedImage>,
+    ) -> usize {
+        append_pending_images_capped(&mut self.pending_images, images)
+    }
+
+    /// 移除单张待发图片。
+    pub(super) fn remove_pending_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.pending_images.len() {
+            self.pending_images.remove(index);
+            cx.notify();
+        }
+    }
+
+    /// 渲染输入框顶部的已粘贴图片附件标签条（没有图片时返回 `None`）。
+    pub(super) fn render_pending_images(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.pending_images.is_empty() {
+            return None;
+        }
+        use crate::icons::Ico;
+        use crate::typography::UiTextXs as _;
+
+        let tokens = Tokens::current(cx);
+        let entity = cx.entity();
+        let chips: Vec<AnyElement> = self
+            .pending_images
+            .iter()
+            .enumerate()
+            .map(|(idx, img)| {
+                let entity = entity.clone();
+                let label = format!(
+                    "{} · {}",
+                    img.display_label(idx + 1),
+                    crate::clipboard_image::format_image_size(img.bytes.len())
+                );
+                h_flex()
+                    .id(("ai-pending-img", idx))
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(::gpui::px(6.0))
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface)
+                    .text_xs_ui()
+                    .text_color(cx.theme().foreground)
+                    .child(
+                        Icon::new(Ico::FileImage)
+                            .size(::gpui::px(12.0))
+                            .text_color(tokens.accent),
+                    )
+                    .child(div().max_w(::gpui::px(180.0)).truncate().child(label))
+                    .child(
+                        Button::new(("ai-pending-img-rm", idx))
+                            .ghost()
+                            .compact()
+                            .icon(Ico::X)
+                            .tooltip(t(ChatMsg::RemoveImage))
+                            .on_click(move |_, _window, cx| {
+                                entity.update(cx, |this, cx| this.remove_pending_image(idx, cx));
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            h_flex()
+                .id("ai-pending-images")
+                .w_full()
+                .flex_wrap()
+                .gap_1()
+                .px_2()
+                .pt_1p5()
+                .children(chips)
+                .into_any_element(),
+        )
     }
 
     /// 输入框里的字加进待发送队列（回合进行中按 Enter）。
@@ -190,6 +315,8 @@ impl AgentChatDemo {
         self.shown_messages = MESSAGES_PER_PAGE;
         self.close_history();
         self.queue_edit = None;
+        self.pending_images.clear();
+        self.unsent_images.clear();
         self.chat.new_conversation();
         // 新对话回到未锁定：目标栏重新跟着当前聚焦窗格，`@` 的主机清空。
         self.reset_anchor();

@@ -4,6 +4,28 @@
 
 use super::*;
 
+/// 格式化显示在对话气泡与历史里的用户消息：附带图片时加上 `[图片]` / `[图片 ×N]` 标记。
+pub(super) fn user_display_text(text: &str, image_count: usize) -> String {
+    let trimmed = text.trim();
+    if image_count == 0 {
+        return trimmed.to_owned();
+    }
+    let badge = if image_count == 1 {
+        t(ChatMsg::ImageBadgeSingle).to_owned()
+    } else {
+        format!(
+            "{}{image_count}{}",
+            t(ChatMsg::ImageBadgePrefix),
+            t(ChatMsg::ImageBadgeSuffix)
+        )
+    };
+    if trimmed.is_empty() {
+        badge
+    } else {
+        format!("{badge}\n{trimmed}")
+    }
+}
+
 /// 一拍最多处理多少条会话事件。外部智能体狂发事件时一拍取不完，剩下的留给下一拍。
 pub(super) const DRAIN_MAX_EVENTS: usize = 500;
 /// 一拍里处理会话事件最多花多久：条数没到、但每条都很重（长文本反复排版）时也要让出界面线程。
@@ -336,17 +358,22 @@ impl AgentChatDemo {
         terminals().set_ai_active(self.owner_id, HashSet::new());
     }
 
-    /// 发送输入框里的内容；内容为空时什么也不做。回合进行中（真实模式）改成放进待发送队列：
+    /// 发送输入框里的内容；内容为空且无附件图片时什么也不做。回合进行中（真实模式）改成放进待发送队列：
     /// 驱动在回合里会回 Busy，所以等这一回合结束后再合并发出（见 `queue`）。
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.is_running() {
+            if !self.pending_images.is_empty() {
+                self.footer_error = Some(t(ChatMsg::QueueWithImagesHint).to_owned());
+                cx.notify();
+                return;
+            }
             if self.real {
                 self.enqueue_input(window, cx);
             }
             return;
         }
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.pending_images.is_empty() {
             return;
         }
         // 正在看历史：先回到对话，不然回复落在被面板盖住的消息区里。
@@ -366,12 +393,15 @@ impl AgentChatDemo {
                 cx.notify();
                 return;
             }
-            self.send_real(text, window, cx);
+            let images = std::mem::take(&mut self.pending_images);
+            self.send_real_with_images(text, images, true, window, cx);
             return;
         }
-        if !self.chat.start_turn(&text) {
+        let display = user_display_text(&text, self.pending_images.len());
+        if !self.chat.start_turn(&display) {
             return;
         }
+        self.pending_images.clear();
         self.input.update(cx, |state, cx| state.clean(window, cx));
         self.jump_to_bottom();
         cx.notify();
@@ -379,6 +409,7 @@ impl AgentChatDemo {
 
     /// 真实模式发送：没有会话就先懒启动。没选主机也能对话（和 0.2.14 一样），只是 AI
     /// 没有任何可执行的目标，底部会一直提示。
+    #[allow(dead_code)]
     pub(super) fn send_real(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.send_real_with(text, true, window, cx);
     }
@@ -391,9 +422,24 @@ impl AgentChatDemo {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_real_with_images(text, Vec::new(), clear_input, window, cx);
+    }
+
+    pub(super) fn send_real_with_images(
+        &mut self,
+        text: String,
+        images: Vec<crate::clipboard_image::PastedImage>,
+        clear_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let targets = self.selected_targets();
         let model = self.selected_model();
-        if !self.chat.start_real_turn(&text) {
+        let display = user_display_text(&text, images.len());
+        if !self.chat.start_real_turn(&display) {
+            if !images.is_empty() && self.pending_images.is_empty() {
+                self.pending_images = images;
+            }
             return;
         }
         let turn = self.fence.begin_turn();
@@ -428,13 +474,19 @@ impl AgentChatDemo {
             let conversation = Arc::clone(&session.conversation);
             let sender = self.host_tx.clone();
             let wire_text = model_notes::compose(&notes, &text);
+            let attachments: Vec<ImageAttachment> =
+                images.iter().map(|img| img.to_attachment()).collect();
             match runtime() {
                 Ok(runtime) => {
                     runtime.spawn(async move {
-                        let result = conversation
-                            .send(&wire_text, model.as_deref())
-                            .await
-                            .map_err(|err| crate::error_text::error_text(&err));
+                        let result = if attachments.is_empty() {
+                            conversation.send(&wire_text, model.as_deref()).await
+                        } else {
+                            conversation
+                                .send_with_images(&wire_text, &attachments, model.as_deref())
+                                .await
+                        }
+                        .map_err(|err| crate::error_text::error_text(&err));
                         let _ = sender.send(HostEvent::Sent { turn, result });
                     });
                 }
@@ -442,7 +494,7 @@ impl AgentChatDemo {
             }
             return;
         }
-        self.start_and_send(targets, text, model, notes, cx);
+        self.start_and_send(targets, text, images, model, notes, cx);
     }
 
     /// 这条消息要补给模型的旁注（也记下这次发送，结果回来时据此清旁注）。终端换没换按主机目标
@@ -473,12 +525,13 @@ impl AgentChatDemo {
         &mut self,
         targets: Vec<HostTarget>,
         text: String,
+        images: Vec<crate::clipboard_image::PastedImage>,
         model: Option<String>,
         notes: Vec<Note>,
         cx: &mut Context<Self>,
     ) {
         if self.is_builtin() {
-            self.start_builtin_and_send(targets, text, model, notes, cx);
+            self.start_builtin_and_send(targets, text, images, model, notes, cx);
             return;
         }
         let kind = self.agent;
@@ -488,6 +541,9 @@ impl AgentChatDemo {
         let wants_resume = resume_session_id.is_some();
         // 启动失败时要把这条消息放回输入框（0.2.14 同：失败不丢字）。
         self.unsent_text = Some(text.clone());
+        self.unsent_images = images.clone();
+        let attachments: Vec<ImageAttachment> =
+            images.iter().map(|img| img.to_attachment()).collect();
         let Some(install) = self.status.get(kind).found().cloned() else {
             self.start_failed(
                 format!(
@@ -558,10 +614,11 @@ impl AgentChatDemo {
             // 拼好的全文含密钥，只交给驱动，不写日志。
             let wire_text = model_notes::compose(&notes, &text);
             // 启动期间点了停止 / 新对话：不把第一条消息发给模型，会话随后由窗口关掉。
-            let sent = send_unless_cancelled(
+            let sent = send_with_images_unless_cancelled(
                 session.conversation.as_ref(),
                 &cancel,
                 &wire_text,
+                &attachments,
                 model.as_deref(),
             )
             .await
@@ -589,6 +646,10 @@ impl AgentChatDemo {
         let message = redact_paths(&message);
         self.chat.discard_unstarted_turn();
         self.restore_input = self.unsent_text.take();
+        let unsent_images = std::mem::take(&mut self.unsent_images);
+        if !unsent_images.is_empty() && self.pending_images.is_empty() {
+            self.pending_images = unsent_images;
+        }
         // 启动都失败了：排队的消息不自动再试一遍，留给用户决定。
         self.chat.queue.hold();
         self.resume_requested = false;
@@ -622,6 +683,7 @@ impl AgentChatDemo {
                     StartVerdict::Stopped => {
                         self.start_cancel = None;
                         self.unsent_text = None;
+                        self.unsent_images.clear();
                         self.stop_requested = false;
                         self.resume_requested = false;
                         self.model_notes.abandon_send();
@@ -630,6 +692,7 @@ impl AgentChatDemo {
                     StartVerdict::Current => {
                         self.start_cancel = None;
                         self.unsent_text = None;
+                        self.unsent_images.clear();
                         // 启动期间用户可能又增减了目标：以现在的选择为准。
                         session.sync_hosts(&self.selected_targets());
                         // 要续接、智能体那边的会话已经不在了：和 0.2.14 一样提示"上下文没有带给 AI"。
@@ -662,6 +725,7 @@ impl AgentChatDemo {
                             self.start_cancel = None;
                             self.stop_requested = false;
                             self.unsent_text = None;
+                            self.unsent_images.clear();
                             self.resume_requested = false;
                         }
                         StartVerdict::Current => {

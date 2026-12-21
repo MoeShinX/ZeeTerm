@@ -200,6 +200,14 @@ pub(super) enum ChatMsg {
     DefaultModel,
     /// 「回到底部」悬浮按钮提示文字（嵌入面板与独立窗口共用）。
     BackToBottom,
+    // ---- 剪贴板图片附件 ----
+    ImageCountLimitPrefix,
+    ImageCountLimitSuffix,
+    ImageBadgeSingle,
+    ImageBadgePrefix,
+    ImageBadgeSuffix,
+    RemoveImage,
+    QueueWithImagesHint,
 }
 
 impl Msg for ChatMsg {
@@ -384,6 +392,13 @@ impl Msg for ChatMsg {
             Self::ModelPrefix => "模型：",
             Self::DefaultModel => "默认",
             Self::BackToBottom => "回到底部",
+            Self::ImageCountLimitPrefix => "单条消息最多附带 ",
+            Self::ImageCountLimitSuffix => " 张图片",
+            Self::ImageBadgeSingle => "[图片]",
+            Self::ImageBadgePrefix => "[图片 ×",
+            Self::ImageBadgeSuffix => "]",
+            Self::RemoveImage => "移除图片",
+            Self::QueueWithImagesHint => "当前回合进行中，请等待结束后再发送带图片的消息",
         }
     }
 
@@ -584,6 +599,15 @@ impl Msg for ChatMsg {
             Self::ModelPrefix => "Model: ",
             Self::DefaultModel => "Default",
             Self::BackToBottom => "Back to Bottom",
+            Self::ImageCountLimitPrefix => "Up to ",
+            Self::ImageCountLimitSuffix => " images per message",
+            Self::ImageBadgeSingle => "[Image]",
+            Self::ImageBadgePrefix => "[Images ×",
+            Self::ImageBadgeSuffix => "]",
+            Self::RemoveImage => "Remove image",
+            Self::QueueWithImagesHint => {
+                "A turn is in progress; wait for it to finish before sending images"
+            }
         }
     }
 }

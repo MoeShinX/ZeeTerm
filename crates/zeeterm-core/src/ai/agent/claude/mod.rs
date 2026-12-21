@@ -135,10 +135,29 @@ pub struct ClaudeConversation {
 }
 
 /// 发消息时用的一条 stream-json 输入。
+#[cfg(test)]
 fn user_message(text: &str) -> Value {
+    user_message_with_images(text, &[])
+}
+
+fn user_message_with_images(text: &str, images: &[crate::ai::agent::ImageAttachment]) -> Value {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image.mime,
+                "data": image.base64_data(),
+            }
+        }));
+    }
+    if !text.trim().is_empty() || images.is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
     json!({
         "type": "user",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
     })
 }
 
@@ -746,7 +765,12 @@ impl ClaudeConversation {
     }
 
     /// 发一条消息：需要的话先拉进程（有会话 id 就 `--resume`）。
-    async fn send_inner(&self, text: &str, model: Option<&str>) -> Result<(), AgentError> {
+    async fn send_inner(
+        &self,
+        text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
+        model: Option<&str>,
+    ) -> Result<(), AgentError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AgentError::Transport(Reason::new(
                 reason_keys::AGENT_CONVERSATION_ENDED,
@@ -791,7 +815,7 @@ impl ClaudeConversation {
         }
         // 注意：**不能等 `system/init` 再发消息**。实测（2.1.300）这个 init 是收到
         // 第一条输入之后才吐出来的，等它就成了死锁（进程活着、一直不吭声）。
-        if let Err(err) = self.write_user_message(text).await {
+        if let Err(err) = self.write_user_message(text, images).await {
             // 续接的进程已经因为"会话不在"退出了：读进程那边会接手重发，这里不报错。
             let fallback = {
                 let inner = self.lock();
@@ -808,8 +832,12 @@ impl ClaudeConversation {
     }
 
     /// 往当前进程的 stdin 写一条用户消息。
-    async fn write_user_message(&self, text: &str) -> Result<(), AgentError> {
-        let message = user_message(text);
+    async fn write_user_message(
+        &self,
+        text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
+    ) -> Result<(), AgentError> {
+        let message = user_message_with_images(text, images);
         // 把 stdin 从锁里拿出来再写（std 的 MutexGuard 不能跨 await）。
         let mut stdin = self.lock().stdin.take();
         let write = match stdin.as_mut() {
@@ -890,7 +918,7 @@ impl ClaudeConversation {
             )))
         } else {
             match self.spawn_process(None, choice).await {
-                Ok(()) => self.write_user_message(text).await,
+                Ok(()) => self.write_user_message(text, &[]).await,
                 Err(err) => Err(err),
             }
         };
@@ -989,7 +1017,16 @@ impl AgentConversation for ClaudeConversation {
         text: &'a str,
         model: Option<&'a str>,
     ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
-        Box::pin(async move { self.send_inner(text, model).await })
+        Box::pin(async move { self.send_inner(text, &[], model).await })
+    }
+
+    fn send_with_images<'a>(
+        &'a self,
+        text: &'a str,
+        images: &'a [crate::ai::agent::ImageAttachment],
+        model: Option<&'a str>,
+    ) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move { self.send_inner(text, images, model).await })
     }
 
     fn stop<'a>(&'a self) -> crate::ssh::BoxFuture<'a, Result<(), AgentError>> {
@@ -1522,6 +1559,25 @@ mod tests {
         assert_eq!(user["message"]["role"], "user");
         assert_eq!(user["message"]["content"][0]["type"], "text");
         assert_eq!(user["message"]["content"][0]["text"], "你好");
+
+        let attachment = crate::ai::agent::ImageAttachment {
+            mime: "image/png".to_owned(),
+            data: vec![137, 80, 78, 71],
+        };
+        let with_img = user_message_with_images("看看这张图", std::slice::from_ref(&attachment));
+        let blocks = with_img["message"]["content"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[0]["source"]["data"], attachment.base64_data());
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "看看这张图");
+
+        let img_only = user_message_with_images("   ", std::slice::from_ref(&attachment));
+        let img_only_blocks = img_only["message"]["content"].as_array().expect("blocks");
+        assert_eq!(img_only_blocks.len(), 1);
+        assert_eq!(img_only_blocks[0]["type"], "image");
 
         let interrupt = interrupt_message();
         assert_eq!(interrupt["type"], "control_request");
