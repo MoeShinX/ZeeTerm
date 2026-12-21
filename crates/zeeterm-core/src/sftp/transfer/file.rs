@@ -1497,7 +1497,8 @@ mod tests {
             }
             fn size<'a>(
                 &'a self,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>>
+            {
                 self.inner.size()
             }
             fn open_read<'a>(
@@ -1511,7 +1512,8 @@ mod tests {
             fn open_write<'a>(
                 &'a self,
                 _resume_len: u64,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>>
+            {
                 let entered = Arc::clone(&self.entered);
                 Box::pin(async move { Ok(Arc::new(HangingWriter { entered }) as Arc<dyn WriteAt>) })
             }
@@ -1524,7 +1526,8 @@ mod tests {
             }
             fn existing_size<'a>(
                 &'a self,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>>
+            {
                 self.inner.existing_size()
             }
             fn remove_existing<'a>(
@@ -1552,7 +1555,8 @@ mod tests {
                 &'a self,
                 offset: u64,
                 len: u32,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>>
+            {
                 self.inner.read_partial(offset, len)
             }
             fn set_attributes<'a>(
@@ -1592,11 +1596,10 @@ mod tests {
             entered.notified().await;
             control.cancel();
         };
-        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(copy, cancel)
-        })
-        .await
-        .expect("取消必须立刻打断挂起的写批次，不能干等超时");
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(copy, cancel) })
+                .await
+                .expect("取消必须立刻打断挂起的写批次，不能干等超时");
         assert_eq!(outcome.unwrap(), CopyOutcome::Cancelled { bytes: 0 });
     }
 
@@ -1625,7 +1628,8 @@ mod tests {
             }
             fn size<'a>(
                 &'a self,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>>
+            {
                 self.0.size()
             }
             fn open_read<'a>(
@@ -1639,7 +1643,8 @@ mod tests {
             fn open_write<'a>(
                 &'a self,
                 _resume_len: u64,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Arc<dyn WriteAt>, SftpError>>
+            {
                 Box::pin(async { Ok(Arc::new(TimeoutWriter) as Arc<dyn WriteAt>) })
             }
             fn commit<'a>(
@@ -1651,7 +1656,8 @@ mod tests {
             }
             fn existing_size<'a>(
                 &'a self,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<u64>, SftpError>>
+            {
                 self.0.existing_size()
             }
             fn remove_existing<'a>(
@@ -1679,7 +1685,8 @@ mod tests {
                 &'a self,
                 offset: u64,
                 len: u32,
-            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>> {
+            ) -> super::super::endpoint::EndpointFuture<'a, Result<Option<Vec<u8>>, SftpError>>
+            {
                 self.0.read_partial(offset, len)
             }
             fn set_attributes<'a>(
@@ -1700,8 +1707,9 @@ mod tests {
         }
 
         let source = MemoryEndpoint::new("source", vec![1u8; 4096]).as_endpoint();
-        let target: Arc<dyn FileEndpoint> =
-            Arc::new(BlackholeTarget(MemoryEndpoint::new("target", Vec::new()).as_endpoint()));
+        let target: Arc<dyn FileEndpoint> = Arc::new(BlackholeTarget(
+            MemoryEndpoint::new("target", Vec::new()).as_endpoint(),
+        ));
         let err = tokio::time::timeout(
             Duration::from_secs(2),
             copy_file(
