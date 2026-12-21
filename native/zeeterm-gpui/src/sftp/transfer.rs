@@ -32,6 +32,23 @@ use crate::error_text::error_text;
 use crate::i18n::t;
 use crate::ssh_backend::runtime;
 
+/// 下载 / 本地复制完成后要交给系统文件管理器打开的路径：
+/// 目标本身还在就直接指向它（在资源管理器 / Finder 里直接选中该文件）；若因重命名/移动已不在，退回其父目录。
+pub(super) fn reveal_local_path(target: &str) -> Option<PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.exists() {
+        return Some(path);
+    }
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && parent.exists())
+        .map(Path::to_path_buf)
+        .or(Some(path))
+}
+
 /// 按任务号找传输行。任务号在整个进程内唯一（见 `TransferEngine` 的发号），所以断线重建引擎后
 /// 旧引擎留下的行不会和新任务撞号；这里只管按号找，不需要再区分是哪个引擎的。
 pub(super) fn find_row(rows: &mut [TransferRow], id: TransferId) -> Option<&mut TransferRow> {
@@ -350,6 +367,7 @@ impl SftpDemo {
         };
         row.apply(&report);
         let name = row.name.clone();
+        let target = row.target.clone();
         // 每一份进度都可能让任务进入 / 离开"未结束"，同步给安装前检查。
         self.sync_install_state();
         if !report.state.is_terminal() {
@@ -360,10 +378,21 @@ impl SftpDemo {
         self.forget_finished_batches();
         let label = direction_label(report.direction);
         let (text, failed) = match &report.state {
-            TransferState::Done => (
-                format!("{label}{}{name}", t(SftpMsg::TransferDoneSuffix)),
-                false,
-            ),
+            TransferState::Done => {
+                if matches!(report.direction, Direction::Download | Direction::LocalCopy)
+                    && !target.is_empty()
+                {
+                    (
+                        format!("{label}{}{name} → {target}", t(SftpMsg::TransferDoneSuffix)),
+                        false,
+                    )
+                } else {
+                    (
+                        format!("{label}{}{name}", t(SftpMsg::TransferDoneSuffix)),
+                        false,
+                    )
+                }
+            }
             TransferState::Failed(reason) => (
                 format!(
                     "{label}{}{name}{}{reason}{}",
@@ -795,6 +824,19 @@ impl SftpDemo {
         Ok(true)
     }
 
+    /// 在系统文件管理器中显示下载（或本地复制）落地的目标路径；文件被改名/移走时退回其父目录。
+    pub(super) fn reveal_transfer_target(&self, id: TransferId, cx: &mut Context<Self>) {
+        let Some(row) = self.transfers.iter().find(|row| row.id == id) else {
+            return;
+        };
+        if !matches!(row.direction, Direction::Download | Direction::LocalCopy) {
+            return;
+        }
+        if let Some(path) = reveal_local_path(&row.target) {
+            cx.reveal_path(&path);
+        }
+    }
+
     /// 队列里一行的右键菜单项被点了。
     pub(super) fn run_transfer_menu(
         &mut self,
@@ -803,6 +845,7 @@ impl SftpDemo {
         cx: &mut Context<Self>,
     ) {
         match action {
+            MenuAction::TransferOpenFolder => self.reveal_transfer_target(id, cx),
             MenuAction::TransferRetry => self.retry_transfer(id, cx),
             MenuAction::TransferPause => self.pause_transfer(id, cx),
             MenuAction::TransferResume => self.resume_transfer(id, cx),
@@ -1004,5 +1047,27 @@ impl SftpDemo {
             )
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::reveal_local_path;
+
+    #[test]
+    fn reveal_prefers_existing_file_and_falls_back_to_parent_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("downloaded.zip");
+        std::fs::write(&existing, b"ok").unwrap();
+        assert_eq!(
+            reveal_local_path(&existing.display().to_string()),
+            Some(existing)
+        );
+        let renamed_away = dir.path().join("missing.zip");
+        assert_eq!(
+            reveal_local_path(&renamed_away.display().to_string()),
+            Some(dir.path().to_path_buf())
+        );
+        assert_eq!(reveal_local_path("   "), None);
     }
 }

@@ -90,6 +90,9 @@ enum SftpViewMsg {
     CancelTransfer,
     Failed,
     SelectedPrefix,
+    OpenFolder,
+    SavedToPrefix,
+    UploadedToPrefix,
 }
 
 impl Msg for SftpViewMsg {
@@ -154,6 +157,9 @@ impl Msg for SftpViewMsg {
             Self::CancelTransfer => "取消",
             Self::Failed => "失败",
             Self::SelectedPrefix => "选中 ",
+            Self::OpenFolder => "打开所在文件夹",
+            Self::SavedToPrefix => "保存至：",
+            Self::UploadedToPrefix => "上传至：",
         }
     }
 
@@ -220,6 +226,9 @@ impl Msg for SftpViewMsg {
             Self::CancelTransfer => "Cancel",
             Self::Failed => "Failed",
             Self::SelectedPrefix => "Selected ",
+            Self::OpenFolder => "Open Containing Folder",
+            Self::SavedToPrefix => "Saved to: ",
+            Self::UploadedToPrefix => "Uploaded to: ",
         }
     }
 }
@@ -2009,6 +2018,19 @@ impl SftpDemo {
             .flex_none()
             .gap_1()
             .justify_end();
+        if super::menu::transfer_can_open_folder(row.direction, &state) {
+            let e = entity.clone();
+            buttons = buttons.child(
+                button(
+                    "xfer-open-folder",
+                    Icon::new(Ico::FolderOpen),
+                    t(SftpViewMsg::OpenFolder),
+                )
+                .on_click(move |_, _, cx| {
+                    e.update(cx, |this, cx| this.reveal_transfer_target(id, cx))
+                }),
+            );
+        }
         if super::menu::transfer_can_pause(&state) {
             let e = entity.clone();
             buttons = buttons.child(
@@ -2067,7 +2089,21 @@ impl SftpDemo {
         let reconcile = queue::reconcile_summary(&facts, row.elapsed());
         let mismatch = queue::reconcile_is_mismatch(&facts);
         let menu_entity = entity.clone();
+        let menu_direction = row.direction;
         let menu_state = state.clone();
+        let done_path_line = if matches!(state, TransferState::Done) && !row.target.is_empty() {
+            match row.direction {
+                Direction::Download | Direction::LocalCopy => {
+                    Some((t(SftpViewMsg::SavedToPrefix), row.target.clone(), true))
+                }
+                Direction::Upload | Direction::RemoteCopy if compact => {
+                    Some((t(SftpViewMsg::UploadedToPrefix), row.target.clone(), false))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let sizes = format!(
             "{} / {}",
             super::props::size_long(row.done_bytes),
@@ -2223,6 +2259,28 @@ impl SftpDemo {
                 ),
                 _ => None,
             })
+            .children(done_path_line.map(|(prefix, path, can_open)| {
+                let open_entity = entity.clone();
+                let line = div()
+                    .id(("xfer-done-path", index))
+                    .min_w_0()
+                    .truncate()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(format!("{prefix}{path}"));
+                if can_open {
+                    line.cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            open_entity
+                                .update(cx, |this, cx| this.reveal_transfer_target(id, cx));
+                        })
+                        .into_any_element()
+                } else {
+                    line.into_any_element()
+                }
+            }))
             .children(reconcile.map(|text| {
                 div()
                     .typo(Role::Caption, tokens)
@@ -2241,7 +2299,15 @@ impl SftpDemo {
                 )
             }))
             .context_menu(move |menu, window, cx| {
-                super::view_dialogs::transfer_menu(menu, &menu_state, id, &menu_entity, window, cx)
+                super::view_dialogs::transfer_menu(
+                    menu,
+                    menu_direction,
+                    &menu_state,
+                    id,
+                    &menu_entity,
+                    window,
+                    cx,
+                )
             })
             .into_any_element()
     }
