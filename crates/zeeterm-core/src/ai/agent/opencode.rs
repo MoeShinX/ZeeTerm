@@ -642,13 +642,13 @@ impl OpenCodeConversation {
         retired: bool,
     ) -> Result<(), AgentError> {
         if self.runtime.shared.protocol == ProtocolVersion::V2 {
-            return self.send_turn_v2(text, model, retired).await;
+            return self.send_turn_v2(text, images, model, retired).await;
         }
         let shared = &self.runtime.shared;
 
         // 系统提示里带上能力密钥：模型每次调 zeeterm 工具都要把它作为 capability 参数。
         let mut parts = Vec::with_capacity(images.len() + 1);
-        if !text.is_empty() || images.is_empty() {
+        if !text.trim().is_empty() || images.is_empty() {
             parts.push(json!({ "type": "text", "text": text }));
         }
         for (idx, image) in images.iter().enumerate() {
@@ -656,7 +656,7 @@ impl OpenCodeConversation {
                 "type": "file",
                 "mime": image.mime,
                 "url": image.data_url(),
-                "filename": format!("image-{}.png", idx + 1),
+                "filename": format!("image-{}.{}", idx + 1, image.extension()),
             }));
         }
         let mut body = json!({
@@ -790,6 +790,7 @@ impl OpenCodeConversation {
     async fn send_turn_v2(
         &self,
         text: &str,
+        images: &[crate::ai::agent::ImageAttachment],
         model: Option<&str>,
         retired: bool,
     ) -> Result<(), AgentError> {
@@ -890,7 +891,7 @@ impl OpenCodeConversation {
             .await
             .map_err(AgentError::Transport)?;
 
-        opencode_v2::post_prompt(&shared.http, &session_id, text).await
+        opencode_v2::post_prompt(&shared.http, &session_id, text, images).await
     }
 }
 

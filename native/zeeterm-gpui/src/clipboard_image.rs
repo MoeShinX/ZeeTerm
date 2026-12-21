@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{ClipboardEntry, ClipboardItem, ImageFormat, Keystroke};
+use gpui::{ClipboardEntry, ClipboardItem, ImageFormat};
 use zeeterm_core::ai::agent::ImageAttachment;
 
 use crate::i18n::{Msg, t};
@@ -139,25 +139,6 @@ pub fn extract_clipboard(item: &ClipboardItem) -> ClipboardPayload {
     }
 
     ClipboardPayload::Empty
-}
-
-/// 判断按键是否是本平台的标准粘贴快捷键（macOS 为 `Cmd+V`，Windows / Linux 为 `Ctrl+V`）。
-pub fn is_paste_keystroke(keystroke: &Keystroke) -> bool {
-    let mods = &keystroke.modifiers;
-    if mods.alt || mods.shift || mods.function {
-        return false;
-    }
-    if !keystroke.key.eq_ignore_ascii_case("v") {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mods.platform && !mods.control
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        mods.control && !mods.platform
-    }
 }
 
 /// 生成远端 `/tmp` 下的唯一图片路径（只含安全 ASCII 字符，无需引号转义）。

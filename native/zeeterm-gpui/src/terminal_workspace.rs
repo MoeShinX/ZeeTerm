@@ -5452,6 +5452,7 @@ impl TerminalWorkspace {
                                 if pane.state == PaneState::Live {
                                     if pane.pump().display_offset() != 0 {
                                         pane.pump_mut().scroll_to_bottom();
+                                        pane.refresh();
                                     }
                                     let wrapped = mode.wraps(pane.pump().bracketed_paste());
                                     let _ = pane.write_as(

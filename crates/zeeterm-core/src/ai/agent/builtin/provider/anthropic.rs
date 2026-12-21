@@ -165,7 +165,7 @@ fn build_messages(messages: &[Message]) -> Vec<Value> {
                                     }
                                 }));
                             }
-                            if !text.is_empty() {
+                            if !text.trim().is_empty() || images.is_empty() {
                                 texts.push(json!({"type": "text", "text": text}));
                             }
                         }
