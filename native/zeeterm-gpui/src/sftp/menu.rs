@@ -5,7 +5,7 @@
 //! 可以直接单元测试。不支持的项不隐藏，置灰并写明原因（悬停不到的地方就把原因写在项的右边）。
 
 use zeeterm_core::sftp::archive::{ArchiveCaps, ArchiveFormat, extract_folder_name};
-use zeeterm_core::sftp::transfer::TransferState;
+use zeeterm_core::sftp::transfer::{Direction, TransferState};
 
 use super::model::{Entry, EntryKind, TargetKind};
 use crate::i18n::t;
@@ -50,6 +50,7 @@ pub(super) enum MenuAction {
     TransferPause,
     TransferResume,
     TransferCancel,
+    TransferOpenFolder,
 }
 
 impl MenuAction {
@@ -85,6 +86,7 @@ impl MenuAction {
             Self::TransferPause => IconName::Pause.into(),
             Self::TransferResume => IconName::Play.into(),
             Self::TransferCancel => IconName::CircleX.into(),
+            Self::TransferOpenFolder => Ico::FolderOpen.into(),
         }
     }
 }
@@ -638,11 +640,23 @@ pub(super) fn transfer_is_live(state: &TransferState) -> bool {
     !state.is_terminal()
 }
 
+/// 本地落地且已完成（下载 / 本地复制）：可以打开所在文件夹。
+pub(super) fn transfer_can_open_folder(direction: Direction, state: &TransferState) -> bool {
+    matches!(direction, Direction::Download | Direction::LocalCopy)
+        && matches!(state, TransferState::Done)
+}
+
 /// 传输队列里一行的右键菜单：和这一行右边的按钮出现的条件一致。
-/// 没有可做的操作（已完成）返回空，界面就不弹菜单。
-pub(super) fn build_transfer_menu(state: &TransferState) -> Vec<MenuNode> {
+/// 没有可做的操作返回空，界面就不弹菜单。
+pub(super) fn build_transfer_menu(direction: Direction, state: &TransferState) -> Vec<MenuNode> {
     let mut nodes = Vec::new();
     let mut add = |action, label: &str| nodes.push(item(action, label, None, None));
+    if transfer_can_open_folder(direction, state) {
+        add(
+            MenuAction::TransferOpenFolder,
+            t(super::SftpMsg::MenuTransferOpenFolder),
+        );
+    }
     if transfer_can_retry(state) {
         add(
             MenuAction::TransferRetry,
@@ -673,7 +687,7 @@ pub(super) fn build_transfer_menu(state: &TransferState) -> Vec<MenuNode> {
 #[cfg(test)]
 mod tests {
     use zeeterm_core::sftp::archive::ArchiveCaps;
-    use zeeterm_core::sftp::transfer::TransferState;
+    use zeeterm_core::sftp::transfer::{Direction, TransferState};
 
     use super::super::model::{Entry, EntryKind, TargetKind};
     use super::{
@@ -1367,10 +1381,16 @@ mod tests {
             (TransferState::Done, vec![]),
         ];
         for (state, want) in cases {
-            let nodes = build_transfer_menu(&state);
+            let nodes = build_transfer_menu(Direction::Upload, &state);
             let have: Vec<&str> = nodes.iter().map(MenuNode::label).collect();
             assert_eq!(have, want, "{state:?}");
         }
+        let download_done = build_transfer_menu(Direction::Download, &TransferState::Done);
+        let download_labels: Vec<&str> = download_done.iter().map(MenuNode::label).collect();
+        assert_eq!(download_labels, vec!["打开所在文件夹"]);
+        let local_copy_done = build_transfer_menu(Direction::LocalCopy, &TransferState::Done);
+        let local_labels: Vec<&str> = local_copy_done.iter().map(MenuNode::label).collect();
+        assert_eq!(local_labels, vec!["打开所在文件夹"]);
     }
 
     #[test]

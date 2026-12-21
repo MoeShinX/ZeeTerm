@@ -312,9 +312,10 @@ pub(super) fn file_menu(
     )
 }
 
-/// 传输队列里一行的右键菜单（已完成的行没有可做的操作，菜单是空的，不弹）。
+/// 传输队列里一行的右键菜单（没有可做的操作时菜单是空的，不弹）。
 pub(super) fn transfer_menu(
     menu: PopupMenu,
+    direction: zeeterm_core::sftp::transfer::Direction,
     state: &zeeterm_core::sftp::transfer::TransferState,
     id: zeeterm_core::sftp::transfer::TransferId,
     entity: &Entity<SftpDemo>,
@@ -323,7 +324,7 @@ pub(super) fn transfer_menu(
 ) -> PopupMenu {
     let tokens = Tokens::current(cx);
     let mut menu = menu.min_w(px(140.0));
-    for node in build_transfer_menu(state) {
+    for node in build_transfer_menu(direction, state) {
         if let MenuNode::Item { action, label, .. } = node {
             let entity = entity.clone();
             menu = menu.item(
