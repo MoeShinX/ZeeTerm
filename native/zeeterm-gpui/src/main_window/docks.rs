@@ -53,6 +53,7 @@ pub(super) enum DockMsg {
     AiOnlyInTerminal,
     FileOnlyInTerminal,
     TooNarrow,
+    AskAiCollapsedFiles,
     AllowAll,
     CancelAndClose,
     Quit,
@@ -88,6 +89,7 @@ impl Msg for DockMsg {
             Self::AiOnlyInTerminal => "AI 面板只在终端标签下可用",
             Self::FileOnlyInTerminal => "文件面板只在终端标签下可用",
             Self::TooNarrow => "窗口太窄，放不下两个面板：已收起 AI 面板",
+            Self::AskAiCollapsedFiles => "窗口太窄，放不下两个面板：已收起文件面板以显示 AI",
             Self::AllowAll => "全部放行",
             Self::CancelAndClose => "取消并关闭",
             Self::Quit => "退出",
@@ -127,6 +129,9 @@ impl Msg for DockMsg {
             Self::FileOnlyInTerminal => "The file panel is only available in terminal tabs",
             Self::TooNarrow => {
                 "The window is too narrow for both panels; the AI panel was collapsed"
+            }
+            Self::AskAiCollapsedFiles => {
+                "The window is too narrow for both panels; the file panel was collapsed to show AI"
             }
             Self::AllowAll => "Allow All",
             Self::CancelAndClose => "Cancel and Close",
@@ -448,13 +453,17 @@ impl MainWindow {
         if self.docks.ai_open {
             // 打开面板：Tokenway 的余额重新取一次（最多每 60 秒一次，节流在 agent_setup::tokenway）。
             crate::agent_setup::tokenway::mark_balance_dirty();
+            self.sync_tree_auto(cx);
             self.sync_docks(window, cx);
             self.enforce_dock_layout(window, cx);
+        } else {
+            self.sync_tree_auto(cx);
         }
         cx.notify();
     }
 
     /// 终端右键「问 AI」：展开 AI 面板并将选中的终端输出以代码块预填进输入框。
+    /// 若文件面板也开着且两个放不下，优先收起文件面板、留下 AI 并提示一次。
     pub(crate) fn ask_ai_with_selection(
         &mut self,
         selected: String,
@@ -471,6 +480,16 @@ impl MainWindow {
         }
         self.docks.ai_open = true;
         crate::agent_setup::tokenway::mark_balance_dirty();
+        self.sync_tree_auto(cx);
+        if self.dock_layout_now(cx).collapse_ai
+            && !self.sidebar_mode(cx)
+            && let Some(tab) = self.workspace.read(cx).active_tab_id()
+            && self.docks.sftp_open_for(Some(tab))
+        {
+            self.docks.set_sftp_open_for(tab, false);
+            self.sync_tree_auto(cx);
+            self.notice(t(DockMsg::AskAiCollapsedFiles), window, cx);
+        }
         self.sync_docks(window, cx);
         self.enforce_dock_layout(window, cx);
         if let Some(chat) = self.docks.ai.clone() {
@@ -529,6 +548,7 @@ impl MainWindow {
             return;
         }
         self.docks.set_sftp_open_for(tab, open);
+        self.sync_tree_auto(cx);
         if open {
             self.sync_docks(window, cx);
             // 上一次连接失败后面板关掉又打开：再试一次（视图还留着，不重试就一直停在「还没连上」）。
@@ -570,9 +590,69 @@ impl MainWindow {
         )
     }
 
+    /// 当前终端页是否有右侧停靠面板（AI 或文件）打开。
+    pub(super) fn has_right_dock_open(&self, cx: &App) -> bool {
+        let visible = self.docks_available(cx);
+        let ai_open = visible && self.docks.ai_open;
+        let sftp_open = !self.sidebar_mode(cx)
+            && self
+                .docks
+                .sftp_shown(visible, self.workspace.read(cx).active_tab_id());
+        ai_open || sftp_open
+    }
+
+    /// 窗口变窄或开关右侧停靠面板时，按需要临时收起 / 自动恢复主机树（不改用户保存的 `tree.collapsed`）。
+    pub(super) fn sync_tree_auto(&mut self, cx: &App) {
+        let visible = self.docks_available(cx);
+        let ai_open = visible && self.docks.ai_open;
+        let sftp_open = !self.sidebar_mode(cx)
+            && self
+                .docks
+                .sftp_shown(visible, self.workspace.read(cx).active_tab_id());
+        let tree_width = crate::window_state::clamp_tree_width(self.tree.width, self.window_width);
+        let aside_reserved = if self.panels_on_page() && self.panels.visible().is_some() {
+            self.panel_width_now(self.window_width)
+        } else {
+            0.0
+        };
+        let sftp_desired = if sftp_open {
+            let local_shown = self
+                .workspace
+                .read(cx)
+                .active_host_id()
+                .and_then(|host| self.docks.sftp.get(&host))
+                .map(|view| !view.read(cx).local_hidden())
+                .unwrap_or_else(|| self.workspace.read(cx).settings().sftp_show_local);
+            panel_width::sftp_desired(
+                self.sftp_width_stored(),
+                local_shown,
+                self.window_width,
+                tree_width,
+            )
+        } else {
+            self.sftp_width_stored()
+        };
+        self.tree.auto_collapse = dock_layout::update_tree_auto(
+            self.tree.auto_collapse,
+            dock_layout::TreeAutoInput {
+                window_width: self.window_width,
+                tree_width,
+                aside_reserved,
+                user_collapsed: self.tree.collapsed,
+                tree_on_page: self.nav.view.has_sidebar(),
+                ai_open,
+                sftp_open,
+                ai_desired: self.ai_width_stored(),
+                sftp_desired,
+                overview_open: visible && self.overview_open(cx),
+                overview_pref: self.overview_pref(),
+            },
+        );
+    }
+
     /// 主机树展开时占的宽度：算终端最少保留宽度时要先扣掉。
     pub(super) fn tree_reserved(&self) -> f32 {
-        if self.tree.collapsed || !self.nav.view.has_sidebar() {
+        if self.tree_collapsed_now() || !self.nav.view.has_sidebar() {
             0.0
         } else {
             crate::window_state::clamp_tree_width(self.tree.width, self.window_width)
@@ -620,9 +700,11 @@ impl MainWindow {
 
     /// 两块都开、窗口又太窄：收起 AI 面板并提示一次（窗口变宽后不自动再展开）。
     pub(super) fn enforce_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_tree_auto(cx);
         let layout = self.dock_layout_now(cx);
         if layout.collapse_ai && self.docks.ai_open {
             self.docks.ai_open = false;
+            self.sync_tree_auto(cx);
             self.notice(t(DockMsg::TooNarrow), window, cx);
         }
     }
@@ -2200,6 +2282,7 @@ mod tests {
             DockMsg::DockTip,
             DockMsg::DockNoTerminal,
             DockMsg::DockPanelBusy,
+            DockMsg::AskAiCollapsedFiles,
             DockMsg::Reconnect,
         ] {
             assert!(!msg.zh().is_empty() && !msg.en().is_empty());
@@ -2210,5 +2293,95 @@ mod tests {
             DockRefusal::NoTerminal.text(),
             DockRefusal::PanelBusy.text()
         );
+    }
+
+    #[gpui::test]
+    fn narrow_window_ai_panel_gets_full_min_width_and_ask_ai_collapses_file_dock(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use crate::main_window::MainWindow;
+        use crate::main_window::nav::MainView;
+        use crate::main_window::panel_width::PANEL_MIN;
+        use crate::settings::{SftpDockSide, SftpLocalDir};
+        use crate::settings_store::AppSettings;
+
+        if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+            return;
+        }
+        let local = tempfile::Builder::new()
+            .prefix("zeeterm-u79-l1-")
+            .tempdir()
+            .expect("tempdir");
+        let local_path = local.path().to_string_lossy().into_owned();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let settings = AppSettings::init_for_test(cx);
+            settings.update(cx, |model, mcx| {
+                model.update_with(mcx, |s| {
+                    s.sftp_local_dir = SftpLocalDir::Custom;
+                    s.sftp_local_dir_custom = local_path.clone();
+                    s.sftp_dock_side = SftpDockSide::Right;
+                });
+            });
+        });
+        let window = cx.add_window(MainWindow::new);
+        window
+            .update(cx, |main, window, cx| {
+                main.show_view(MainView::Terminal, window, cx);
+                let tab_id = main
+                    .workspace
+                    .update(cx, |ws, _cx| ws.push_test_host_tab("web-1", 7));
+                main.tree.collapsed = false;
+                main.tree.width = 220.0;
+                main.window_width = 720.0;
+
+                // 1. 720 宽打开 AI：临时收起主机树（不改保存的 tree.collapsed），AI 宽度至少 320。
+                main.toggle_ai_panel(window, cx);
+                let layout = main.dock_layout_now(cx);
+                assert!(
+                    layout.ai_width >= PANEL_MIN,
+                    "720 宽下 AI 面板宽度应 >= {PANEL_MIN}，实际 = {}",
+                    layout.ai_width
+                );
+                assert!(
+                    !main.tree.collapsed,
+                    "临时收起不能修改用户保存的 tree.collapsed"
+                );
+                assert!(main.tree_collapsed_now(), "界面上主机树处于临时收起状态");
+
+                // 1b. 放宽到 904 仍在 24px 迟滞带内，保持收起；到 960 自动恢复。
+                main.window_width = 904.0;
+                main.sync_tree_auto(cx);
+                assert!(main.tree_collapsed_now(), "904 在迟滞带内保持收起");
+                main.window_width = 960.0;
+                main.sync_tree_auto(cx);
+                assert!(!main.tree_collapsed_now(), "960 放宽后自动展开回来");
+
+                // 1c. 手动操作优先：720 自动收起后用户手动点展开，不再被自动收起。
+                main.window_width = 720.0;
+                main.sync_tree_auto(cx);
+                assert!(main.tree_collapsed_now());
+                main.toggle_tree(cx);
+                assert!(!main.tree_collapsed_now(), "用户手动展开后必须保持展开");
+                main.sync_tree_auto(cx);
+                assert!(!main.tree_collapsed_now(), "手动优先，不再自动收起");
+
+                // 2. 800 宽、文件面板已开：点「问 AI」应收起文件面板、留下 AI 并提示。
+                main.toggle_ai_panel(window, cx); // 先关 AI（同时清空手动覆盖）
+                main.window_width = 800.0;
+                main.docks.set_sftp_open_for(tab_id, true);
+                main.test_notices.clear();
+                main.ask_ai_with_selection("error: disk full".to_owned(), window, cx);
+                assert!(main.docks.ai_open, "点「问 AI」后 AI 面板必须开着");
+                assert!(
+                    !main.docks.sftp_open_for(Some(tab_id)),
+                    "两个放不下时应改收起文件面板，而不是收起 AI"
+                );
+                assert!(
+                    !main.test_notices.is_empty(),
+                    "收起文件面板留下 AI 时应提示一次"
+                );
+            })
+            .expect("window");
     }
 }

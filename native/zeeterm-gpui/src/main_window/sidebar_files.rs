@@ -149,7 +149,7 @@ impl MainWindow {
     pub(super) fn sidebar_files_visible(&self, cx: &::gpui::App) -> bool {
         self.sidebar_mode(cx)
             && self.docks.side_page == SidePage::Files
-            && !self.tree.collapsed
+            && !self.tree_collapsed_now()
             && self.nav.view.has_sidebar()
     }
 
@@ -188,8 +188,13 @@ impl MainWindow {
         window: &mut ::gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tree.collapsed {
+        if self.tree_collapsed_now() {
             self.tree.collapsed = false;
+            if self.has_right_dock_open(cx) {
+                self.tree.auto_collapse = super::dock_layout::TreeAutoState::ManualOverride;
+            } else {
+                self.tree.auto_collapse = super::dock_layout::TreeAutoState::Normal;
+            }
             self.save_layout();
         }
         self.docks.side_page = SidePage::Files;

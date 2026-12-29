@@ -345,7 +345,7 @@ impl MainWindow {
         // ---- 左侧块：侧栏开关、「主机」、AI、文件（折叠时再加设置齿轮） ----
         let toggle = {
             let entity = entity.clone();
-            let collapsed = self.tree.collapsed;
+            let collapsed = self.tree_collapsed_now();
             icon_button(
                 "toggle-tree",
                 if collapsed {
@@ -436,7 +436,7 @@ impl MainWindow {
             let mut toggle = Some(toggle);
             let mut host_page_button = Some(host_page_button);
             let mut gear = Some(gear);
-            left_icons(self.tree.collapsed)
+            left_icons(self.tree_collapsed_now())
                 .into_iter()
                 .filter_map(|icon| match icon {
                     LeftIcon::Sidebar => toggle.take().map(IntoElement::into_any_element),
