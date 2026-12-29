@@ -125,17 +125,18 @@ impl MainWindow {
             return None;
         }
         let id = self.panels.visible()?;
-        let content = match id {
-            QUICK_COMMANDS => self.quick_panel_content(tokens, window, cx),
-            COMMAND_HISTORY => self.history_panel_content(tokens, window, cx),
+        let (content, self_scrolled) = match id {
+            QUICK_COMMANDS => (self.quick_panel_content(tokens, window, cx), false),
+            COMMAND_HISTORY => (self.history_panel_content(tokens, window, cx), true),
             _ => return None,
         };
-        Some(self.panel_shell(content, tokens, window, cx))
+        Some(self.panel_shell(content, self_scrolled, tokens, window, cx))
     }
 
     fn panel_shell(
         &mut self,
         content: PanelContent,
+        self_scrolled: bool,
         tokens: &Tokens,
         window: &mut ::gpui::Window,
         cx: &mut Context<Self>,
@@ -233,7 +234,17 @@ impl MainWindow {
                             .child(close),
                     ),
             )
-            .child(
+            .child(if self_scrolled {
+                v_flex()
+                    .id("panel-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_4()
+                    .gap_4()
+                    .child(content.body)
+                    .into_any_element()
+            } else {
                 div()
                     .id("panel-scroll")
                     .flex_1()
@@ -248,8 +259,9 @@ impl MainWindow {
                             .p_4()
                             .gap_4()
                             .child(content.body),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
             .children(content.footer.map(|footer| {
                 div()
                     .flex_none()
