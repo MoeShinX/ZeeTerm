@@ -6317,3 +6317,96 @@ async fn cancelling_a_paused_job_with_stalled_channel_resets_only_once() {
         "通道卡住时取消只能重置共享通道一次，不能跑两遍 reap_all_parts"
     );
 }
+
+/// U79 F4：单文件传完才发现目标已存在并选「跳过」：已传字节清零，不重复计入，已传 + 跳过 == 总量。
+#[tokio::test]
+async fn recheck_skip_counts_once() {
+    let resolver = CountingResolver::new(ConflictAction::Skip);
+    let (_e, report, _root) =
+        upload_while_a_file_appears("f4-recheck-skip", Arc::clone(&resolver)).await;
+    assert_eq!(report.state, TransferState::Skipped, "{report:?}");
+    assert_eq!(
+        (
+            report.done_bytes + report.skipped_bytes,
+            report.done_bytes,
+            report.skipped_bytes
+        ),
+        (report.total_bytes, 0, 10_000),
+        "{report:?}"
+    );
+}
+
+/// U79 F4：目录任务里一个文件正常传完、另一个提交时才发现目标已存在并选跳过：
+/// 已传 + 跳过 == 总量，不会误报核对不一致。
+#[tokio::test]
+async fn directory_recheck_skip_keeps_done_plus_skipped_equal_to_total() {
+    let root = temp_root("f4-dir-recheck-skip");
+    let dir = root.join("pkg");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keep.bin"), vec![1u8; 4_000]).unwrap();
+    std::fs::write(dir.join("collide.bin"), vec![2u8; 10_000]).unwrap();
+    let endpoints = Arc::new(MemoryEndpoints::new("/remote"));
+    endpoints.appear_on_commit("/remote/pkg/collide.bin", b"EXISTING".to_vec());
+    let resolver = CountingResolver::new(ConflictAction::Skip);
+    let (engine, mut events) = TransferEngine::new(
+        endpoints.clone(),
+        resolver as Arc<dyn ConflictResolver>,
+        local_options(),
+    );
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: dir.display().to_string(),
+        target: "/remote/pkg".to_owned(),
+        recursive: true,
+        peer: None,
+    });
+    let report = drain_until_finished(&mut events, id, Duration::from_secs(30)).await;
+    assert_eq!(report.state, TransferState::Done, "{report:?}");
+    assert_eq!(report.total_files, 2);
+    assert_eq!(report.done_files, 2);
+    assert_eq!(report.skipped_files, 1);
+    assert_eq!(report.done_bytes, 4_000);
+    assert_eq!(report.skipped_bytes, 10_000);
+    assert_eq!(report.done_bytes + report.skipped_bytes, report.total_bytes);
+}
+
+/// U79 F4：源文件在排队期间改小后才开始传、提交时发现目标已存在并选跳过：
+/// 跳过的字节按调整后的实际大小计，满足已传 + 跳过 == 总量。
+#[tokio::test]
+async fn resized_source_then_recheck_skip_counts_the_actual_size() {
+    let root = temp_root("f4-resized-recheck-skip");
+    let target_src = root.join("shrink.bin");
+    std::fs::write(&target_src, vec![7u8; 10_000]).unwrap();
+
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    mem.appear_on_commit("/remote/shrink.bin", b"CREATED-LATE".to_vec());
+    let resolver = CountingResolver::new(ConflictAction::Skip);
+    let mut opts = local_options();
+    opts.concurrency = 1;
+    let (engine, mut events) =
+        TransferEngine::new(mem.clone(), resolver as Arc<dyn ConflictResolver>, opts);
+
+    let permit = engine.permits.clone().acquire_owned().await.unwrap();
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: target_src.display().to_string(),
+        target: "/remote/shrink.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let mut history = Vec::new();
+    wait_event_for(&mut events, id, &mut history, |r| {
+        r.state == TransferState::Queued && r.total_bytes == 10_000
+    })
+    .await;
+
+    // 排队期间把源文件从 10_000 字节改成 3_500 字节，再放行许可。
+    std::fs::write(&target_src, vec![3u8; 3_500]).unwrap();
+    drop(permit);
+    let report = drain_until_finished(&mut events, id, Duration::from_secs(30)).await;
+    assert_eq!(report.state, TransferState::Skipped, "{report:?}");
+    assert_eq!(report.total_bytes, 3_500, "{report:?}");
+    assert_eq!(report.done_bytes, 0, "{report:?}");
+    assert_eq!(report.skipped_bytes, 3_500, "{report:?}");
+    assert_eq!(report.done_bytes + report.skipped_bytes, report.total_bytes);
+}

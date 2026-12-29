@@ -473,6 +473,18 @@ impl JobState {
             .replace(new)
             .unwrap_or_else(|| planned_size.unwrap_or(0))
     }
+
+    /// 这个文件现在计入任务 `total_bytes` 的大小（没调过就是计划大小，未知按 0）（U79 F4）。
+    fn counted_total(&self, planned_target: &str, planned_size: Option<u64>) -> u64 {
+        let files = self
+            .files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        files
+            .get(planned_target)
+            .and_then(|run| run.total_bytes)
+            .unwrap_or_else(|| planned_size.unwrap_or(0))
+    }
 }
 
 impl JobState {
@@ -1010,12 +1022,14 @@ impl TransferEngine {
                 }
                 Ok(FileOutcome::Skipped) => {
                     skipped_files += 1;
+                    // 传完才发现目标已存在并选「跳过」时，刚才已计入 done_bytes 的字节必须清零；
+                    // 跳过的字节用这个文件现在计入总量的大小，不用旧的计划大小（U79 F4）。
+                    self.set_counted(&state, &planned.target, None, 0);
+                    let skipped_size = state.counted_total(&planned.target, planned.size);
                     let mut progress = self.lock_progress(&state);
                     progress.done_files += 1;
                     progress.skipped_files += 1;
-                    progress.skipped_bytes = progress
-                        .skipped_bytes
-                        .saturating_add(planned.size.unwrap_or(0));
+                    progress.skipped_bytes = progress.skipped_bytes.saturating_add(skipped_size);
                 }
                 Ok(FileOutcome::Paused) => {
                     // 暂停：已传的字节保留在临时文件里，**同一个文件下次接着传**。
