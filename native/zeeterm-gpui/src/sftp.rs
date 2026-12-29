@@ -501,6 +501,7 @@ enum SftpMsg {
     TransferDropMissingPrefix,
     TransferUploadMissingPrefix,
     TransferDropNone,
+    TransferUploadDroppedDisconnected,
     TransferDropCountPrefix,
     TransferRemotePathEmpty,
     TransferCreateLocalDirFailedPrefix,
@@ -1013,6 +1014,9 @@ impl Msg for SftpMsg {
             Self::TransferDropMissingPrefix => "拖入的路径不存在或不是文件 / 目录：",
             Self::TransferUploadMissingPrefix => "找不到本地文件或目录：",
             Self::TransferDropNone => "拖入的内容里没有可以上传的文件",
+            Self::TransferUploadDroppedDisconnected => {
+                "连接已断开或已重连，这一批文件没有上传，请重新拖入或选择"
+            }
             Self::TransferDropCountPrefix => "拖入上传 ",
             Self::TransferRemotePathEmpty => "远端路径是空的",
             Self::TransferCreateLocalDirFailedPrefix => "创建本地目录失败：",
@@ -1600,6 +1604,9 @@ impl Msg for SftpMsg {
             }
             Self::TransferUploadMissingPrefix => "Local file or folder not found: ",
             Self::TransferDropNone => "Nothing in the dropped items can be uploaded",
+            Self::TransferUploadDroppedDisconnected => {
+                "The connection was lost or re-established; these files were not uploaded. Drop or choose them again"
+            }
             Self::TransferDropCountPrefix => "Uploaded from drop: ",
             Self::TransferRemotePathEmpty => "The remote path is empty",
             Self::TransferCreateLocalDirFailedPrefix => "Failed to create the local directory: ",
@@ -3357,6 +3364,8 @@ mod paste_tests;
 mod queue_resize_tests;
 #[cfg(test)]
 mod resubmit_tests;
+#[cfg(test)]
+mod upload_classify_tests;
 /// 新建视图时本地栏是不是收起的：就是设置里「显示本地栏」的反面。
 fn local_hidden_initial(settings: &crate::settings::UiSettings) -> bool {
     !settings.sftp_show_local

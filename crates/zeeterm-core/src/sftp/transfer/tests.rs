@@ -6152,6 +6152,45 @@ async fn a_source_changed_during_a_pause_is_counted_once_by_its_new_size() {
     assert_eq!(r.total_bytes, new_content.len() as u64, "{r:?}");
 }
 
+/// U79 S5.1：空目录任务提交后立即暂停：报 `Paused` 且不建目录；继续后接着建完；取消后不再建。
+#[tokio::test]
+async fn pausing_an_empty_directory_job_holds_directory_creation() {
+    for resume in [true, false] {
+        let root = temp_root("u79-s5-empty-pause");
+        let src = root.join("empty");
+        let target = root.join("target");
+        std::fs::create_dir(&src).unwrap();
+        let mem = Arc::new(MemoryEndpoints::new("/remote"));
+        let (engine, mut events) =
+            TransferEngine::new(mem.clone(), Arc::new(OverwriteAll), local_options());
+        let id = engine.submit(TransferJob {
+            direction: Direction::LocalCopy,
+            source: src.display().to_string(),
+            target: target.display().to_string(),
+            peer: None,
+            recursive: true,
+        });
+        assert!(engine.pause(id));
+        let r = wait_event_for(&mut events, id, &mut vec![], |r| {
+            r.state.is_terminal() || r.state == TransferState::Paused
+        })
+        .await;
+        assert_eq!(r.state, TransferState::Paused, "resume={resume}");
+        assert!(!target.exists(), "暂停期间不能建目录");
+        if resume {
+            assert!(engine.resume(id));
+            let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+            assert_eq!(r.state, TransferState::Done);
+            assert!(target.is_dir(), "继续后要建完");
+        } else {
+            assert!(engine.cancel(id));
+            let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+            assert_eq!(r.state, TransferState::Cancelled);
+            assert!(!target.exists(), "取消后不能再建");
+        }
+    }
+}
+
 /// U78 返工 R3：有临时文件记录、取消时通道卡住，`reap_all_parts` 只能跑一遍、共享通道只能重置一次，
 /// 且 `Cancelled` 必须在清理结束后才报给界面。
 #[tokio::test]

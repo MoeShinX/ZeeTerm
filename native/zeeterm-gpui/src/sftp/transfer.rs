@@ -26,7 +26,7 @@ use super::engine::{
 };
 use super::menu::MenuAction;
 use super::paste::PeerRef;
-use super::{RemoteOp, SftpDemo, SftpMsg, TestHook, TransferRow};
+use super::{Phase, RemoteOp, SftpDemo, SftpMsg, TestHook, TransferRow};
 use crate::error_text::error_text;
 use crate::i18n::t;
 use crate::ssh_backend::runtime;
@@ -206,12 +206,39 @@ fn submit_row(
     )
 }
 
+/// 一组本地路径逐个分类（文件 / 目录 / 不存在），顺序不变。要读文件属性（网络盘断开时会卡住），
+/// 只在后台调用（U79 S5）。
+pub(super) fn classify_local_paths(paths: &[PathBuf]) -> Vec<(PathBuf, DropKind)> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), classify_dropped_path(path)))
+        .collect()
+}
+
 /// 遍历一组本地路径 → 按文件 / 目录分类 → 排进同一个批次 → 汇总已排任务与第一条错误。
-/// 拖放和远端右键「上传」菜单共用这一份逻辑。
+/// 拖放和远端右键「上传」菜单共用这一份逻辑（测试用；界面上分类在后台做，见 `upload_local_paths`）。
+#[cfg(test)]
 pub(super) fn submit_local_uploads(
     engine: &TransferEngine,
     runtime: &tokio::runtime::Runtime,
     paths: &[PathBuf],
+    remote_dir: &str,
+    missing_prefix: SftpMsg,
+) -> BatchUploadOutcome {
+    submit_classified_uploads(
+        engine,
+        runtime,
+        &classify_local_paths(paths),
+        remote_dir,
+        missing_prefix,
+    )
+}
+
+/// 把已经分好类的本地路径按原顺序排进同一个批次，汇总已排任务与第一条错误（不碰磁盘）。
+pub(super) fn submit_classified_uploads(
+    engine: &TransferEngine,
+    runtime: &tokio::runtime::Runtime,
+    classified: &[(PathBuf, DropKind)],
     remote_dir: &str,
     missing_prefix: SftpMsg,
 ) -> BatchUploadOutcome {
@@ -220,9 +247,9 @@ pub(super) fn submit_local_uploads(
     let batch_id = batch.id();
     let mut started = Vec::new();
     let mut first_error = None;
-    for path in paths {
+    for (path, kind) in classified {
         let local = path.display().to_string();
-        let job = match classify_dropped_path(path) {
+        let job = match kind {
             DropKind::File => upload_job(&local, remote_dir, false),
             DropKind::Dir => upload_job(&local, remote_dir, true),
             DropKind::Missing => Err(format!("{}{local}", t(missing_prefix))),
@@ -527,17 +554,81 @@ impl SftpDemo {
             UploadSource::Drop => SftpMsg::TransferDropMissingPrefix,
             UploadSource::Menu => SftpMsg::TransferUploadMissingPrefix,
         };
-        let (started, first_error) = match (self.engine.as_ref().map(Arc::clone), runtime()) {
-            (Some(engine), Ok(rt)) => {
-                let outcome = submit_local_uploads(&engine, rt, paths, remote_dir, missing_prefix);
+        if self.engine.is_none() {
+            self.report_local_upload(
+                source,
+                0,
+                Some(t(SftpMsg::TransferEngineNotReady).to_owned()),
+                cx,
+            );
+            return;
+        }
+        // 分类要读文件属性（网络盘断开时会卡住窗口）：放到后台，做完再回界面提交（U79 S5）。
+        // 目标目录在这一刻定下，不跟着用户后来切换的目录走；记下引擎代号，等待期间断线 / 重连就不提交。
+        let generation = self.engine_gen.load(Ordering::SeqCst);
+        let owned = paths.to_vec();
+        let remote_dir = remote_dir.to_owned();
+        cx.spawn(async move |this, cx| {
+            let classified = cx
+                .background_executor()
+                .spawn(async move { classify_local_paths(&owned) })
+                .await;
+            // 视图已经关了：`update` 失败，什么也不提交。
+            let _ = this.update(cx, |this, cx| {
+                this.finish_local_uploads(
+                    &classified,
+                    &remote_dir,
+                    source,
+                    missing_prefix,
+                    generation,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// 后台分类完回到界面：连接还是分类前那一条才提交，否则丢掉这一批并提示。
+    fn finish_local_uploads(
+        &mut self,
+        classified: &[(PathBuf, DropKind)],
+        remote_dir: &str,
+        source: UploadSource,
+        missing_prefix: SftpMsg,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let same_connection =
+            self.engine_gen.load(Ordering::SeqCst) == generation && self.phase == Phase::Ready;
+        let engine = self.engine.as_ref().map(Arc::clone);
+        let (started, first_error) = match (same_connection, engine, runtime()) {
+            (true, Some(engine), Ok(rt)) => {
+                let outcome =
+                    submit_classified_uploads(&engine, rt, classified, remote_dir, missing_prefix);
                 let count = outcome.started.len();
                 self.transfers.extend(outcome.started);
                 self.sync_install_state();
                 (count, outcome.first_error)
             }
-            (None, _) => (0, Some(t(SftpMsg::TransferEngineNotReady).to_owned())),
-            (_, Err(err)) => (0, Some(err)),
+            (true, Some(_), Err(err)) => (0, Some(err)),
+            _ => {
+                self.warn(t(SftpMsg::TransferUploadDroppedDisconnected));
+                self.queue_open = true;
+                cx.notify();
+                return;
+            }
         };
+        self.report_local_upload(source, started, first_error, cx);
+    }
+
+    /// 一批本地上传提交完以后的状态栏文案（拖放和菜单不同）。
+    fn report_local_upload(
+        &mut self,
+        source: UploadSource,
+        started: usize,
+        first_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         match source {
             UploadSource::Menu => self.report_started(started, first_error, Direction::Upload),
             UploadSource::Drop => match (started, first_error) {

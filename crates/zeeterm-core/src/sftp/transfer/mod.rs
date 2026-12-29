@@ -1113,6 +1113,7 @@ impl TransferEngine {
                 let mut dirs: Vec<&String> = plan.dirs.iter().collect();
                 dirs.sort_by_key(|dir| dir.matches('/').count());
                 for dir in dirs {
+                    self.hold_if_paused(state).await?;
                     if state.is_cancelled() {
                         return Err(SftpError::Cancelled);
                     }
@@ -1123,6 +1124,7 @@ impl TransferEngine {
             }
             Direction::Download | Direction::LocalCopy => {
                 for dir in &plan.dirs {
+                    self.hold_if_paused(state).await?;
                     if state.is_cancelled() {
                         return Err(SftpError::Cancelled);
                     }
@@ -1133,6 +1135,28 @@ impl TransferEngine {
                 Ok(())
             }
         }
+    }
+
+    /// 建目录之前看一次暂停（U79 S5）：暂停了就报 `Paused` 并等，继续后回到原来的状态接着建；
+    /// 等的时候被取消返回 [`SftpError::Cancelled`]，不再建。空目录任务没有文件循环，以前暂停在这里不生效。
+    async fn hold_if_paused(&self, state: &Arc<JobState>) -> Result<(), SftpError> {
+        let before = self.state_of(state);
+        let outcome = state
+            .wait_while_paused(|| {
+                if self.state_of(state) != TransferState::Paused {
+                    self.set_state(state, TransferState::Paused);
+                    self.emit(state, true);
+                }
+            })
+            .await;
+        if outcome == file::ControlState::Cancelled {
+            return Err(SftpError::Cancelled);
+        }
+        if self.state_of(state) == TransferState::Paused {
+            self.set_state(state, before);
+            self.emit(state, true);
+        }
+        Ok(())
     }
 
     /// 跑 `work`，同时盯着取消：取消一到就丢掉它（停在它当前的 await 上，不再继续），
