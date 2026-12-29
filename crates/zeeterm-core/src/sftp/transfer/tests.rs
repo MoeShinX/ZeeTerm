@@ -5990,6 +5990,168 @@ async fn single_file_reports_carry_the_landed_path_and_retry_keeps_the_original_
     assert_eq!(r.landed_target, None);
 }
 
+/// U79 S4：排队时源文件变小（复现用例 `review_source_resize_while_queued`）、变大：
+/// 按开始传输时的实际大小计入总量和完成字节，并说明大小有变化。
+#[tokio::test]
+async fn a_source_resized_while_queued_is_counted_by_its_actual_size() {
+    for (before, after) in [
+        (b"1234567890".to_vec(), b"123".to_vec()),
+        (b"123".to_vec(), b"1234567890".to_vec()),
+    ] {
+        let root = temp_root("u79-s4-resize");
+        let path = root.join("item.bin");
+        std::fs::write(&path, &before).unwrap();
+        let mem = Arc::new(MemoryEndpoints::new("/remote"));
+        let (engine, mut events) = TransferEngine::new(
+            mem.clone(),
+            Arc::new(OverwriteAll),
+            TransferOptions {
+                concurrency: 1,
+                ..local_options()
+            },
+        );
+        let permit = engine.permits.clone().acquire_owned().await.unwrap();
+        let id = engine.submit(TransferJob {
+            direction: Direction::Upload,
+            source: path.display().to_string(),
+            target: "/remote/item.bin".into(),
+            peer: None,
+            recursive: false,
+        });
+        let planned = before.len() as u64;
+        wait_event_for(&mut events, id, &mut vec![], |r| {
+            r.total_files == 1 && r.total_bytes == planned
+        })
+        .await;
+        std::fs::write(&path, &after).unwrap();
+        drop(permit);
+        let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+        assert_eq!(r.state, TransferState::Done);
+        let actual = mem.remote_contents("/remote/item.bin");
+        assert_eq!(actual, after);
+        assert_eq!(
+            r.done_bytes,
+            actual.len() as u64,
+            "{before:?}→{after:?}: {r:?}"
+        );
+        assert_eq!(
+            r.total_bytes,
+            actual.len() as u64,
+            "{before:?}→{after:?}: {r:?}"
+        );
+        assert!(
+            r.notes.iter().any(|n| n.key() == "xfer.note_size_changed"),
+            "要说明开始传输时大小有变化：{:?}",
+            r.notes
+        );
+    }
+}
+
+/// U79 S4：目录里只有一个文件在排队时变了：只调这个文件，总量 = 完成。
+#[tokio::test]
+async fn only_the_resized_file_of_a_directory_changes_the_totals() {
+    let root = temp_root("u79-s4-dir");
+    std::fs::write(root.join("a.bin"), b"aaa").unwrap();
+    std::fs::write(root.join("b.bin"), b"bbbbb").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let (engine, mut events) = TransferEngine::new(
+        mem.clone(),
+        Arc::new(OverwriteAll),
+        TransferOptions {
+            concurrency: 1,
+            ..local_options()
+        },
+    );
+    let permit = engine.permits.clone().acquire_owned().await.unwrap();
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: root.display().to_string(),
+        target: "/remote/bundle".into(),
+        peer: None,
+        recursive: true,
+    });
+    wait_event_for(&mut events, id, &mut vec![], |r| {
+        r.total_files == 2 && r.total_bytes == 8
+    })
+    .await;
+    std::fs::write(root.join("b.bin"), b"bb").unwrap();
+    drop(permit);
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(mem.remote_contents("/remote/bundle/b.bin"), b"bb");
+    assert_eq!((r.done_bytes, r.total_bytes), (5, 5), "{r:?}");
+    let changed: Vec<_> = r
+        .notes
+        .iter()
+        .filter(|n| n.key() == "xfer.note_size_changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "只有 b.bin 变了：{:?}", r.notes);
+}
+
+/// U79 S4：服务器在传输时不给源大小：总量补上实际字节数，并说明没有核对。
+#[tokio::test]
+async fn an_unknown_source_size_counts_the_copied_bytes_and_says_it_was_not_verified() {
+    let content: Vec<u8> = (0..(4096 * 3 + 17)).map(|i| (i % 251) as u8).collect();
+    let endpoints = doubtful_endpoints(&content, true, None, false);
+    let r = run_remote_copy(Arc::clone(&endpoints)).await;
+    assert_eq!(r.state, TransferState::Done, "{r:?}");
+    assert_eq!(endpoints.inner.remote_contents("/remote/target"), content);
+    assert_eq!(r.done_bytes, content.len() as u64, "{r:?}");
+    assert_eq!(r.total_bytes, content.len() as u64, "{r:?}");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.key() == "xfer.note_size_unverified"),
+        "要说明服务器没有提供源文件大小、未核对：{:?}",
+        r.notes
+    );
+}
+
+/// U79 S4：暂停后源文件变了再继续（续传对不上从头传）：按新大小计，不重复加减。
+#[tokio::test]
+async fn a_source_changed_during_a_pause_is_counted_once_by_its_new_size() {
+    let root = temp_root("u79-s4-resume");
+    let src = root.join("big.bin");
+    std::fs::write(&src, vec![0x11u8; 512 * 1024]).unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let (engine, mut events) = TransferEngine::new(
+        mem.clone(),
+        Arc::new(OverwriteAll),
+        TransferOptions {
+            chunk_len: Some(1024),
+            in_flight: 1,
+            ..local_options()
+        },
+    );
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: src.display().to_string(),
+        target: "/remote/big.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while mem.remote_partial_len("/remote/big.bin") < 4096 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("应写出一部分");
+    assert!(engine.pause(id));
+    wait_event_for(&mut events, id, &mut vec![], |r| {
+        r.state == TransferState::Paused
+    })
+    .await;
+    let new_content = vec![0x22u8; 200 * 1024];
+    std::fs::write(&src, &new_content).unwrap();
+    assert!(engine.resume(id));
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(10)).await;
+    assert_eq!(r.state, TransferState::Done, "{r:?}");
+    assert_eq!(mem.remote_contents("/remote/big.bin"), new_content);
+    assert_eq!(r.done_bytes, new_content.len() as u64, "{r:?}");
+    assert_eq!(r.total_bytes, new_content.len() as u64, "{r:?}");
+}
+
 /// U78 返工 R3：有临时文件记录、取消时通道卡住，`reap_all_parts` 只能跑一遍、共享通道只能重置一次，
 /// 且 `Cancelled` 必须在清理结束后才报给界面。
 #[tokio::test]

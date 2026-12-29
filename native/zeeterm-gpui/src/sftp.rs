@@ -1985,6 +1985,8 @@ struct TransferRow {
     notes: Vec<String>,
     /// 本任务说明里命中跳过类 `Reason::key()` 的条数（用于识别「有跳过内容的 Done」）。
     skipped_notes: usize,
+    /// 传输时服务器没给源大小、没法核对（说明里有 `XFER_NOTE_SIZE_UNVERIFIED`）。
+    size_unverified: bool,
     /// 已点击取消、正在等引擎报终态：期间禁用暂停 / 继续 / 取消按钮，重试后恢复。
     cancelling: bool,
     started: Instant,
@@ -2022,6 +2024,7 @@ impl TransferRow {
             landed: None,
             notes: Vec::new(),
             skipped_notes: 0,
+            size_unverified: false,
             cancelling: false,
             started: Instant::now(),
             finished: None,
@@ -2046,6 +2049,7 @@ impl TransferRow {
             .map(crate::error_text::reason_text)
             .collect();
         self.skipped_notes = queue::count_skipped_notes(&report.notes);
+        self.size_unverified = queue::has_unverified_size(&report.notes);
         if report.state.is_terminal() {
             self.cancelling = false;
             self.finished.get_or_insert_with(Instant::now);
@@ -2071,6 +2075,7 @@ impl TransferRow {
             speed_bps: self.speed_bps,
             finished: self.finished,
             skipped_notes: self.skipped_notes,
+            size_unverified: self.size_unverified,
         }
     }
 

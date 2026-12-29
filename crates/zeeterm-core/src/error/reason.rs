@@ -609,6 +609,8 @@ pub mod keys {
         XFER_NOTE_SKIP_EXISTING = "xfer.note_skip_existing";
         XFER_NOTE_CANNOT_RESUME = "xfer.note_cannot_resume";
         XFER_NOTE_RENAMED_TO = "xfer.note_renamed_to";
+        XFER_NOTE_SIZE_CHANGED = "xfer.note_size_changed";
+        XFER_NOTE_SIZE_UNVERIFIED = "xfer.note_size_unverified";
         XFER_TREE_TOO_DEEP = "xfer.tree_too_deep";
         SFTP_DIR_TOO_MANY_ENTRIES = "sftp.dir_too_many_entries";
         SFTP_DIR_PAGING_RUNAWAY = "sftp.dir_paging_runaway";
