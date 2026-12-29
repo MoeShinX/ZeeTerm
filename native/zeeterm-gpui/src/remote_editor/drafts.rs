@@ -523,12 +523,30 @@ pub(super) enum DraftJob {
     Flush(Sender<FlushReport>),
 }
 
-/// 写线程按文件和修订号回报的真实结果（U79 D3）。
+/// 一份草稿除时间以外的内容标识：修订号、远端版本与服务器身份（U79 F1）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DraftStamp {
+    pub(super) revision: u64,
+    pub(super) base_version: u64,
+    pub(super) server: Option<ServerIdentity>,
+}
+
+impl EditDraft {
+    pub(super) fn stamp(&self) -> DraftStamp {
+        DraftStamp {
+            revision: self.revision,
+            base_version: self.base_version,
+            server: self.server.clone(),
+        }
+    }
+}
+
+/// 写线程按文件和完整内容标识回报的真实结果（U79 D3 / F1）。
 #[derive(Debug)]
 pub(super) enum DraftOutcome {
     Saved {
         path: PathBuf,
-        revision: u64,
+        stamp: DraftStamp,
         result: Result<(), String>,
     },
     /// 旧草稿加密另存的结果（成功是另存文件的路径）。
@@ -717,17 +735,19 @@ pub(super) fn run_draft_writer_with(
                     let _ = report.send(DraftOutcome::Preserved { result });
                 }
                 DraftJob::Save(path, draft) => {
+                    let stamp = draft.stamp();
                     let result =
                         write_draft_with(cipher, &path, &draft).map_err(|err| err.to_string());
-                    finish_save(&report, &mut failed, path, draft.revision, result);
+                    finish_save(&report, &mut failed, path, stamp, result);
                 }
                 DraftJob::SaveAfterPreserve(path, draft) => {
+                    let stamp = draft.stamp();
                     let result = if preserved_ok.get(&path) == Some(&true) {
                         write_draft_with(cipher, &path, &draft).map_err(|err| err.to_string())
                     } else {
                         Err(crate::i18n::t(DraftsMsg::KeepFailedNotOverwritten).to_owned())
                     };
-                    finish_save(&report, &mut failed, path, draft.revision, result);
+                    finish_save(&report, &mut failed, path, stamp, result);
                 }
                 // 用任务里带的路径删，和入队时界面算的是同一个文件。
                 DraftJob::Delete(path) => {
@@ -753,7 +773,7 @@ fn finish_save(
     report: &Sender<DraftOutcome>,
     failed: &mut HashMap<PathBuf, String>,
     path: PathBuf,
-    revision: u64,
+    stamp: DraftStamp,
     result: Result<(), String>,
 ) {
     match &result {
@@ -767,7 +787,7 @@ fn finish_save(
     }
     let _ = report.send(DraftOutcome::Saved {
         path,
-        revision,
+        stamp,
         result,
     });
 }
