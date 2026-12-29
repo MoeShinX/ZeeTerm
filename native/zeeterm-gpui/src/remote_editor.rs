@@ -61,9 +61,9 @@ use crate::install_state::{Registration, WorkKind};
 use crate::ssh_backend::runtime;
 use contract::{MAX_BYTES, Opened, RemoteVersion};
 use drafts::{
-    DraftJob, DraftNotice, DraftOutcome, DraftWriter, EditDraft, draft_age_label, draft_file_in,
-    draft_notice, export_recovered, legacy_draft_file_in, list_kept, now_unix, read_draft,
-    read_kept, read_legacy_draft, set_aside_locked,
+    DraftJob, DraftNotice, DraftOutcome, DraftStamp, DraftWriter, EditDraft, draft_age_label,
+    draft_file_in, draft_notice, export_recovered, legacy_draft_file_in, list_kept, now_unix,
+    read_draft, read_kept, read_legacy_draft, set_aside_locked,
 };
 pub(crate) use drafts::{FlushReport, FlushResult, wait_flush};
 use identity::{IdentityCheck, ServerIdentity};
@@ -653,10 +653,10 @@ pub struct RemoteEditor {
     kept_queue: Vec<PathBuf>,
     /// 旧草稿的加密另存已经交给写线程、还没回报。
     preserving: bool,
-    /// 写线程确认写成的最新草稿修订号：修订号没变就不再写。
-    last_saved_rev: Option<u64>,
-    /// 已经交给写线程、还没回报的草稿修订号。
-    inflight_rev: Option<u64>,
+    /// 写线程确认写成的最新草稿标识（修订号 + 远端版本 + 服务器身份）：全一致才跳过重盘（U79 F1）。
+    last_saved_draft: Option<DraftStamp>,
+    /// 已经交给写线程、还没回报的草稿标识。
+    inflight_draft: Option<DraftStamp>,
     /// 主草稿文件已经删过（没改动的文件只发一次删除）。
     draft_absent: bool,
     /// 用户刚丢弃的文本：内容没再变之前不再自动写回同一份草稿。
@@ -825,8 +825,8 @@ impl RemoteEditor {
             draft_source: None,
             kept_queue: Vec::new(),
             preserving: false,
-            last_saved_rev: None,
-            inflight_rev: None,
+            last_saved_draft: None,
+            inflight_draft: None,
             draft_absent: false,
             discarded_text: None,
             discarded_revision: None,
@@ -1260,12 +1260,9 @@ impl RemoteEditor {
                 self.draft_source = None;
                 self.draft_preserved = false;
                 self.preserving = false;
-                if self.last_saved_rev.is_some_and(|rev| rev <= saved_revision) {
-                    self.last_saved_rev = None;
-                }
-                if self.inflight_rev.is_some_and(|rev| rev <= saved_revision) {
-                    self.inflight_rev = None;
-                }
+                // 远端版本已经更新：先前按旧版本写下的草稿（含保存期间打字生成的）不再视为最新版本已落盘。
+                self.last_saved_draft = None;
+                self.inflight_draft = None;
                 if self.revision <= saved_revision {
                     self.draft_absent = true;
                 }
@@ -1377,8 +1374,8 @@ impl RemoteEditor {
                 self.draft_source = None;
                 self.draft_preserved = false;
                 self.preserving = false;
-                self.last_saved_rev = None;
-                self.inflight_rev = None;
+                self.last_saved_draft = None;
+                self.inflight_draft = None;
                 self.draft_absent = true;
                 self.external_changed = false;
                 self.discarded_text = None;
@@ -1416,8 +1413,8 @@ impl RemoteEditor {
                 self.kept_queue.clear();
                 self.draft_preserved = false;
                 self.preserving = false;
-                self.last_saved_rev = None;
-                self.inflight_rev = None;
+                self.last_saved_draft = None;
+                self.inflight_draft = None;
                 self.draft_absent = true;
                 self.discarded_text = None;
                 self.discarded_revision = None;
@@ -1511,8 +1508,8 @@ impl RemoteEditor {
         self.draft_source = None;
         self.draft_preserved = false;
         self.preserving = false;
-        self.last_saved_rev = None;
-        self.inflight_rev = None;
+        self.last_saved_draft = None;
+        self.inflight_draft = None;
         self.draft_absent = !has_main_draft;
         // 加密保留的旧草稿：主草稿处理掉之后（或没有主草稿时）依次在提示条里给出（U79 D3）。
         self.kept_queue = list_kept(&self.draft_path);
@@ -1841,7 +1838,15 @@ impl RemoteEditor {
             )
     }
 
-    /// 取走写线程回报的草稿写入 / 旧草稿加密另存结果（U79 D3）。
+    fn current_draft_stamp(&self, version: RemoteVersion) -> DraftStamp {
+        DraftStamp {
+            revision: self.revision,
+            base_version: version.0,
+            server: self.server.clone(),
+        }
+    }
+
+    /// 取走写线程回报的草稿写入 / 旧草稿加密另存结果（U79 D3 / F1）。
     fn apply_draft_outcomes(&mut self, cx: &mut Context<Self>) -> bool {
         let outcomes = self.drafts.take_outcomes();
         if outcomes.is_empty() {
@@ -1869,19 +1874,30 @@ impl RemoteEditor {
                 }
                 DraftOutcome::Saved {
                     path,
-                    revision,
+                    stamp,
                     result,
                 } => {
                     if path != self.draft_path {
                         continue;
                     }
-                    if self.inflight_rev == Some(revision) {
-                        self.inflight_rev = None;
+                    if self.inflight_draft.as_ref() == Some(&stamp) {
+                        self.inflight_draft = None;
                     }
                     match result {
                         Ok(()) => {
-                            if self.last_saved_rev.is_none_or(|prev| revision >= prev) {
-                                self.last_saved_rev = Some(revision);
+                            // 旧远端版本 / 旧服务器身份的晚到成功回报，不能当成当前版本已经写好（U79 F1）。
+                            let matches_context = self
+                                .version
+                                .is_some_and(|version| version.0 == stamp.base_version)
+                                && self.server == stamp.server;
+                            if matches_context
+                                && self.last_saved_draft.as_ref().is_none_or(|prev| {
+                                    prev.base_version != stamp.base_version
+                                        || prev.server != stamp.server
+                                        || stamp.revision >= prev.revision
+                                })
+                            {
+                                self.last_saved_draft = Some(stamp);
                             }
                             self.draft_absent = false;
                         }
@@ -1941,8 +1957,8 @@ impl RemoteEditor {
         // 没改动：只删一次草稿，之后闲着不再复制全文、不再反复发删除。
         if !self.has_unsaved(cx) {
             self.discarded_text = None;
-            self.last_saved_rev = None;
-            self.inflight_rev = None;
+            self.last_saved_draft = None;
+            self.inflight_draft = None;
             let guards_same_file = self.draft_source.is_none()
                 && matches!(
                     self.draft,
@@ -1954,11 +1970,12 @@ impl RemoteEditor {
             }
             return;
         }
-        // 这份修订号已经写成了（或正在写）：不用复制全文，也不用再写一次。
-        if self.last_saved_rev == Some(self.revision) && !self.needs_preserve() {
+        // 修订号、远端版本与服务器身份全没变、且已经写成（或正在写）：不用复制全文，也不再写一次。
+        let stamp = self.current_draft_stamp(version);
+        if self.last_saved_draft.as_ref() == Some(&stamp) && !self.needs_preserve() {
             return;
         }
-        if !force && self.inflight_rev == Some(self.revision) {
+        if !force && self.inflight_draft.as_ref() == Some(&stamp) {
             return;
         }
         // 提示条里那份旧草稿还占着主草稿文件：必须先加密另存成功，才能允许新草稿覆盖原文件。
@@ -2003,7 +2020,7 @@ impl RemoteEditor {
             revision: self.revision,
             server: self.server.clone(),
         };
-        self.inflight_rev = Some(self.revision);
+        self.inflight_draft = Some(stamp);
         self.draft_absent = false;
         if self.needs_preserve() {
             if !self.preserving
@@ -2127,8 +2144,8 @@ impl RemoteEditor {
         } else {
             self.drafts.send(DraftJob::Delete(self.draft_path.clone()));
             self.draft_absent = true;
-            self.last_saved_rev = None;
-            self.inflight_rev = None;
+            self.last_saved_draft = None;
+            self.inflight_draft = None;
             self.draft_preserved = false;
             self.discarded_text = Some(self.editor.read(cx).value().to_string());
         }
@@ -2143,8 +2160,8 @@ impl RemoteEditor {
     pub(crate) fn discard_unsaved_state(&mut self) {
         self.drafts.send(DraftJob::Delete(self.draft_path.clone()));
         self.draft_absent = true;
-        self.last_saved_rev = None;
-        self.inflight_rev = None;
+        self.last_saved_draft = None;
+        self.inflight_draft = None;
         self.dirty_cache = Some((self.revision, false));
         self.discarded_revision = Some(self.revision);
     }
@@ -3682,7 +3699,12 @@ mod tests {
                 let _ = editor.drafts.flush(Duration::from_secs(3));
                 editor.poll_events(window, cx);
                 assert_eq!(seals.load(Ordering::SeqCst), 2);
-                assert_ne!(editor.last_saved_rev, Some(editor.revision));
+                assert!(
+                    editor
+                        .last_saved_draft
+                        .as_ref()
+                        .is_none_or(|stamp| stamp.revision != editor.revision)
+                );
 
                 fail.store(false, Ordering::SeqCst);
                 for _ in 0..10 {
@@ -3694,5 +3716,100 @@ mod tests {
                 editor.shutdown();
             })
             .expect("更新窗口");
+    }
+
+    /// U79 F1：保存期间打字生成的草稿，保存成功后必须按新远端版本重写；
+    /// 即使旧版本的写入回报晚于保存完成才到，也不能挡住重写；重写完成后静置仍只写一次。
+    #[::gpui::test]
+    fn draft_written_during_a_save_is_rebased_after_it(cx: &mut ::gpui::TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use super::drafts::{Dpapi, DraftCipher, DraftWriter, read_draft};
+        use crate::settings_store::AppSettings;
+        use crate::test_sftp_server::TempRoot;
+
+        struct CountCipher(Arc<AtomicUsize>);
+        impl DraftCipher for CountCipher {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Dpapi.seal(plain)
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+                Dpapi.open(sealed)
+            }
+        }
+
+        const HOST: i64 = 999_079;
+        let root = TempRoot::new("u79-f1-root");
+        root.write("note.txt", b"v1");
+        let known_hosts = TempRoot::new("u79-f1-kh");
+        let drafts = TempRoot::new("u79-f1-drafts");
+        let main_draft = draft_file_in(drafts.path(), HOST, "/note.txt");
+        let seals = Arc::new(AtomicUsize::new(0));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppSettings::init_for_test(cx);
+        });
+        let (window, _conn) = open_note_editor(cx, &root, &known_hosts, drafts.path(), HOST);
+        let before = window
+            .update(cx, |editor, window, cx| {
+                editor.drafts = DraftWriter::spawn_with(Arc::new(CountCipher(seals.clone())));
+                editor.set_text("saved-text-longer".to_owned(), window, cx);
+                editor.save(cx);
+                assert!(editor.active_save.is_some(), "{}", editor.status);
+                editor.set_text("typed-while-saving".to_owned(), window, cx);
+                // 故意不 poll_events，让旧版本的写入回报晚于保存完成才被消费。
+                editor.autosave_draft(false, cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                editor.version.unwrap().0
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let saving = window
+                .update(cx, |editor, window, cx| {
+                    editor.poll_events(window, cx);
+                    editor.active_save.is_some()
+                })
+                .unwrap();
+            if !saving {
+                break;
+            }
+            assert!(Instant::now() < deadline, "save timeout");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 保存完成后跑多拍自动保存：按新版本重写一次后静置不再重复写。
+        for _ in 0..10 {
+            window
+                .update(cx, |editor, window, cx| {
+                    editor.autosave_draft(false, cx);
+                    let _ = editor.drafts.flush(Duration::from_secs(3));
+                    editor.poll_events(window, cx);
+                })
+                .unwrap();
+        }
+        let after = window
+            .update(cx, |e, _, _| {
+                let v = (e.version.unwrap().0, e.status.clone());
+                e.shutdown();
+                v
+            })
+            .unwrap();
+        assert_ne!(before, after.0, "save must change version: {}", after.1);
+        let draft = read_draft(&main_draft, HOST, "/note.txt")
+            .expect("draft")
+            .expect("some draft");
+        assert_eq!(draft.text, "typed-while-saving");
+        assert_eq!(
+            draft.base_version, after.0,
+            "草稿版本应更新为保存后的新版本（旧版本 {before}）"
+        );
+        assert_eq!(
+            seals.load(Ordering::SeqCst),
+            2,
+            "保存前写 1 次 + 保存后按新版本重写 1 次，之后静置不再写"
+        );
     }
 }
