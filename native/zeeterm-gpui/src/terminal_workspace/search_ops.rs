@@ -5,11 +5,16 @@
 //! 什么时候重搜、当前命中选哪个、怎么滚过去、哪些格子要画高亮。
 //! 两项都只在右键菜单里，不配快捷键（`Ctrl+Shift+F` 是文件面板，`Ctrl+Shift+K` 在串口里是 Break）。
 
+use std::time::{Duration, Instant};
+
 use super::*;
 use crate::app_theme::Tokens;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use zeeterm_terminal::{MAX_SEARCH_MATCHES, SearchMatch};
+use zeeterm_terminal::{CompiledSearch, MAX_SEARCH_MATCHES, SearchMatch};
+
+/// 有持续新输出时，完整回滚重搜的最小间隔；输出停下后一定补一次。
+const FULL_SEARCH_THROTTLE: Duration = Duration::from_millis(300);
 
 /// 所有命中的底色 / 文字色。固定色而不跟终端配色走：高亮要在任何配色下都比正文醒目。
 const MATCH_BG: u32 = 0xF2CC60;
@@ -25,11 +30,29 @@ pub(super) struct SearchState {
     pub(super) pane_id: PaneId,
     pub(super) case_sensitive: bool,
     pub(super) query: String,
-    /// 命中，按位置从旧到新排。
+    /// 同一个搜索词和大小写开关复用一份编译好的正则，不反复编译。
+    compiled: Option<CompiledSearch>,
+    /// 命中，按位置从旧到新排（超过上限时保留最新的 `MAX_SEARCH_MATCHES` 条）。
     pub(super) matches: Vec<SearchMatch>,
+    /// 结果是否因超过上限而被截断（只保留了最近的 10000 条）。
+    pub(super) capped: bool,
     pub(super) current: Option<usize>,
+    /// 当前选中命中的稳定锚点 `(绝对行号, 起始列)`：新输出把更早的行顶走后仍能找回原条目。
+    current_anchor: Option<(u64, usize)>,
     /// 上次搜索时终端的文字修订号：变了说明有新输出，该重搜（滚动不算）。
     content_rev: u64,
+    /// 上次执行完整回滚搜索的时间。
+    last_full_search: Option<Instant>,
+    /// 节流窗口内仅刷新了可见区高亮，等待 300ms 窗口结束后补一次完整回滚搜索。
+    full_search_pending: bool,
+    /// 节流窗口内最新的可见区命中，保证屏幕高亮与内容完全对齐不错位。
+    visible_override: Option<Vec<SearchMatch>>,
+    #[cfg(test)]
+    compile_count: usize,
+    #[cfg(test)]
+    full_search_count: usize,
+    #[cfg(test)]
+    visible_search_count: usize,
 }
 
 impl SearchState {
@@ -38,27 +61,97 @@ impl SearchState {
             pane_id,
             case_sensitive: false,
             query: String::new(),
+            compiled: None,
             matches: Vec::new(),
+            capped: false,
             current: None,
+            current_anchor: None,
             content_rev: 0,
+            last_full_search: None,
+            full_search_pending: false,
+            visible_override: None,
+            #[cfg(test)]
+            compile_count: 0,
+            #[cfg(test)]
+            full_search_count: 0,
+            #[cfg(test)]
+            visible_search_count: 0,
         }
     }
 
-    /// 重新搜一遍。`jump` 为真（查询或大小写开关变了）要重新选当前命中并滚到可见；
-    /// 为假（只是终端有了新输出）保持原来的序号不动，也不滚屏——正在看别处的人不该被拽走。
+    fn ensure_compiled(&mut self) -> Option<&mut CompiledSearch> {
+        if self.query.is_empty() {
+            self.compiled = None;
+            return None;
+        }
+        let needs_compile = self
+            .compiled
+            .as_ref()
+            .is_none_or(|c| !c.matches_params(&self.query, self.case_sensitive));
+        if needs_compile {
+            self.compiled = CompiledSearch::new(&self.query, self.case_sensitive);
+            #[cfg(test)]
+            {
+                self.compile_count += 1;
+            }
+        }
+        self.compiled.as_mut()
+    }
+
+    fn sync_anchor(&mut self, pane: &Pane) {
+        self.current_anchor = self
+            .current
+            .and_then(|at| self.matches.get(at))
+            .map(|found| (pane.pump().abs_line_for(found.start.0), found.start.1));
+    }
+
+    /// 立即执行完整回滚搜索。`jump` 为真（查询或大小写开关变了）要重新选当前命中并滚到可见；
+    /// 为假（只是终端有了新输出）尽量跟住原来选中的那条内容，不滚屏。
     pub(super) fn run(&mut self, pane: &mut Pane, jump: bool) {
+        self.run_at(pane, jump, Instant::now());
+    }
+
+    pub(super) fn run_at(&mut self, pane: &mut Pane, jump: bool, now: Instant) {
         let previous = self
             .current
             .and_then(|at| self.matches.get(at))
             .map(|found| found.start);
+        let prev_anchor = self.current_anchor;
         self.content_rev = pane.pump().content_revision();
-        self.matches = pane.pump().search(&self.query, self.case_sensitive);
+        self.visible_override = None;
+        self.full_search_pending = false;
+        self.last_full_search = Some(now);
+
+        let (matches, capped) = match self.ensure_compiled() {
+            Some(compiled) => {
+                let res = pane.pump().search_with(compiled);
+                #[cfg(test)]
+                {
+                    self.full_search_count += 1;
+                }
+                res
+            }
+            None => (Vec::new(), false),
+        };
+        self.matches = matches;
+        self.capped = capped;
         if self.matches.is_empty() {
             self.current = None;
+            self.current_anchor = None;
             return;
         }
         if !jump {
-            self.current = Some(self.current.unwrap_or(0).min(self.matches.len() - 1));
+            let pick = match prev_anchor {
+                Some(anchor) => {
+                    let idx = self.matches.partition_point(|found| {
+                        (pane.pump().abs_line_for(found.start.0), found.start.1) < anchor
+                    });
+                    idx.min(self.matches.len() - 1)
+                }
+                None => self.current.unwrap_or(0).min(self.matches.len() - 1),
+            };
+            self.current = Some(pick);
+            self.sync_anchor(pane);
             return;
         }
         let pick = match previous {
@@ -80,7 +173,40 @@ impl SearchState {
             }
         };
         self.current = Some(pick);
+        self.sync_anchor(pane);
         self.reveal(pane);
+    }
+
+    /// 节拍调用：有新输出时立即搜可见区保证高亮不错位，整个回滚最多每 300ms 搜一次，输出停下后补齐。
+    pub(super) fn tick_at(&mut self, pane: &mut Pane, now: Instant) -> bool {
+        let rev_changed = !self.content_rev_matches(pane);
+        if !rev_changed && !self.full_search_pending {
+            return false;
+        }
+        let due = self
+            .last_full_search
+            .is_none_or(|last| now.duration_since(last) >= FULL_SEARCH_THROTTLE);
+        if due {
+            self.run_at(pane, false, now);
+            return true;
+        }
+        if !rev_changed {
+            return false;
+        }
+        self.content_rev = pane.pump().content_revision();
+        self.visible_override = match self.ensure_compiled() {
+            Some(compiled) => {
+                let res = Some(pane.pump().search_visible_with(compiled));
+                #[cfg(test)]
+                {
+                    self.visible_search_count += 1;
+                }
+                res
+            }
+            None => None,
+        };
+        self.full_search_pending = true;
+        true
     }
 
     /// 终端的文字自上次搜索以来没变（没有新输出）。
@@ -90,6 +216,9 @@ impl SearchState {
 
     /// 上一个 / 下一个，首尾相接。
     pub(super) fn step(&mut self, pane: &mut Pane, forward: bool) {
+        if self.full_search_pending {
+            self.run_at(pane, false, Instant::now());
+        }
         let count = self.matches.len();
         if count == 0 {
             return;
@@ -100,6 +229,7 @@ impl SearchState {
         } else {
             (at + count - 1) % count
         });
+        self.sync_anchor(pane);
         self.reveal(pane);
     }
 
@@ -112,11 +242,16 @@ impl SearchState {
         pane.refresh();
     }
 
+    /// 结果是否因超过上限而被截断。
+    pub(super) fn is_capped(&self) -> bool {
+        self.capped || self.matches.len() >= MAX_SEARCH_MATCHES
+    }
+
     /// 搜索条上的计数，如 `3/17`；封顶时是 `3/10000+`；没有命中是 `0/0`。
     pub(super) fn count_label(&self) -> String {
         let total = self.matches.len();
         let at = self.current.map_or(0, |at| at + 1);
-        let more = if total >= MAX_SEARCH_MATCHES { "+" } else { "" };
+        let more = if self.is_capped() { "+" } else { "" };
         format!("{at}/{total}{more}")
     }
 
@@ -126,17 +261,30 @@ impl SearchState {
         let rows = snapshot.size.rows;
         let last_col = snapshot.size.cols.saturating_sub(1);
         let offset = snapshot.display_offset as i32;
+        let list = self.visible_override.as_deref().unwrap_or(&self.matches);
+        let using_visible = self.visible_override.is_some();
         (0..rows)
             .map(|row| {
                 let line = row as i32 - offset;
-                let after = self.matches.partition_point(|found| found.start.0 <= line);
+                let after = list.partition_point(|found| found.start.0 <= line);
                 let mut spans = Vec::new();
                 for at in (0..after).rev() {
-                    let found = &self.matches[at];
+                    let found = &list[at];
                     if found.end.0 < line {
                         break;
                     }
-                    let (fg, bg) = if self.current == Some(at) {
+                    let is_current = if using_visible {
+                        let start_delta = found.start.0 - (-offset);
+                        let start_abs = if start_delta >= 0 {
+                            snapshot.top_abs_line.saturating_add(start_delta as u64)
+                        } else {
+                            snapshot.top_abs_line.saturating_sub((-start_delta) as u64)
+                        };
+                        self.current_anchor == Some((start_abs, found.start.1))
+                    } else {
+                        self.current == Some(at)
+                    };
+                    let (fg, bg) = if is_current {
                         (CURRENT_FG, CURRENT_BG)
                     } else {
                         (MATCH_FG, MATCH_BG)
@@ -172,6 +320,7 @@ enum SearchMsg {
     Next,
     CaseSensitive,
     Close,
+    CappedHint,
 }
 
 impl Msg for SearchMsg {
@@ -182,6 +331,7 @@ impl Msg for SearchMsg {
             Self::Next => "下一个（Enter）",
             Self::CaseSensitive => "区分大小写",
             Self::Close => "关闭（Esc）",
+            Self::CappedHint => "只显示最近的 10000 条",
         }
     }
 
@@ -192,6 +342,7 @@ impl Msg for SearchMsg {
             Self::Next => "Next (Enter)",
             Self::CaseSensitive => "Match case",
             Self::Close => "Close (Esc)",
+            Self::CappedHint => "Showing the latest 10,000 matches",
         }
     }
 }
@@ -277,8 +428,8 @@ impl TerminalWorkspace {
         }
     }
 
-    /// 每个节拍调一次：搜索的窗格不在当前标签里了就收起搜索条；终端有了新输出就重搜
-    /// （高亮跟着内容走，不错位）。返回要不要重画。
+    /// 每个节拍调一次：搜索的窗格不在当前标签里了就收起搜索条；终端有了新输出时立即更新可见区高亮、
+    /// 整个回滚最多每 300ms 搜一次，输出停下后补一次完整搜索。返回要不要重画。
     pub(super) fn tick_search(&mut self) -> bool {
         if self.search.is_none() {
             return false;
@@ -288,13 +439,7 @@ impl TerminalWorkspace {
                 self.search = None;
                 true
             }
-            Some((state, pane)) => {
-                if state.content_rev_matches(pane) {
-                    return false;
-                }
-                state.run(pane, false);
-                true
-            }
+            Some((state, pane)) => state.tick_at(pane, Instant::now()),
         }
     }
 
@@ -326,19 +471,87 @@ impl TerminalWorkspace {
         let entity = cx.entity();
         let case_on = state.case_sensitive;
         let no_match = !state.query.is_empty() && state.matches.is_empty();
+        let capped = state.is_capped();
         let count = state.count_label();
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new(id).ghost().compact().icon(icon).tooltip(tip)
         };
+        let row = h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(
+                Input::new(&self.search_input)
+                    .small()
+                    .flex_1()
+                    .min_w_0()
+                    .prefix(Icon::new(IconName::Search)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(::gpui::px(52.0))
+                    .text_xs_ui()
+                    .text_color(if no_match {
+                        tokens.danger
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child(count),
+            )
+            .child({
+                let entity = entity.clone();
+                button(
+                    "terminal-search-case",
+                    IconName::CaseSensitive,
+                    t(SearchMsg::CaseSensitive),
+                )
+                .selected(case_on)
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.toggle_search_case(cx));
+                })
+            })
+            .child({
+                let entity = entity.clone();
+                button(
+                    "terminal-search-prev",
+                    IconName::ChevronUp,
+                    t(SearchMsg::Previous),
+                )
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.search_step(false, cx));
+                })
+            })
+            .child({
+                let entity = entity.clone();
+                button(
+                    "terminal-search-next",
+                    IconName::ChevronDown,
+                    t(SearchMsg::Next),
+                )
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.search_step(true, cx));
+                })
+            })
+            .child({
+                let entity = entity.clone();
+                button(
+                    "terminal-search-close",
+                    IconName::Close,
+                    t(SearchMsg::Close),
+                )
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| this.close_search(window, cx));
+                })
+            });
         Some(
-            h_flex()
+            v_flex()
                 .id("terminal-search")
                 .absolute()
                 .top(::gpui::px(6.0))
                 .right(::gpui::px(14.0))
                 .w(::gpui::px(380.0))
-                .gap_1()
-                .items_center()
+                .gap_0p5()
                 .px_1p5()
                 .py_1()
                 .rounded(::gpui::px(crate::app_theme::CONTROL_RADIUS))
@@ -359,69 +572,15 @@ impl TerminalWorkspace {
                         cx.stop_propagation();
                     }
                 }))
-                .child(
-                    Input::new(&self.search_input)
-                        .small()
-                        .flex_1()
-                        .min_w_0()
-                        .prefix(Icon::new(IconName::Search)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(::gpui::px(52.0))
-                        .text_xs_ui()
-                        .text_color(if no_match {
-                            tokens.danger
-                        } else {
-                            tokens.text_muted
-                        })
-                        .child(count),
-                )
-                .child({
-                    let entity = entity.clone();
-                    button(
-                        "terminal-search-case",
-                        IconName::CaseSensitive,
-                        t(SearchMsg::CaseSensitive),
+                .child(row)
+                .when(capped, |bar| {
+                    bar.child(
+                        div()
+                            .pl_1()
+                            .text_xs_ui()
+                            .text_color(tokens.text_muted)
+                            .child(t(SearchMsg::CappedHint)),
                     )
-                    .selected(case_on)
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.toggle_search_case(cx));
-                    })
-                })
-                .child({
-                    let entity = entity.clone();
-                    button(
-                        "terminal-search-prev",
-                        IconName::ChevronUp,
-                        t(SearchMsg::Previous),
-                    )
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.search_step(false, cx));
-                    })
-                })
-                .child({
-                    let entity = entity.clone();
-                    button(
-                        "terminal-search-next",
-                        IconName::ChevronDown,
-                        t(SearchMsg::Next),
-                    )
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.search_step(true, cx));
-                    })
-                })
-                .child({
-                    let entity = entity.clone();
-                    button(
-                        "terminal-search-close",
-                        IconName::Close,
-                        t(SearchMsg::Close),
-                    )
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |this, cx| this.close_search(window, cx));
-                    })
                 })
                 .into_any_element(),
         )
@@ -645,5 +804,95 @@ mod tests {
         ];
         state.current = Some(2);
         assert_eq!(state.count_label(), "3/10000+");
+    }
+
+    #[test]
+    fn continuous_output_keeps_current_match_anchored_to_its_original_content() {
+        // 超过 10000 条命中时，新输出会把最旧的命中顶出窗口，当前选中的那条必须跟着原内容走。
+        let mut pane = Pane::new(SIZE, 20_000, 1);
+        for i in 0..10_050 {
+            pane.pump_mut()
+                .on_data(1, format!("hit {i}\r\n").as_bytes());
+        }
+        pane.refresh();
+        let mut state = searcher(&pane, "hit");
+        state.run(&mut pane, true);
+        // 往回翻 5 条，停在某一条固定内容上。
+        for _ in 0..5 {
+            state.step(&mut pane, false);
+        }
+        let target_line = state.matches[state.current.unwrap()].start.0;
+        pane.pump_mut().scroll_to_line(target_line);
+        pane.refresh();
+        let row_idx = (target_line + pane.snapshot.display_offset as i32) as usize;
+        let expected_text = pane.snapshot.rows[row_idx].text.clone();
+        assert!(
+            expected_text.starts_with("hit 100"),
+            "选中的应是最新区域里的命中，实际 = {expected_text:?}"
+        );
+
+        // 再持续输出 20 行新内容：前面 20 条旧命中会掉出 10000 条窗口。
+        for j in 0..20 {
+            pane.pump_mut()
+                .on_data(1, format!("hit extra {j}\r\n").as_bytes());
+        }
+        pane.refresh();
+        state.run(&mut pane, false);
+        let new_line = state.matches[state.current.unwrap()].start.0;
+        pane.pump_mut().scroll_to_line(new_line);
+        pane.refresh();
+        let new_row_idx = (new_line + pane.snapshot.display_offset as i32) as usize;
+        let actual_text = pane.snapshot.rows[new_row_idx].text.clone();
+        assert_eq!(
+            actual_text, expected_text,
+            "新输出顶掉前面的命中后，当前选中项必须仍指向同一条原内容"
+        );
+    }
+
+    #[test]
+    fn throttles_full_scrollback_search_while_updating_visible_highlights_and_reusing_regex() {
+        let mut pane = pane_with(&numbered("needle", 40));
+        let mut state = searcher(&pane, "needle");
+        let t0 = std::time::Instant::now();
+        state.run_at(&mut pane, true, t0);
+        assert_eq!(state.compile_count, 1);
+        assert_eq!(state.full_search_count, 1);
+        assert_eq!(state.visible_search_count, 0);
+
+        // 50ms 后有新输出：在 300ms 节流窗口内，只搜可见区，不重跑全量回滚，也不重新编译。
+        pane.pump_mut().on_data(1, b"needle fresh\r\n");
+        pane.refresh();
+        assert!(state.tick_at(&mut pane, t0 + std::time::Duration::from_millis(50)));
+        assert_eq!(state.compile_count, 1, "同一搜索词不能反复编译");
+        assert_eq!(state.full_search_count, 1, "300ms 内不能重跑全量回滚");
+        assert_eq!(state.visible_search_count, 1, "屏幕上可见部分必须立即搜");
+        let spans = state.visible_spans(&pane.snapshot);
+        assert!(
+            spans.iter().any(|row| !row.is_empty()),
+            "新输出在可见区的高亮必须立刻对齐"
+        );
+
+        // 200ms 时没新输出但不到 300ms：仍等待补搜。
+        assert!(!state.tick_at(&mut pane, t0 + std::time::Duration::from_millis(200)));
+        assert_eq!(state.full_search_count, 1);
+
+        // 350ms 时输出已停：必须补一次完整回滚搜索，总数更新为 41。
+        assert!(state.tick_at(&mut pane, t0 + std::time::Duration::from_millis(350)));
+        assert_eq!(state.full_search_count, 2, "输出停下后必须补一次完整搜索");
+        assert_eq!(state.compile_count, 1, "补搜仍复用已编译查询");
+        assert_eq!(state.matches.len(), 41);
+    }
+
+    #[test]
+    fn alt_screen_search_only_matches_alternate_screen_content() {
+        let mut pane = pane_with(&["main_needle".to_owned()]);
+        pane.pump_mut()
+            .on_data(1, b"\x1b[?1049h\x1b[Halt_needle\r\n");
+        pane.refresh();
+        let mut state = searcher(&pane, "needle");
+        state.run(&mut pane, true);
+        assert_eq!(state.matches.len(), 1);
+        assert_eq!(state.matches[0].start.0, 0);
+        assert_eq!(pane.snapshot.rows[0].text, "alt_needle");
     }
 }
