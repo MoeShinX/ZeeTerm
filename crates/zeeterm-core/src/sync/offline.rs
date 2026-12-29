@@ -206,16 +206,16 @@ impl SyncEngine<'_> {
 
         let keep = self.db.sync_backup_keep().map_err(SyncError::from)?;
         let store = self.backup_store();
-        let safety_backup = store.create(
+        // 写入 → 检查大小 → 重读解密确认 → 清理旧备份，任一步失败都不删旧备份（U79 D1 / F5）。
+        let safety_backup = store.create_safety_backup(
             &current,
             &super::local_extras::LocalExtras::read(self.db)?,
             SyncAccounts::read(self.db, self.sealer)?.as_ref(),
             now,
             keep,
             self.app_version.as_deref(),
+            &[],
         )?;
-        // 写入数据之前把安全备份重新读一遍：读不出来就没有可以撤回的那份，中止（U79 D1）。
-        store.verify_safety_backup(&safety_backup)?;
         let applied = apply_snapshot_guarded_with(
             self.db,
             &target,

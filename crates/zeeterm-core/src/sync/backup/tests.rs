@@ -549,3 +549,51 @@ fn restoring_an_old_backup_never_prunes_the_backup_being_restored() {
     );
     assert!(Path::new(&report.safety_backup.path).is_file());
 }
+
+/// U79 F5：只保留 1 份时，新备份为空、消失、解不开三种情况：
+/// 都不清理原来好的那份，也不留下坏的新备份。
+#[test]
+fn a_bad_new_backup_never_prunes_the_existing_one_and_leaves_no_broken_file() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Empty,
+        Vanish,
+        Unreadable,
+    }
+    for fault in [Fault::Empty, Fault::Vanish, Fault::Unreadable] {
+        let dir = temp_dir(&format!("f5-keep1-{}", fault as u8));
+        let sealer = TestSealer(7);
+        let store = BackupStore::new(&dir, &sealer);
+        let good = make_backup(&store, 1_750_000_000, 1).expect("已有好备份");
+        let good_bytes = std::fs::read(&good.path).expect("读原备份");
+
+        let err = store
+            .create_with_hook(
+                &snapshot_with_host("new"),
+                &Default::default(),
+                None,
+                1_760_000_000,
+                1,
+                None,
+                &[],
+                matches!(fault, Fault::Unreadable),
+                Some(&|written| match fault {
+                    Fault::Empty => std::fs::write(written, b"").unwrap(),
+                    Fault::Vanish => std::fs::remove_file(written).unwrap(),
+                    Fault::Unreadable => std::fs::write(written, b"corrupted-blob").unwrap(),
+                }),
+            )
+            .expect_err("坏的新备份必须报错");
+        let _ = err;
+
+        let remaining = store.list().expect("列备份");
+        assert_eq!(
+            remaining.len(),
+            1,
+            "只能剩下原来的好备份，不能清理旧的也不能留下坏的：{remaining:?}"
+        );
+        assert_eq!(remaining[0].path, good.path);
+        assert_eq!(std::fs::read(&good.path).unwrap(), good_bytes);
+        store.load(Path::new(&good.path)).expect("原备份仍可读");
+    }
+}
