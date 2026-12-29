@@ -363,6 +363,45 @@ pub struct SearchMatch {
 /// 搜索最多收集的命中数：再多就是 `.` 之类的无意义查询，界面也画不下。
 pub const MAX_SEARCH_MATCHES: usize = 10_000;
 
+/// 预编译好的字面量搜索：同一个搜索词和大小写开关复用，避免每次新输出都重复编译正则 DFA。
+pub struct CompiledSearch {
+    query: String,
+    case_sensitive: bool,
+    regex: RegexSearch,
+}
+
+impl std::fmt::Debug for CompiledSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledSearch")
+            .field("query", &self.query)
+            .field("case_sensitive", &self.case_sensitive)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledSearch {
+    /// 编译字面量查询；空查询返回 `None`。
+    pub fn new(query: &str, case_sensitive: bool) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        // alacritty 默认"全小写就不分大小写"（智能大小写）；用内联标志把它改成由开关决定。
+        let flag = if case_sensitive { "(?-i)" } else { "(?i)" };
+        let pattern = format!("{flag}{}", escape_literal(query));
+        let regex = RegexSearch::new(&pattern).ok()?;
+        Some(Self {
+            query: query.to_owned(),
+            case_sensitive,
+            regex,
+        })
+    }
+
+    /// 已编译的查询是否与 `(query, case_sensitive)` 一致。
+    pub fn matches_params(&self, query: &str, case_sensitive: bool) -> bool {
+        self.case_sensitive == case_sensitive && self.query == query
+    }
+}
+
 /// 把输入转成正则里的字面量。
 fn escape_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
@@ -858,28 +897,103 @@ impl TerminalModel {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
+    /// 把网格行号 `grid_line`（负数在回滚里，0 是主屏第一行）换算成在有新输出时不变的绝对行号。
+    /// 备用屏无回滚，返回 `grid_line.max(0) as u64`。
+    pub fn abs_line_for(&self, grid_line: i32) -> u64 {
+        if self.alt_screen() {
+            grid_line.max(0) as u64
+        } else {
+            let history = self.term.grid().history_size() as i64;
+            self.rowlog
+                .dropped
+                .saturating_add((grid_line as i64 + history).max(0) as u64)
+        }
+    }
+
     /// 在屏幕 + 回滚缓冲里找 `query`（按字面量，不是正则），结果按位置从旧到新排。
     /// 跨软换行的命中也能找到；备用屏幕上只搜得到备用屏幕的内容（主屏幕的回滚此时不在网格里）。
-    /// 命中数封顶 [`MAX_SEARCH_MATCHES`]。空查询没有命中。
+    /// 命中数超过 [`MAX_SEARCH_MATCHES`] 时保留**最新**的 [`MAX_SEARCH_MATCHES`] 条，返回顺序仍是从旧到新。
+    /// 空查询没有命中。
     pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        // alacritty 默认"全小写就不分大小写"（智能大小写）；用内联标志把它改成由开关决定。
-        let flag = if case_sensitive { "(?-i)" } else { "(?i)" };
-        let pattern = format!("{flag}{}", escape_literal(query));
-        let Ok(mut regex) = RegexSearch::new(&pattern) else {
+        let Some(mut compiled) = CompiledSearch::new(query, case_sensitive) else {
             return Vec::new();
         };
+        self.search_with(&mut compiled).0
+    }
+
+    /// 使用已编译的查询搜索屏幕 + 回滚，返回 `(命中列表（从旧到新，最多保留最新 MAX_SEARCH_MATCHES 条）, 是否超出上限)`。
+    pub fn search_with(&self, compiled: &mut CompiledSearch) -> (Vec<SearchMatch>, bool) {
         let grid = self.term.grid();
         let last_col = grid.columns().saturating_sub(1);
-        let start = Point::new(grid.topmost_line(), Column(0));
-        let end = Point::new(grid.bottommost_line(), Column(last_col));
-        RegexIter::new(start, end, Direction::Right, &self.term, &mut regex)
+        let top = Point::new(grid.topmost_line(), Column(0));
+        let bottom = Point::new(grid.bottommost_line(), Column(last_col));
+        // 从最新一端（bottom）往最旧一端（top）扫，最多取 MAX_SEARCH_MATCHES + 1 条再反转：
+        // 超过上限时保留最新的 1 万条，同时不用在 5 万行里从头扫完旧日志。
+        let mut found: Vec<SearchMatch> =
+            RegexIter::new(bottom, top, Direction::Left, &self.term, &mut compiled.regex)
+                .take(MAX_SEARCH_MATCHES + 1)
+                .map(|m| SearchMatch {
+                    start: (m.start().line.0, m.start().column.0),
+                    end: (m.end().line.0, m.end().column.0),
+                })
+                .collect();
+        let capped = found.len() > MAX_SEARCH_MATCHES;
+        if capped {
+            found.truncate(MAX_SEARCH_MATCHES);
+        }
+        found.reverse();
+        (found, capped)
+    }
+
+    /// 只搜索当前可见视口（含跨软换行延展到上下相邻的行），用于高频输出期间保证屏幕上高亮不错位。
+    pub fn search_visible_with(&self, compiled: &mut CompiledSearch) -> Vec<SearchMatch> {
+        const WRAP_GUARD: i32 = 16;
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 || grid.screen_lines() == 0 {
+            return Vec::new();
+        }
+        let last_col = cols - 1;
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let offset = grid.display_offset() as i32;
+        let mut scan_top = (-offset).clamp(topmost, bottommost);
+        let mut scan_bottom =
+            (grid.screen_lines() as i32 - 1 - offset).clamp(scan_top, bottommost);
+
+        // 若视口顶行是上一行软折行下来的，往上扩到该逻辑行起点（最多扩 WRAP_GUARD 行）。
+        let mut steps = 0;
+        while scan_top > topmost && steps < WRAP_GUARD {
+            let prev = Line(scan_top - 1);
+            if !grid[prev][Column(last_col)]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                break;
+            }
+            scan_top -= 1;
+            steps += 1;
+        }
+        // 若视口底行软折行到下一行，往下扩到该逻辑行终点（最多扩 WRAP_GUARD 行）。
+        steps = 0;
+        while scan_bottom < bottommost && steps < WRAP_GUARD {
+            if !grid[Line(scan_bottom)][Column(last_col)]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                break;
+            }
+            scan_bottom += 1;
+            steps += 1;
+        }
+
+        let start = Point::new(Line(scan_top), Column(0));
+        let end = Point::new(Line(scan_bottom), Column(last_col));
+        RegexIter::new(start, end, Direction::Right, &self.term, &mut compiled.regex)
             .take(MAX_SEARCH_MATCHES)
-            .map(|found| SearchMatch {
-                start: (found.start().line.0, found.start().column.0),
-                end: (found.end().line.0, found.end().column.0),
+            .map(|m| SearchMatch {
+                start: (m.start().line.0, m.start().column.0),
+                end: (m.end().line.0, m.end().column.0),
             })
             .collect()
     }
@@ -2140,6 +2254,33 @@ mod tests {
             term.feed(format!("{line}\r\n").as_bytes());
         }
         assert_eq!(term.search("a", false).len(), MAX_SEARCH_MATCHES);
+    }
+
+    #[test]
+    fn search_keeps_the_newest_matches_when_capped_and_returns_oldest_first() {
+        let mut term = model(4, 40, 60_000);
+        for i in 0..50_000 {
+            term.feed(format!("row {i} needle\r\n").as_bytes());
+        }
+        let found = term.search("needle", false);
+        assert_eq!(found.len(), MAX_SEARCH_MATCHES);
+        assert!(
+            found.windows(2).all(|pair| pair[0].start < pair[1].start),
+            "返回顺序必须仍是从旧到新"
+        );
+        // 最后一个命中必须在最新的那一行（紧挨着屏幕底部的空提示行），而不是留在最旧的 1 万条里。
+        let last_line = found.last().unwrap().start.0;
+        assert!(
+            last_line >= 0,
+            "5 万行高频词应找到最新输出里的最后一行，实际 last_line = {last_line}"
+        );
+        // 第一个命中应是倒数第 10000 条（不是回滚最顶部的第 0 行）。
+        let topmost = term.term.grid().topmost_line().0;
+        assert!(
+            found[0].start.0 > topmost + 30_000,
+            "应丢弃最旧的匹配而不是最新的，实际 first = {}，topmost = {topmost}",
+            found[0].start.0
+        );
     }
 
     #[test]

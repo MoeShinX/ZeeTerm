@@ -530,6 +530,27 @@ impl<F: ByteFilter> SessionPump<F> {
         self.model.search(query, case_sensitive)
     }
 
+    /// 使用已编译的查询搜索屏幕和回滚（保留最新的 `MAX_SEARCH_MATCHES` 条）。
+    pub fn search_with(
+        &self,
+        compiled: &mut zeeterm_terminal::CompiledSearch,
+    ) -> (Vec<zeeterm_terminal::SearchMatch>, bool) {
+        self.model.search_with(compiled)
+    }
+
+    /// 使用已编译的查询只搜当前可见区（含跨软换行邻居行）。
+    pub fn search_visible_with(
+        &self,
+        compiled: &mut zeeterm_terminal::CompiledSearch,
+    ) -> Vec<zeeterm_terminal::SearchMatch> {
+        self.model.search_visible_with(compiled)
+    }
+
+    /// 网格行号换算为跨新输出不变的绝对行号。
+    pub fn abs_line_for(&self, grid_line: i32) -> u64 {
+        self.model.abs_line_for(grid_line)
+    }
+
     /// 滚到网格行 `line` 可见（见 [`zeeterm_terminal::TerminalModel::scroll_to_line`]）。
     pub fn scroll_to_line(&mut self, line: i32) {
         self.model.scroll_to_line(line);
