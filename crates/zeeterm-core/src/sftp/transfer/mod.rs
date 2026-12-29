@@ -779,23 +779,6 @@ impl TransferEngine {
         kept
     }
 
-    /// 清掉已经结束的任务（界面上的"清除已完成"）。返回清了几个。
-    pub fn clear_finished(&self) -> usize {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = jobs.len();
-        jobs.retain(|_, state| {
-            !state
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_terminal()
-        });
-        before - jobs.len()
-    }
-
     /// 所有任务的最新报告（界面初始化 / 诊断用），按任务号排序。
     pub fn reports(&self) -> Vec<ProgressReport> {
         let jobs = self

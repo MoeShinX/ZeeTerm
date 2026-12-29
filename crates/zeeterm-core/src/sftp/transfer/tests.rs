@@ -817,11 +817,11 @@ async fn retry_reruns_a_failed_job_and_resumes_from_the_part_file() {
     assert!(!engine.retry(id), "完成的任务不能重试");
     assert!(!engine.retry(9999), "不存在的任务不能重试");
 
-    // 清除已完成：清掉一个；报告列表随之空掉。
+    // 清除历史：按任务号清掉；报告列表随之空掉。
     assert_eq!(engine.reports().len(), 1);
-    assert_eq!(engine.clear_finished(), 1);
+    assert!(engine.forget(&[id]).is_empty());
     assert!(engine.reports().is_empty());
-    assert_eq!(engine.clear_finished(), 0, "再清一次是空的");
+    assert!(engine.forget(&[id]).is_empty(), "再清一次是空的");
 }
 
 /// 冲突信息要把两头的修改时间带给界面（M3-2 第 4 节的冲突对话框要显示）。

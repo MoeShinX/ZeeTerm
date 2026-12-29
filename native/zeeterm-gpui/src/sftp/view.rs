@@ -78,21 +78,24 @@ enum SftpViewMsg {
     OverwriteAll,
     SkipAll,
     QueueTitle,
-    ActiveSuffix,
     Collapse,
-    QueueTotalPrefix,
-    QueueTotalSuffix,
+    Expand,
     QueueEmpty,
     ClearFinished,
     Pause,
     ResumeTransfer,
     Retry,
     CancelTransfer,
+    Remove,
     Failed,
+    ReconcileMismatch,
     SelectedPrefix,
     OpenFolder,
     SavedToPrefix,
-    UploadedToPrefix,
+    TargetPathPrefix,
+    CopyPath,
+    ShowDetails,
+    HideDetails,
 }
 
 impl Msg for SftpViewMsg {
@@ -143,23 +146,26 @@ impl Msg for SftpViewMsg {
             Self::OverwriteAll => "全部覆盖",
             Self::SkipAll => "全部跳过",
             Self::QueueTitle => "传输队列",
-            Self::ActiveSuffix => " 个进行中",
             Self::Collapse => "收起",
-            Self::QueueTotalPrefix => "共 ",
-            Self::QueueTotalSuffix => " 个任务",
+            Self::Expand => "展开",
             Self::QueueEmpty => {
                 "还没有传输任务。右键选“上传到远端 / 下载到本地”，或者把文件拖进来。"
             }
-            Self::ClearFinished => "清除已完成",
+            Self::ClearFinished => "清除历史",
             Self::Pause => "暂停",
             Self::ResumeTransfer => "继续",
             Self::Retry => "重试",
             Self::CancelTransfer => "取消",
+            Self::Remove => "移除",
             Self::Failed => "失败",
+            Self::ReconcileMismatch => "核对不一致",
             Self::SelectedPrefix => "选中 ",
             Self::OpenFolder => "打开所在文件夹",
             Self::SavedToPrefix => "保存至：",
-            Self::UploadedToPrefix => "上传至：",
+            Self::TargetPathPrefix => "目标：",
+            Self::CopyPath => "复制路径",
+            Self::ShowDetails => "展开详情",
+            Self::HideDetails => "收起详情",
         }
     }
 
@@ -212,23 +218,26 @@ impl Msg for SftpViewMsg {
             Self::OverwriteAll => "Overwrite All",
             Self::SkipAll => "Skip All",
             Self::QueueTitle => "Transfer Queue",
-            Self::ActiveSuffix => " active",
             Self::Collapse => "Collapse",
-            Self::QueueTotalPrefix => "",
-            Self::QueueTotalSuffix => " tasks total",
+            Self::Expand => "Expand",
             Self::QueueEmpty => {
                 "No transfers yet. Right-click and choose \"Upload to Remote / Download to Local\", or drag files in."
             }
-            Self::ClearFinished => "Clear Finished",
+            Self::ClearFinished => "Clear History",
             Self::Pause => "Pause",
             Self::ResumeTransfer => "Resume",
             Self::Retry => "Retry",
             Self::CancelTransfer => "Cancel",
+            Self::Remove => "Remove",
             Self::Failed => "Failed",
+            Self::ReconcileMismatch => "Mismatch",
             Self::SelectedPrefix => "Selected ",
             Self::OpenFolder => "Open Containing Folder",
             Self::SavedToPrefix => "Saved to: ",
-            Self::UploadedToPrefix => "Uploaded to: ",
+            Self::TargetPathPrefix => "Target: ",
+            Self::CopyPath => "Copy Path",
+            Self::ShowDetails => "Show Details",
+            Self::HideDetails => "Hide Details",
         }
     }
 }
@@ -256,6 +265,37 @@ pub(super) const QUEUE_NARROW_BELOW: f32 = 300.0;
 
 pub(super) fn queue_narrow(dock: bool, view_width: f32) -> bool {
     dock && view_width > 0.0 && view_width < QUEUE_NARROW_BELOW
+}
+
+/// 宽版传输行里各可选列的可见性（独立文件窗口最窄 640px 时绝不溢出）：
+/// 随视图宽度收窄按「来源→目标路径 → 剩余时间 → 速度」依次隐藏，始终保留名称（可伸缩）、大小、状态和按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowColumns {
+    path: bool,
+    eta: bool,
+    speed: bool,
+}
+
+fn row_columns(compact: bool, view_width: f32) -> RowColumns {
+    if compact {
+        return RowColumns {
+            path: false,
+            eta: false,
+            speed: false,
+        };
+    }
+    if view_width <= 0.0 {
+        return RowColumns {
+            path: true,
+            eta: true,
+            speed: true,
+        };
+    }
+    RowColumns {
+        path: view_width >= 960.0,
+        eta: view_width >= 780.0,
+        speed: view_width >= 680.0,
+    }
 }
 
 /// 窄栏（独立文件窗口两栏各不到 400）里过滤框收成一个放大镜按钮，把地方让给路径栏，点开才是输入框。
@@ -1784,23 +1824,109 @@ impl SftpDemo {
     fn render_queue(&self, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let dock = self.dock;
-        // 左侧边栏那种窄栏里，徽标只写进行中的数量：带百分比的长写法会顶出边框，「N 个进行中」也放不下。
+        // 左侧边栏那种窄栏里只留核心计数和紧凑行，免得把文件名和状态挤没。
         let narrow = queue_narrow(dock, self.view_width.get());
         let facts: Vec<queue::RowFacts<'_>> = self.transfers.iter().map(|r| r.facts()).collect();
-        let summary = queue::queue_summary(&facts);
-        let total = self.transfers.len();
+        let counts = queue::QueueCounts::from_rows(&facts);
+        let grouped = queue::group_rows(&facts, self.queue_history_open);
         let toggle_entity = entity.clone();
-        let clear_entity = entity.clone();
         let hover = tokens.hover;
         // 展开没有、内容区按内容还是固定高度（拖动中看预览，V2-U53）。
         let (open, shown) = self.queue_shown();
+
+        let stat_color = |tone: queue::StatTone| match tone {
+            queue::StatTone::Accent => tokens.accent,
+            queue::StatTone::Caution => tokens.caution,
+            queue::StatTone::Danger => tokens.danger,
+            queue::StatTone::Muted => tokens.text_muted,
+        };
+        let header_counts = if let Some(all_done) = counts.all_done_text() {
+            let text = if narrow {
+                counts.history_summary_text(true)
+            } else {
+                all_done
+            };
+            Some(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(text)
+                    .into_any_element(),
+            )
+        } else if counts.total > 0 {
+            let items = if narrow {
+                counts.narrow_stats()
+            } else if dock {
+                let width = self.view_width.get();
+                let cap = if width > 0.0 && width < 380.0 {
+                    2
+                } else if width > 0.0 && width < 480.0 {
+                    3
+                } else if width > 0.0 && width < 620.0 {
+                    4
+                } else {
+                    8
+                };
+                counts.dock_stats(cap)
+            } else {
+                let width = self.view_width.get();
+                if width > 0.0 && width < 700.0 {
+                    counts.dock_stats(4)
+                } else if width > 0.0 && width < 820.0 {
+                    counts.dock_stats(5)
+                } else {
+                    counts.header_stats()
+                }
+            };
+            if items.is_empty() {
+                None
+            } else {
+                let mut row = h_flex()
+                    .debug_selector(|| "sftp-queue-header-stats".to_owned())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .gap_1()
+                    .typo(Role::Caption, tokens);
+                for (i, item) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        row = row.child(div().flex_none().text_color(tokens.text_muted).child("·"));
+                    }
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_color(stat_color(item.tone()))
+                            .child(item.label()),
+                    );
+                }
+                Some(row.into_any_element())
+            }
+        } else {
+            None
+        };
+
+        // 表头不再显示总百分比：右侧只留总速度（dock 放不下就不写）和收起/展开。
+        let speed_summary = (counts.running_speed_bps > 0
+            && (!dock || self.view_width.get() >= 480.0))
+            .then(|| {
+                div()
+                    .flex_none()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(queue::speed_text(counts.running_speed_bps))
+            });
+
+        // 窄边栏（<= 260px）有任务时省略「传输队列」标题并用折叠图标，给「进行中 1 · 失败 1」留足宽度。
+        let show_title = !(narrow && header_counts.is_some());
         let header = h_flex()
             .id("sftp-queue-toggle")
             .debug_selector(|| "sftp-queue-toggle".to_owned())
             .h(px(30.0))
             .mx_2()
-            .px_3()
-            .gap_2()
+            .when(!narrow, |h| h.px_3().gap_2())
+            .when(narrow, |h| h.px_2().gap_1p5())
             .items_center()
             .rounded(::gpui::px(crate::app_theme::CONTROL_RADIUS))
             .border_1()
@@ -1808,36 +1934,35 @@ impl SftpDemo {
             .typo(Role::FieldLabel, tokens)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child(Icon::new(Ico::FolderTree).size_3p5())
-            .child(t(SftpViewMsg::QueueTitle))
-            .children(summary.as_ref().map(|(count, _, text)| {
-                div()
-                    .px_1p5()
-                    .min_w_0()
-                    .truncate()
-                    .rounded_full()
-                    .bg(tokens.accent)
-                    .typo(Role::Caption, tokens)
-                    .text_color(tokens.on_accent)
-                    .child(if narrow {
-                        // 窄栏只放得下数字；进度和状态在下面的传输行里都看得到。
-                        count.to_string()
-                    } else if dock {
-                        text.clone()
-                    } else {
-                        format!("{count}{}", t(SftpViewMsg::ActiveSuffix))
-                    })
-            }))
+            .child(Icon::new(Ico::FolderTree).size_3p5().flex_none())
+            .when(show_title, |h| {
+                h.child(div().flex_none().child(t(SftpViewMsg::QueueTitle)))
+            })
+            .children(header_counts)
             .child(div().flex_1())
-            .child(div().typo(Role::Caption, tokens).child(if open {
-                t(SftpViewMsg::Collapse).to_owned()
+            .children(speed_summary)
+            .child(if narrow {
+                Icon::new(if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size_3p5()
+                .flex_none()
+                .text_color(tokens.text_muted)
+                .into_any_element()
             } else {
-                format!(
-                    "{}{total}{}",
-                    t(SftpViewMsg::QueueTotalPrefix),
-                    t(SftpViewMsg::QueueTotalSuffix)
-                )
-            }))
+                div()
+                    .flex_none()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(if open {
+                        t(SftpViewMsg::Collapse)
+                    } else {
+                        t(SftpViewMsg::Expand)
+                    })
+                    .into_any_element()
+            })
             .on_click(move |_, _, cx| {
                 toggle_entity.update(cx, |this, cx| {
                     this.queue_open = !this.queue_open;
@@ -1857,12 +1982,34 @@ impl SftpDemo {
         }
         let content_cell = self.queue_content_height.clone();
         let body = draw_body.then(|| {
-            let rows: Vec<AnyElement> = self
-                .transfers
+            let mut rows: Vec<AnyElement> = grouped
+                .visible
                 .iter()
-                .enumerate()
-                .map(|(index, row)| self.render_transfer_row(index, row, tokens, cx))
+                .map(|&idx| self.render_active_row(&self.transfers[idx], tokens, cx))
                 .collect();
+            if grouped.history_count > 0 {
+                let latest_name = grouped
+                    .latest_done
+                    .map(|idx| transfer_display_name(&self.transfers[idx]));
+                rows.push(self.render_history_header(
+                    &counts,
+                    latest_name.as_deref(),
+                    narrow,
+                    tokens,
+                    cx,
+                ));
+                // 历史组收起时不为其下的几百条记录建元素（grouped.history 也是空的）。
+                if self.queue_history_open {
+                    for &idx in &grouped.history {
+                        rows.push(self.render_history_row(
+                            &self.transfers[idx],
+                            narrow,
+                            tokens,
+                            cx,
+                        ));
+                    }
+                }
+            }
             v_flex()
                 .relative()
                 .mx_2()
@@ -1885,7 +2032,7 @@ impl SftpDemo {
                     .absolute()
                     .size_full(),
                 )
-                .child(if rows.is_empty() {
+                .child(if self.transfers.is_empty() {
                     div()
                         .px_3()
                         .py_3()
@@ -1904,26 +2051,6 @@ impl SftpDemo {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .children(rows),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .justify_end()
-                                .px_2()
-                                .py_1()
-                                .border_t_1()
-                                .border_color(tokens.border)
-                                .child(
-                                    Button::new("sftp-clear-finished")
-                                        .ghost()
-                                        .compact()
-                                        .icon(Icon::new(Ico::ListRestart))
-                                        .label(t(SftpViewMsg::ClearFinished))
-                                        .on_click(move |_, _, cx| {
-                                            clear_entity
-                                                .update(cx, |this, cx| this.clear_finished(cx));
-                                        }),
-                                ),
                         )
                         .into_any_element()
                 })
@@ -1968,57 +2095,145 @@ impl SftpDemo {
             .into_any_element()
     }
 
-    /// 队列里的一行：方向、名称、（宽版）来源 → 目标、进度、（宽版）速度和剩余时间、状态、操作按钮、
-    /// 进度条；失败显示原因，说明和完成后的对账另起几行。
-    fn render_transfer_row(
+    /// 历史组收起/展开行：左边点开/收起，右边是「清除已完成」（互不嵌套，点清除绝不触发展开）。
+    fn render_history_header(
         &self,
-        index: usize,
+        counts: &queue::QueueCounts,
+        latest_done_name: Option<&str>,
+        narrow: bool,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let toggle_entity = entity.clone();
+        let clear_entity = entity;
+        let hover = tokens.hover;
+        let chevron = if self.queue_history_open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let summary = counts.history_summary_text(narrow);
+        let skipped_warn = (!narrow).then(|| counts.history_skipped_text()).flatten();
+        let recent = (!narrow)
+            .then_some(latest_done_name)
+            .flatten()
+            .map(queue::recent_done_text);
+
+        let clear_btn = Button::new("sftp-clear-finished")
+            .debug_selector(|| "sftp-clear-finished".to_owned())
+            .ghost()
+            .compact()
+            .icon(Icon::new(Ico::ListRestart))
+            .when(!narrow, |b| b.label(t(SftpViewMsg::ClearFinished)))
+            .tooltip(t(SftpViewMsg::ClearFinished))
+            .on_click(move |_, _, cx| {
+                clear_entity.update(cx, |this, cx| this.clear_finished(cx));
+            });
+
+        h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(tokens.border)
+            .child(
+                h_flex()
+                    .id("sftp-queue-history-toggle")
+                    .debug_selector(|| "sftp-queue-history-toggle".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .py_0p5()
+                    .px_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(::gpui::px(crate::app_theme::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(
+                        Icon::new(chevron)
+                            .size_3p5()
+                            .flex_none()
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .typo(Role::Caption, tokens)
+                            .text_color(tokens.text)
+                            .child(summary),
+                    )
+                    .children(skipped_warn.map(|warn| {
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .items_center()
+                            .typo(Role::Caption, tokens)
+                            .child(div().text_color(tokens.text_muted).child("·"))
+                            .child(div().text_color(tokens.caution).child(warn))
+                    }))
+                    .children(recent.map(|text| {
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .items_center()
+                            .typo(Role::Caption, tokens)
+                            .text_color(tokens.text_muted)
+                            .child(div().flex_none().child("·"))
+                            .child(div().min_w_0().truncate().child(text))
+                    }))
+                    .on_click(move |_, _, cx| {
+                        toggle_entity.update(cx, |this, cx| {
+                            this.queue_history_open = !this.queue_history_open;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(div().flex_none().child(clear_btn))
+            .into_any_element()
+    }
+
+    /// 前四组（需要处理 / 进行中 / 暂停与等重连 / 排队）的一行。所有元素 id 一律用 `row.id`。
+    fn render_active_row(
+        &self,
         row: &super::TransferRow,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity();
         let compact = self.dock;
-        let narrow = queue_narrow(self.dock, self.view_width.get());
+        let view_width = self.view_width.get();
+        let narrow = queue_narrow(self.dock, view_width);
+        let cols = row_columns(compact, view_width);
         let id = row.id;
         let state = row.state.clone();
+        let cancelling = row.cancelling;
+        let facts = row.facts();
+        let mismatch = queue::reconcile_is_mismatch(&facts);
+        let is_queued = matches!(state, TransferState::Queued);
+        let is_failed = matches!(state, TransferState::Failed(_));
+        let has_progress_bar = !is_queued && !is_failed && !mismatch;
         let live = !state.is_terminal();
         let is_dir = row.total_files > 1;
-        let name_source = if is_dir {
-            row.source.clone()
-        } else {
-            row.current.clone().unwrap_or_else(|| row.source.clone())
-        };
-        let name = {
-            let cut = name_source.rfind(['/', '\\']).map_or(0, |i| i + 1);
-            name_source[cut..].to_owned()
-        };
+        let name = transfer_display_name(row);
         let percent = queue::row_percent(&state, row.done_bytes, row.total_bytes);
-        let icon = match row.direction {
-            Direction::Upload => Icon::new(IconName::ArrowUp)
-                .size_4()
-                .text_color(rgb(FOLDER_COLOR)),
-            Direction::Download => Icon::new(IconName::ArrowDown)
-                .size_3p5()
-                .text_color(rgb(LINK_COLOR)),
-            _ => Icon::new(IconName::Copy)
-                .size_3p5()
-                .text_color(tokens.caution),
-        };
+        let icon = transfer_direction_icon(row.direction, tokens);
+
         let button = |suffix: &'static str, icon: Icon, tip: &'static str| {
-            Button::new((suffix, index))
+            Button::new((suffix, id))
+                .debug_selector(move || format!("{suffix}-{id}"))
                 .ghost()
                 .compact()
                 .icon(icon)
                 .tooltip(tip)
         };
-        // 窄排法下按钮区只占它自己按钮的宽度（固定 112 会把名称挤没）。
-        let mut buttons = h_flex()
-            .when(!narrow, |d| d.w(px(112.0)))
-            .flex_none()
-            .gap_1()
-            .justify_end();
-        if super::menu::transfer_can_open_folder(row.direction, &state) {
+
+        // 按钮区按自身按钮数量占宽，不占死 112px，保证 640px 窗口不溢出。
+        let mut buttons = h_flex().flex_none().gap_1().justify_end();
+        if mismatch && super::menu::transfer_can_open_folder(row.direction, &state) {
             let e = entity.clone();
             buttons = buttons.child(
                 button(
@@ -2039,6 +2254,7 @@ impl SftpDemo {
                     Icon::new(IconName::Pause),
                     t(SftpViewMsg::Pause),
                 )
+                .disabled(cancelling)
                 .on_click(move |_, _, cx| e.update(cx, |this, cx| this.pause_transfer(id, cx))),
             );
         }
@@ -2050,6 +2266,7 @@ impl SftpDemo {
                     Icon::new(IconName::Play),
                     t(SftpViewMsg::ResumeTransfer),
                 )
+                .disabled(cancelling)
                 .on_click(move |_, _, cx| e.update(cx, |this, cx| this.resume_transfer(id, cx))),
             );
         }
@@ -2072,45 +2289,65 @@ impl SftpDemo {
                     Icon::new(IconName::Close),
                     t(SftpViewMsg::CancelTransfer),
                 )
+                .disabled(cancelling)
                 .on_click(move |_, _, cx| e.update(cx, |this, cx| this.cancel_transfer(id, cx))),
             );
         }
-        let state_color = match &state {
-            TransferState::Failed(_) => tokens.danger,
-            TransferState::Done => tokens.dot_connected,
-            _ => tokens.text_muted,
+        if is_failed || mismatch {
+            let e = entity.clone();
+            buttons = buttons.child(
+                button(
+                    "xfer-remove",
+                    Icon::new(IconName::Close),
+                    t(SftpViewMsg::Remove),
+                )
+                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.remove_transfer(id, cx))),
+            );
+        }
+
+        let state_color = if is_failed || mismatch {
+            tokens.danger
+        } else if matches!(state, TransferState::WaitingConflict) {
+            tokens.caution
+        } else {
+            tokens.text_muted
         };
-        let state_text = match &state {
-            // 失败原因另起一行完整显示，状态列只写“失败”。
-            TransferState::Failed(_) => t(SftpViewMsg::Failed).to_owned(),
-            other => state_label(other),
+        let state_text = if cancelling {
+            t(SftpViewMsg::Cancelling).to_owned()
+        } else if mismatch {
+            t(SftpViewMsg::ReconcileMismatch).to_owned()
+        } else if is_failed {
+            t(SftpViewMsg::Failed).to_owned()
+        } else {
+            state_label(&state)
         };
-        let facts = row.facts();
-        let reconcile = queue::reconcile_summary(&facts, row.elapsed());
-        let mismatch = queue::reconcile_is_mismatch(&facts);
+
+        let sizes = if is_queued {
+            if row.total_bytes > 0 {
+                super::props::size_long(row.total_bytes)
+            } else {
+                String::new()
+            }
+        } else if row.total_bytes > 0 || row.done_bytes > 0 {
+            format!(
+                "{} / {}",
+                super::props::size_long(row.done_bytes),
+                super::props::size_long(row.total_bytes)
+            )
+        } else {
+            String::new()
+        };
+
+        let reconcile = mismatch
+            .then(|| queue::reconcile_summary(&facts, row.elapsed()))
+            .flatten();
         let menu_entity = entity.clone();
         let menu_direction = row.direction;
         let menu_state = state.clone();
-        let done_path_line = if matches!(state, TransferState::Done) && !row.target.is_empty() {
-            match row.direction {
-                Direction::Download | Direction::LocalCopy => {
-                    Some((t(SftpViewMsg::SavedToPrefix), row.target.clone(), true))
-                }
-                Direction::Upload | Direction::RemoteCopy if compact => {
-                    Some((t(SftpViewMsg::UploadedToPrefix), row.target.clone(), false))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let sizes = format!(
-            "{} / {}",
-            super::props::size_long(row.done_bytes),
-            super::props::size_long(row.total_bytes)
-        );
+
         v_flex()
-            .id(("sftp-xfer", index))
+            .id(("sftp-xfer", id))
+            .debug_selector(move || format!("sftp-xfer-{id}"))
             .w_full()
             .px_2()
             .py_1p5()
@@ -2124,12 +2361,14 @@ impl SftpDemo {
                     .typo(Role::Body, tokens)
                     .child(icon)
                     .child(
+                        // 名称列始终可伸缩，保证 640px 窗口及窄栏下不会挤没或溢出。
                         h_flex()
                             .gap_1()
                             .items_baseline()
                             .overflow_hidden()
-                            .when(compact, |d| d.min_w_0().flex_1())
-                            .when(!compact, |d| d.w(px(176.0)).flex_none())
+                            .min_w_0()
+                            .when(cols.path, |d| d.w(px(176.0)).flex_none())
+                            .when(!cols.path, |d| d.flex_1())
                             .child(div().truncate().min_w_0().child(name))
                             .children(is_dir.then(|| {
                                 div().flex_none().typo(Role::Caption, tokens).child(
@@ -2140,21 +2379,20 @@ impl SftpDemo {
                                 )
                             })),
                     )
-                    .when(!compact, |line| {
+                    .when(cols.path, |line| {
                         line.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .typo(Role::Caption, tokens)
+                                .text_color(tokens.text_muted)
                                 .child(format!("{} → {}", row.source, row.target)),
                         )
                     })
-                    .when(!narrow, |line| {
+                    .when(!narrow && !sizes.is_empty(), |line| {
                         line.child(
                             div()
-                                .when(compact, |d| d.ml_auto())
-                                .when(!compact, |d| d.w(px(128.0)))
                                 .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_color(tokens.text)
@@ -2162,22 +2400,24 @@ impl SftpDemo {
                                 .child(sizes.clone()),
                         )
                     })
-                    .when(!compact, |line| {
+                    .when(cols.speed && has_progress_bar, |line| {
                         line.child(
                             div()
-                                .w(px(80.0))
+                                .w(px(76.0))
                                 .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_right()
-                                .child(if live {
+                                .child(if matches!(state, TransferState::Running) {
                                     queue::speed_text(row.speed_bps)
                                 } else {
                                     String::new()
                                 }),
                         )
-                        .child(
+                    })
+                    .when(cols.eta && has_progress_bar, |line| {
+                        line.child(
                             div()
-                                .w(px(80.0))
+                                .w(px(72.0))
                                 .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_right()
@@ -2191,7 +2431,7 @@ impl SftpDemo {
                     .when(!narrow, |line| {
                         line.child(
                             div()
-                                .w(px(if compact { 84.0 } else { 108.0 }))
+                                .w(px(if compact { 76.0 } else { 88.0 }))
                                 .flex_none()
                                 .truncate()
                                 .typo(Role::Caption, tokens)
@@ -2202,32 +2442,31 @@ impl SftpDemo {
                     })
                     .child(buttons),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Progress::new(("xfer-progress", index))
-                                .value(percent)
-                                .color(if matches!(state, TransferState::Failed(_)) {
-                                    tokens.danger
-                                } else {
-                                    tokens.accent
-                                }),
+            .when(has_progress_bar, |card| {
+                card.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Progress::new(("xfer-progress", id))
+                                    .value(percent)
+                                    .color(tokens.accent),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .flex_none()
+                                .typo(Role::Caption, tokens)
+                                .text_right()
+                                .child(format!("{percent:.0}%")),
                         ),
-                    )
-                    .child(
-                        div()
-                            .w(px(40.0))
-                            .flex_none()
-                            .typo(Role::Caption, tokens)
-                            .text_right()
-                            .child(format!("{percent:.0}%")),
-                    ),
-            )
-            // 窄排法：大小和状态挪到进度条下面单独一行，状态字不会再被截掉。
-            .when(narrow, |card| {
+                )
+            })
+            // 窄排法：有进度条或失败/不一致时，把大小和状态挪到下一行，避免挤没名称。
+            // 排队行保持单行（名称 + 按钮），不另起一行。
+            .when(narrow && !is_queued, |card| {
                 card.child(
                     h_flex()
                         .gap_2()
@@ -2259,37 +2498,10 @@ impl SftpDemo {
                 ),
                 _ => None,
             })
-            .children(done_path_line.map(|(prefix, path, can_open)| {
-                let open_entity = entity.clone();
-                let tip_path: SharedString = path.clone().into();
-                let line = div()
-                    .id(("xfer-done-path", index))
-                    .min_w_0()
-                    .truncate()
-                    .typo(Role::Caption, tokens)
-                    .text_color(tokens.text_muted)
-                    .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
-                    .child(format!("{prefix}{path}"));
-                if can_open {
-                    line.cursor_pointer()
-                        .hover(|s| s.underline())
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            open_entity.update(cx, |this, cx| this.reveal_transfer_target(id, cx));
-                        })
-                        .into_any_element()
-                } else {
-                    line.into_any_element()
-                }
-            }))
             .children(reconcile.map(|text| {
                 div()
                     .typo(Role::Caption, tokens)
-                    .text_color(if mismatch {
-                        tokens.danger
-                    } else {
-                        tokens.text_muted
-                    })
+                    .text_color(tokens.danger)
                     .child(text)
             }))
             .children((!row.notes.is_empty()).then(|| {
@@ -2299,18 +2511,313 @@ impl SftpDemo {
                         .map(|note| div().typo(Role::Caption, tokens).child(format!("· {note}"))),
                 )
             }))
-            .context_menu(move |menu, window, cx| {
+            .context_menu(move |menu, _window, cx| {
                 super::view_dialogs::transfer_menu(
                     menu,
                     menu_direction,
                     &menu_state,
+                    cancelling,
                     id,
                     &menu_entity,
-                    window,
                     cx,
                 )
             })
             .into_any_element()
+    }
+
+    /// 展开后的历史记录行：紧凑单行（无进度条），点右侧箭头展开/收起详情。
+    fn render_history_row(
+        &self,
+        row: &super::TransferRow,
+        narrow: bool,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let id = row.id;
+        let state = row.state.clone();
+        let is_dir = row.total_files > 1;
+        let name = transfer_display_name(row);
+        let icon = transfer_direction_icon(row.direction, tokens);
+        let expanded = self.queue_expanded_history.contains(&id);
+        let facts = row.facts();
+        let skipped_badge = queue::row_skipped_label(queue::row_skipped_count(&facts));
+        let size_bytes = row.done_bytes.max(row.total_bytes);
+        let size_label = if size_bytes > 0 {
+            super::props::size_long(size_bytes)
+        } else {
+            String::new()
+        };
+        let duration_label = queue::elapsed_compact(row.elapsed());
+        let state_color = match state {
+            TransferState::Done => tokens.dot_connected,
+            _ => tokens.text_muted,
+        };
+        let state_text = state_label(&state);
+
+        let button = |suffix: &'static str, icon: Icon, tip: &'static str| {
+            Button::new((suffix, id))
+                .debug_selector(move || format!("{suffix}-{id}"))
+                .ghost()
+                .compact()
+                .icon(icon)
+                .tooltip(tip)
+        };
+
+        let mut buttons = h_flex().flex_none().gap_0p5().items_center();
+        if super::menu::transfer_can_open_folder(row.direction, &state) {
+            let e = entity.clone();
+            buttons = buttons.child(
+                button(
+                    "xfer-open-folder",
+                    Icon::new(Ico::FolderOpen),
+                    t(SftpViewMsg::OpenFolder),
+                )
+                .on_click(move |_, _, cx| {
+                    e.update(cx, |this, cx| this.reveal_transfer_target(id, cx))
+                }),
+            );
+        }
+        if super::menu::transfer_can_retry(&state) {
+            let e = entity.clone();
+            buttons = buttons.child(
+                button(
+                    "xfer-retry",
+                    Icon::new(Ico::RotateCcw),
+                    t(SftpViewMsg::Retry),
+                )
+                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.retry_transfer(id, cx))),
+            );
+        }
+        {
+            let e = entity.clone();
+            let (chevron, tip) = if expanded {
+                (IconName::ChevronDown, t(SftpViewMsg::HideDetails))
+            } else {
+                (IconName::ChevronRight, t(SftpViewMsg::ShowDetails))
+            };
+            buttons = buttons.child(
+                button("xfer-detail-toggle", Icon::new(chevron), tip).on_click(move |_, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if !this.queue_expanded_history.remove(&id) {
+                            this.queue_expanded_history.insert(id);
+                        }
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+
+        let detail = expanded.then(|| self.render_history_detail(row, tokens, cx));
+        let menu_entity = entity;
+        let menu_direction = row.direction;
+        let menu_state = state;
+
+        v_flex()
+            .id(("sftp-xfer", id))
+            .debug_selector(move || format!("sftp-xfer-{id}"))
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(tokens.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .typo(Role::Body, tokens)
+                    .child(icon)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .items_baseline()
+                            .overflow_hidden()
+                            .child(div().min_w_0().truncate().child(name))
+                            .children(is_dir.then(|| {
+                                div()
+                                    .flex_none()
+                                    .typo(Role::Caption, tokens)
+                                    .text_color(tokens.text_muted)
+                                    .child(crate::i18n::parens(&format!(
+                                        "{}/{}",
+                                        row.done_files, row.total_files
+                                    )))
+                            }))
+                            .children(skipped_badge.map(|badge| {
+                                div()
+                                    .flex_none()
+                                    .typo(Role::Caption, tokens)
+                                    .text_color(tokens.caution)
+                                    .child(badge)
+                            })),
+                    )
+                    .when(!narrow && !size_label.is_empty(), |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .typo(Role::Caption, tokens)
+                                .text_color(tokens.text_muted)
+                                .child(size_label),
+                        )
+                    })
+                    .when(!narrow && !duration_label.is_empty(), |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .typo(Role::Caption, tokens)
+                                .text_color(tokens.text_muted)
+                                .child(duration_label),
+                        )
+                    })
+                    .when(!narrow, |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .typo(Role::Caption, tokens)
+                                .text_color(state_color)
+                                .child(state_text),
+                        )
+                    })
+                    .child(buttons),
+            )
+            .children(detail)
+            .context_menu(move |menu, _window, cx| {
+                super::view_dialogs::transfer_menu(
+                    menu,
+                    menu_direction,
+                    &menu_state,
+                    false,
+                    id,
+                    &menu_entity,
+                    cx,
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 历史记录展开后的详情区：保存/目标路径（下载/本地复制可点开文件夹）+ 复制路径、
+    /// 来源 → 目标、核对结果与平均速度、说明。
+    fn render_history_detail(
+        &self,
+        row: &super::TransferRow,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let id = row.id;
+        let can_open = super::menu::transfer_can_open_folder(row.direction, &row.state);
+        let target_prefix = match row.direction {
+            Direction::Download | Direction::LocalCopy => t(SftpViewMsg::SavedToPrefix),
+            Direction::Upload | Direction::RemoteCopy => t(SftpViewMsg::TargetPathPrefix),
+        };
+        let facts = row.facts();
+        let reconcile = queue::reconcile_summary(&facts, row.elapsed());
+
+        let target_line = (!row.target.is_empty()).then(|| {
+            let open_entity = entity.clone();
+            let copy_entity = entity;
+            let copy_path = row.target.clone();
+            let tip_path: SharedString = row.target.clone().into();
+            let path_div = div()
+                .id(("xfer-done-path", id))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .typo(Role::Caption, tokens)
+                .text_color(tokens.text_muted)
+                .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
+                .child(format!("{target_prefix}{}", row.target));
+            let path_el = if can_open {
+                path_div
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        open_entity.update(cx, |this, cx| this.reveal_transfer_target(id, cx));
+                    })
+                    .into_any_element()
+            } else {
+                path_div.into_any_element()
+            };
+            h_flex().gap_1().items_center().child(path_el).child(
+                Button::new(("xfer-copy-path", id))
+                    .ghost()
+                    .compact()
+                    .icon(Icon::new(IconName::Copy))
+                    .tooltip(t(SftpViewMsg::CopyPath))
+                    .on_click(move |_, _, cx| {
+                        copy_entity.update(cx, |this, cx| {
+                            this.copy_transfer_path(copy_path.clone(), cx)
+                        });
+                    }),
+            )
+        });
+
+        let route_tip: SharedString = format!("{} → {}", row.source, row.target).into();
+        v_flex()
+            .id(("xfer-detail", id))
+            .debug_selector(move || format!("xfer-detail-{id}"))
+            .pl_6()
+            .pr_1()
+            .py_1()
+            .gap_0p5()
+            .children(target_line)
+            .child(
+                div()
+                    .id(("xfer-route", id))
+                    .min_w_0()
+                    .truncate()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .tooltip(move |window, cx| Tooltip::new(route_tip.clone()).build(window, cx))
+                    .child(format!("{} → {}", row.source, row.target)),
+            )
+            .children(reconcile.map(|text| {
+                div()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(text)
+            }))
+            .children((!row.notes.is_empty()).then(|| {
+                v_flex().children(row.notes.iter().map(|note| {
+                    div()
+                        .typo(Role::Caption, tokens)
+                        .text_color(tokens.text_muted)
+                        .child(format!("· {note}"))
+                }))
+            }))
+            .into_any_element()
+    }
+}
+
+fn transfer_display_name(row: &super::TransferRow) -> String {
+    let is_dir = row.total_files > 1;
+    let name_source = if is_dir {
+        row.source.as_str()
+    } else {
+        row.current.as_deref().unwrap_or(row.source.as_str())
+    };
+    let cut = name_source.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    name_source[cut..].to_owned()
+}
+
+fn transfer_direction_icon(direction: Direction, tokens: &Tokens) -> Icon {
+    match direction {
+        Direction::Upload => Icon::new(IconName::ArrowUp)
+            .size_4()
+            .flex_none()
+            .text_color(rgb(FOLDER_COLOR)),
+        Direction::Download => Icon::new(IconName::ArrowDown)
+            .size_3p5()
+            .flex_none()
+            .text_color(rgb(LINK_COLOR)),
+        _ => Icon::new(IconName::Copy)
+            .size_3p5()
+            .flex_none()
+            .text_color(tokens.caution),
     }
 }
 
@@ -2327,6 +2834,25 @@ mod list_size_tests {
     use super::super::menu::Side;
     use super::super::model::{Entry, EntryKind, TargetKind};
     use crate::typography::Role;
+
+    #[test]
+    fn row_columns_hide_progressively_down_to_640px() {
+        // 宽窗口全开
+        let wide = super::row_columns(false, 1024.0);
+        assert!(wide.path && wide.eta && wide.speed);
+        // 820px：先隐藏路径，保留速度和剩余时间
+        let mid = super::row_columns(false, 820.0);
+        assert!(!mid.path && mid.eta && mid.speed);
+        // 720px：再隐藏剩余时间，保留速度
+        let tighter = super::row_columns(false, 720.0);
+        assert!(!tighter.path && !tighter.eta && tighter.speed);
+        // 640px 独立文件窗口最窄宽度：三个可选列全隐藏，仅留名称/大小/状态/按钮
+        let min_win = super::row_columns(false, 640.0);
+        assert!(!min_win.path && !min_win.eta && !min_win.speed);
+        // dock 紧凑视图一律隐藏可选列
+        let dock = super::row_columns(true, 1024.0);
+        assert!(!dock.path && !dock.eta && !dock.speed);
+    }
 
     #[test]
     fn drop_target_rows_require_utf8_and_support_directory_symlinks() {

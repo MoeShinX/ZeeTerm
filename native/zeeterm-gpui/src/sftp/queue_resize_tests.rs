@@ -353,3 +353,344 @@ fn dragging_in_a_short_window_stores_a_valid_height_that_a_tall_window_then_show
         h.content(cx)
     );
 }
+
+fn sample_transfer(
+    id: u64,
+    name: &str,
+    state: zeeterm_core::sftp::transfer::TransferState,
+    done_bytes: u64,
+    total_bytes: u64,
+) -> super::TransferRow {
+    let mut row = super::TransferRow::new(
+        id,
+        name.to_owned(),
+        zeeterm_core::sftp::transfer::Direction::Download,
+        None,
+        format!("/srv/{name}"),
+        format!("C:\\tmp\\{name}"),
+    );
+    row.state = state;
+    row.done_files = 1;
+    row.total_files = 1;
+    row.done_bytes = done_bytes;
+    row.total_bytes = total_bytes;
+    if row.state.is_terminal() {
+        row.finished = Some(std::time::Instant::now());
+    }
+    row
+}
+
+/// U78 窗口测试：历史行点一下展开、再点收起；点「清除已完成」只清历史且不触发展开。
+#[gpui::test]
+fn history_row_toggles_and_clear_button_does_not_toggle_history(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, cx| {
+        view.transfers.push(sample_transfer(
+            101,
+            "done-a.tar.gz",
+            TransferState::Done,
+            1024,
+            1024,
+        ));
+        view.transfers.push(sample_transfer(
+            102,
+            "failed-b.bin",
+            TransferState::Failed("network reset".into()),
+            200,
+            1024,
+        ));
+        cx.notify();
+    });
+    h.draw(cx);
+    h.draw(cx);
+
+    // 默认收起：不画历史行内部条目。
+    assert!(!h.read(cx, |v| v.queue_history_open));
+    {
+        let mut vcx = h.vcx(cx);
+        assert!(vcx.debug_bounds("sftp-xfer-101").is_none());
+        assert!(vcx.debug_bounds("sftp-xfer-102").is_some());
+    }
+
+    // 点历史行展开，再点收起。
+    {
+        let mut vcx = h.vcx(cx);
+        let pos = vcx
+            .debug_bounds("sftp-queue-history-toggle")
+            .expect("历史行")
+            .center();
+        vcx.simulate_click(pos, Modifiers::none());
+    }
+    h.draw(cx);
+    assert!(h.read(cx, |v| v.queue_history_open));
+    assert!(h.vcx(cx).debug_bounds("sftp-xfer-101").is_some());
+
+    {
+        let mut vcx = h.vcx(cx);
+        let pos = vcx
+            .debug_bounds("sftp-queue-history-toggle")
+            .expect("历史行")
+            .center();
+        vcx.simulate_click(pos, Modifiers::none());
+    }
+    h.draw(cx);
+    assert!(!h.read(cx, |v| v.queue_history_open));
+
+    // 收起状态下点「清除已完成」：清掉历史项、保留失败项，并且不能把历史组翻开。
+    {
+        let mut vcx = h.vcx(cx);
+        let clear = vcx
+            .debug_bounds("sftp-clear-finished")
+            .expect("清除按钮")
+            .center();
+        vcx.simulate_click(clear, Modifiers::none());
+    }
+    h.draw(cx);
+    assert!(!h.read(cx, |v| v.queue_history_open));
+    let remaining: Vec<u64> = h.read(cx, |v| v.transfers.iter().map(|r| r.id).collect());
+    assert_eq!(remaining, vec![102], "失败行留着，已完成历史清掉");
+}
+
+/// U78 窗口测试：行因为状态变化重排后，按钮仍按任务号 `row.id` 绑定，不会错点到别的任务。
+#[gpui::test]
+fn row_buttons_stay_bound_to_task_id_after_reordering(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, cx| {
+        view.transfers.push(sample_transfer(
+            201,
+            "first.bin",
+            TransferState::Failed("err-1".into()),
+            10,
+            100,
+        ));
+        view.transfers.push(sample_transfer(
+            202,
+            "second.bin",
+            TransferState::Running,
+            50,
+            100,
+        ));
+        cx.notify();
+    });
+    h.draw(cx);
+    h.draw(cx);
+
+    // 初始顺序：201 (Failed, 需要处理) 在 202 (Running, 进行中) 上面。
+    let y201_before = f32::from(
+        h.vcx(cx)
+            .debug_bounds("sftp-xfer-201")
+            .expect("201")
+            .origin
+            .y,
+    );
+    let y202_before = f32::from(
+        h.vcx(cx)
+            .debug_bounds("sftp-xfer-202")
+            .expect("202")
+            .origin
+            .y,
+    );
+    assert!(y201_before < y202_before);
+
+    // 状态反转：201 变成 Running，202 变成 Failed；画出来的顺序翻转，202 上移到第 0 行。
+    h.with(cx, |view, cx| {
+        view.transfers[0].state = TransferState::Running;
+        view.transfers[1].state = TransferState::Failed("err-2".into());
+        cx.notify();
+    });
+    h.draw(cx);
+    h.draw(cx);
+
+    let y201_after = f32::from(
+        h.vcx(cx)
+            .debug_bounds("sftp-xfer-201")
+            .expect("201")
+            .origin
+            .y,
+    );
+    let y202_after = f32::from(
+        h.vcx(cx)
+            .debug_bounds("sftp-xfer-202")
+            .expect("202")
+            .origin
+            .y,
+    );
+    assert!(y202_after < y201_after, "重排后失败的 202 排在上面");
+
+    // 点击 202 的「移除」按钮（id 为 xfer-remove-202）：清掉的必须是 202，201 完好保留。
+    {
+        let mut vcx = h.vcx(cx);
+        let btn = vcx
+            .debug_bounds("xfer-remove-202")
+            .expect("202 移除按钮")
+            .center();
+        vcx.simulate_click(btn, Modifiers::none());
+    }
+    h.draw(cx);
+    let remaining: Vec<u64> = h.read(cx, |v| v.transfers.iter().map(|r| r.id).collect());
+    assert_eq!(remaining, vec![201]);
+}
+
+/// U78 补充 1 C.2：独立文件窗口缩到最窄 640px 时，队列行内按钮不超出窗口右边界。
+#[gpui::test]
+fn standalone_queue_row_does_not_overflow_at_640px_width(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    cx.simulate_window_resize(h.window.into(), size(px(640.0), px(700.0)));
+    h.with(cx, |view, cx| {
+        view.dock = false;
+        let mut row = sample_transfer(
+            301,
+            "very-long-archive-name-for-narrow-standalone-window-check.tar.gz",
+            TransferState::Running,
+            994_000_000,
+            1_460_000_000,
+        );
+        row.speed_bps = 4_200_000;
+        row.eta_secs = Some(111);
+        view.transfers.push(row);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        h.draw(cx);
+    }
+    let mut vcx = h.vcx(cx);
+    let row_bounds = vcx.debug_bounds("sftp-xfer-301").expect("行");
+    let cancel_bounds = vcx.debug_bounds("xfer-cancel-301").expect("取消按钮");
+    assert!(
+        f32::from(cancel_bounds.right()) <= f32::from(row_bounds.right()) + 1.0,
+        "640px 窗口里取消按钮右沿 {:?} 不能超出所在行右沿 {:?}",
+        cancel_bounds.right(),
+        row_bounds.right()
+    );
+    assert!(
+        f32::from(cancel_bounds.right()) <= 640.0,
+        "640px 窗口里取消按钮不能溢出窗口：{:?}",
+        cancel_bounds.right()
+    );
+}
+
+/// U78 补充 1 A.2（界面）：点了取消后立即锁住暂停/继续/取消，终态或重试后再恢复。
+#[gpui::test]
+fn cancelling_row_locks_pause_resume_and_cancel_until_terminal(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, cx| {
+        view.transfers.push(sample_transfer(
+            401,
+            "archive.tar.gz",
+            TransferState::Paused,
+            20,
+            100,
+        ));
+        view.transfers[0].cancelling = true;
+        view.status = "before-click".to_owned();
+        cx.notify();
+    });
+    h.draw(cx);
+    h.draw(cx);
+
+    // cancelling 为 true 时，继续和取消按钮已禁用，点击不触发任何状态栏动作。
+    {
+        let mut vcx = h.vcx(cx);
+        let resume_btn = vcx
+            .debug_bounds("xfer-resume-401")
+            .expect("继续按钮")
+            .center();
+        vcx.simulate_click(resume_btn, Modifiers::none());
+        let cancel_btn = vcx
+            .debug_bounds("xfer-cancel-401")
+            .expect("取消按钮")
+            .center();
+        vcx.simulate_click(cancel_btn, Modifiers::none());
+    }
+    h.draw(cx);
+    assert!(h.read(cx, |v| v.transfers[0].cancelling));
+    assert_eq!(h.read(cx, |v| v.status.clone()), "before-click");
+
+    // 收到终态后清除 cancelling 标记。
+    h.with(cx, |view, cx| {
+        view.transfers[0].apply(&zeeterm_core::sftp::transfer::ProgressReport {
+            id: 401,
+            direction: zeeterm_core::sftp::transfer::Direction::Download,
+            state: TransferState::Cancelled,
+            total_files: 1,
+            done_files: 0,
+            skipped_files: 0,
+            skipped_bytes: 0,
+            total_bytes: 100,
+            done_bytes: 20,
+            speed_bps: 0,
+            eta_secs: None,
+            current: None,
+            notes: Vec::new(),
+        });
+        cx.notify();
+    });
+    h.draw(cx);
+    assert!(!h.read(cx, |v| v.transfers[0].cancelling));
+    assert_eq!(
+        h.read(cx, |v| v.transfers[0].state.clone()),
+        TransferState::Cancelled
+    );
+}
+
+/// U78 窄边栏（180px）：表头统计区有足够空间显示「进行中 1 · 失败 1」，不会被标题挤成单个字。
+#[gpui::test]
+fn narrow_sidebar_header_gives_stats_enough_room_at_180px(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    cx.simulate_window_resize(h.window.into(), size(px(180.0), px(700.0)));
+    h.with(cx, |view, cx| {
+        view.dock = true;
+        view.transfers.push(sample_transfer(
+            501,
+            "running.bin",
+            TransferState::Running,
+            40,
+            100,
+        ));
+        view.transfers.push(sample_transfer(
+            502,
+            "failed.bin",
+            TransferState::Failed("io error".into()),
+            0,
+            100,
+        ));
+        cx.notify();
+    });
+    for _ in 0..4 {
+        h.draw(cx);
+    }
+    let mut vcx = h.vcx(cx);
+    let header = vcx.debug_bounds("sftp-queue-toggle").expect("表头");
+    let stats = vcx.debug_bounds("sftp-queue-header-stats").expect("计数");
+    assert!(
+        f32::from(stats.size.width) >= 60.0,
+        "180px 窄栏表头计数宽度过窄：{:?}",
+        stats.size.width
+    );
+    assert!(
+        f32::from(stats.right()) <= f32::from(header.right()) + 1.0,
+        "计数右沿 {:?} 不能超出表头 {:?}",
+        stats.right(),
+        header.right()
+    );
+}

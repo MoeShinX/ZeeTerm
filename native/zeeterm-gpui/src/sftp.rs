@@ -28,7 +28,7 @@
 //! `engine.new_batch()` 开一个批次，任务用 `submit_in_batch` 排进去，批次里的任务结束后记住的
 //! 选择随之作废，下一次提交重新问。和 0.2.14 的批次语义一致。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 #[cfg(debug_assertions)]
 use std::path::Path;
@@ -290,6 +290,7 @@ enum SftpMsg {
     MenuTransferResume,
     MenuTransferCancel,
     MenuTransferOpenFolder,
+    MenuTransferRemove,
     OpsRemoteDirSwitching,
     // ---- 对话框 ----
     DialogNameEmpty,
@@ -519,6 +520,8 @@ enum SftpMsg {
     TransferClearedPrefix,
     TransferClearedSuffix,
     TransferNothingCleared,
+    TransferRemoved,
+    TransferPathCopied,
     TransferCannotResume,
     TransferRenameInvalidPrefix,
     TransferConflictPrefix,
@@ -576,7 +579,6 @@ enum SftpMsg {
     PropsRowPerms,
     PropsRowOwner,
     // ---- 传输队列 ----
-    QueueActiveSuffix,
     EtaMinuteUnit,
     EtaMinuteTail,
     EtaSecondUnit,
@@ -801,6 +803,7 @@ impl Msg for SftpMsg {
             Self::MenuTransferResume => "继续",
             Self::MenuTransferCancel => "取消",
             Self::MenuTransferOpenFolder => "打开所在文件夹",
+            Self::MenuTransferRemove => "移除",
             Self::OpsRemoteDirSwitching => "正在读取目标目录，请等列表加载完成后再上传",
             Self::DialogNameEmpty => "名字不能为空",
             Self::DialogNameSlash => "名字里不能有 /",
@@ -1028,7 +1031,9 @@ impl Msg for SftpMsg {
             Self::TransferCannotRetry => "这个任务现在不能重试",
             Self::TransferClearedPrefix => "清除了 ",
             Self::TransferClearedSuffix => " 个已结束的任务",
-            Self::TransferNothingCleared => "没有已结束的任务",
+            Self::TransferNothingCleared => "没有可清除的历史记录",
+            Self::TransferRemoved => "已移除传输记录",
+            Self::TransferPathCopied => "已复制路径",
             Self::TransferCannotResume => "这一对文件不能续传（目标不比源小）",
             Self::TransferRenameInvalidPrefix => "重命名的新名字不能用：",
             Self::TransferConflictPrefix => "同名文件处理：",
@@ -1083,7 +1088,6 @@ impl Msg for SftpMsg {
             Self::PropsRowMtime => "修改时间",
             Self::PropsRowPerms => "权限",
             Self::PropsRowOwner => "所有者",
-            Self::QueueActiveSuffix => " 个任务进行中 ",
             Self::EtaMinuteUnit => " 分 ",
             Self::EtaMinuteTail => " 分",
             Self::EtaSecondUnit => " 秒",
@@ -1330,6 +1334,7 @@ impl Msg for SftpMsg {
             Self::MenuTransferResume => "Resume",
             Self::MenuTransferCancel => "Cancel",
             Self::MenuTransferOpenFolder => "Open Containing Folder",
+            Self::MenuTransferRemove => "Remove",
             Self::OpsRemoteDirSwitching => {
                 "Loading target directory — wait for it to finish before uploading"
             }
@@ -1615,7 +1620,9 @@ impl Msg for SftpMsg {
             Self::TransferCannotRetry => "This task cannot be retried now",
             Self::TransferClearedPrefix => "Cleared ",
             Self::TransferClearedSuffix => " finished tasks",
-            Self::TransferNothingCleared => "There are no finished tasks",
+            Self::TransferNothingCleared => "No history entries to clear",
+            Self::TransferRemoved => "Removed transfer entry",
+            Self::TransferPathCopied => "Path copied",
             Self::TransferCannotResume => {
                 "This pair of files cannot be resumed (the target is not smaller than the source)"
             }
@@ -1674,7 +1681,6 @@ impl Msg for SftpMsg {
             Self::PropsRowMtime => "Modified",
             Self::PropsRowPerms => "Permissions",
             Self::PropsRowOwner => "Owner",
-            Self::QueueActiveSuffix => " task(s) in progress ",
             Self::EtaMinuteUnit => " min ",
             Self::EtaMinuteTail => " min",
             Self::EtaSecondUnit => " s",
@@ -1975,6 +1981,8 @@ struct TransferRow {
     notes: Vec<String>,
     /// 本任务说明里命中跳过类 `Reason::key()` 的条数（用于识别「有跳过内容的 Done」）。
     skipped_notes: usize,
+    /// 已点击取消、正在等引擎报终态：期间禁用暂停 / 继续 / 取消按钮，重试后恢复。
+    cancelling: bool,
     started: Instant,
     /// 第一次进入终态的时间（用来算用时和平均速度）。
     finished: Option<Instant>,
@@ -2009,6 +2017,7 @@ impl TransferRow {
             current: None,
             notes: Vec::new(),
             skipped_notes: 0,
+            cancelling: false,
             started: Instant::now(),
             finished: None,
         }
@@ -2032,11 +2041,13 @@ impl TransferRow {
             .collect();
         self.skipped_notes = queue::count_skipped_notes(&report.notes);
         if report.state.is_terminal() {
+            self.cancelling = false;
             self.finished.get_or_insert_with(Instant::now);
         } else {
-            // 重试把终态任务改回排队/运行：这一轮重新计时。
+            // 重试把终态任务改回排队/运行：这一轮重新计时，同时解除取消锁定。
             if self.finished.is_some() {
                 self.started = Instant::now();
+                self.cancelling = false;
             }
             self.finished = None;
         }
@@ -2108,6 +2119,10 @@ pub struct SftpDemo {
     transfers: Vec<TransferRow>,
     /// 传输队列展开着吗。
     queue_open: bool,
+    /// 队列里的历史组展开着吗（只记在当前视图里，不存设置，默认收起）。
+    queue_history_open: bool,
+    /// 展开了详情的历史记录（按任务号记，清掉行时一并清理）。
+    queue_expanded_history: HashSet<TransferId>,
     /// 队列内容区拖出来的固定高度（V2-U53，存本机设置）；`None` = 没拖过，按内容、最高 224。
     queue_height: Option<f32>,
     /// 正在拖文件列表和队列之间的拖动条。
@@ -2333,6 +2348,8 @@ impl SftpDemo {
             install_transfers: install_state::Registration::new(install_state::WorkKind::Transfers),
             transfers: Vec::new(),
             queue_open: true,
+            queue_history_open: false,
+            queue_expanded_history: HashSet::new(),
             queue_height: queue_resize::load_saved(),
             queue_drag: None,
             list_height: std::rc::Rc::new(std::cell::Cell::new(0.0)),

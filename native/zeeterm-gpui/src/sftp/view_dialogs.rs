@@ -317,14 +317,14 @@ pub(super) fn transfer_menu(
     menu: PopupMenu,
     direction: zeeterm_core::sftp::transfer::Direction,
     state: &zeeterm_core::sftp::transfer::TransferState,
+    cancelling: bool,
     id: zeeterm_core::sftp::transfer::TransferId,
     entity: &Entity<SftpDemo>,
-    _window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let tokens = Tokens::current(cx);
     let mut menu = menu.min_w(px(140.0));
-    for node in build_transfer_menu(direction, state) {
+    for node in build_transfer_menu(direction, state, cancelling) {
         if let MenuNode::Item { action, label, .. } = node {
             let entity = entity.clone();
             menu = menu.item(

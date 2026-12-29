@@ -10,7 +10,6 @@ use crate::i18n::{Msg, t};
 
 /// 本文件（传输队列归组与计数）自己的文案。
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 enum QueueMsg {
     StatActive,
     StatNeedsAnswer,
@@ -112,14 +111,12 @@ pub(super) fn count_skipped_notes(notes: &[Reason]) -> usize {
 }
 
 /// 这一行总共跳过了多少项（目标已存在跳过的文件数 + 规划/遍历跳过的链接与非 UTF-8 条数）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn row_skipped_count(row: &RowFacts<'_>) -> usize {
     (row.skipped_files as usize).saturating_add(row.skipped_notes)
 }
 
 /// 队列显示分组顺序：1 需要处理 → 2 进行中 → 3 暂停/等重连 → 4 排队 → 5 历史（默认收起）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum QueueGroup {
     Attention,
     Active,
@@ -129,7 +126,6 @@ pub(super) enum QueueGroup {
 }
 
 /// 这一行归到哪一组。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn row_group(row: &RowFacts<'_>) -> QueueGroup {
     match row.state {
         TransferState::Failed(_) | TransferState::WaitingConflict => QueueGroup::Attention,
@@ -144,14 +140,12 @@ pub(super) fn row_group(row: &RowFacts<'_>) -> QueueGroup {
 }
 
 /// 这一行是否属于历史组（「清除历史」只清这一组）。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_history_row(row: &RowFacts<'_>) -> bool {
     row_group(row) == QueueGroup::History
 }
 
 /// 按组归类后的原始下标：绝不重排底层 `self.transfers`。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct GroupedQueue {
     /// 前 4 组（需要处理 / 进行中 / 暂停与等重连 / 排队），按组顺序、组内按加入顺序。
     pub(super) visible: Vec<usize>,
@@ -165,7 +159,6 @@ pub(super) struct GroupedQueue {
 
 /// 计算显示顺序，返回原始下标切片。`expand_history = false` 时历史组不排序，
 /// 只在单次扫描中找出条数和最近完成的一条 `Done`。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn group_rows(rows: &[RowFacts<'_>], expand_history: bool) -> GroupedQueue {
     let mut attention = Vec::new();
     let mut active = Vec::new();
@@ -230,7 +223,6 @@ pub(super) fn group_rows(rows: &[RowFacts<'_>], expand_history: bool) -> Grouped
 
 /// 表头计数项的种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum StatKind {
     Active,
     NeedsAnswer,
@@ -244,7 +236,6 @@ pub(super) enum StatKind {
 
 /// 表头计数项的文字语义色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum StatTone {
     Accent,
     Caution,
@@ -254,13 +245,11 @@ pub(super) enum StatTone {
 
 /// 表头里一条非零状态计数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct StatItem {
     pub(super) kind: StatKind,
     pub(super) count: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl StatItem {
     pub(super) fn tone(self) -> StatTone {
         match self.kind {
@@ -292,7 +281,6 @@ impl StatItem {
 
 /// 队列各状态汇总与总速度（表头不再显示总百分比）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct QueueCounts {
     pub(super) active: usize,
     pub(super) needs_answer: usize,
@@ -308,7 +296,6 @@ pub(super) struct QueueCounts {
     pub(super) running_speed_bps: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl QueueCounts {
     pub(super) fn from_rows(rows: &[RowFacts<'_>]) -> Self {
         let mut counts = Self {
@@ -477,13 +464,11 @@ impl QueueCounts {
 }
 
 /// 历史行「最近：文件名」。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recent_done_text(name: &str) -> String {
     format!("{}{name}", t(QueueMsg::RecentPrefix))
 }
 
 /// 展开后的历史记录行上「跳过 N 个」标记。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn row_skipped_label(skipped_count: usize) -> Option<String> {
     if skipped_count == 0 {
         return None;
@@ -496,7 +481,6 @@ pub(super) fn row_skipped_label(skipped_count: usize) -> Option<String> {
 }
 
 /// 展开后的历史单行里用的紧凑用时。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn elapsed_compact(elapsed: Option<Duration>) -> String {
     let Some(elapsed) = elapsed else {
         return String::new();
@@ -507,30 +491,6 @@ pub(super) fn elapsed_compact(elapsed: Option<Duration>) -> String {
     } else {
         eta_text(Some(secs))
     }
-}
-
-/// 队列摘要（将在 S3 切换表头后移除）。
-pub(super) fn queue_summary(rows: &[RowFacts<'_>]) -> Option<(usize, u32, String)> {
-    let active: Vec<&RowFacts<'_>> = rows.iter().filter(|r| !r.state.is_terminal()).collect();
-    if active.is_empty() {
-        return None;
-    }
-    let total: u64 = active.iter().map(|r| r.total_bytes).sum();
-    let done: u64 = active.iter().map(|r| r.done_bytes).sum();
-    let percent = if total > 0 {
-        ((done as f64 / total as f64) * 100.0).floor().min(100.0) as u32
-    } else {
-        0
-    };
-    Some((
-        active.len(),
-        percent,
-        format!(
-            "{}{}{percent}%",
-            active.len(),
-            t(super::SftpMsg::QueueActiveSuffix)
-        ),
-    ))
 }
 
 /// 这一行的进度百分比（0~100）。
