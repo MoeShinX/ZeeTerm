@@ -755,6 +755,8 @@ pub mod keys {
         OD_UPLOAD_URL_BAD = "onedrive.upload_url_bad";
         OD_UPLOAD_NOT_HTTPS = "onedrive.upload_not_https";
         BK_TOO_MANY = "backup.too_many";
+        BK_WRITTEN_EMPTY = "backup.written_empty";
+        BK_SAFETY_UNREADABLE = "backup.safety_unreadable";
         BK_PATH_BAD = "backup.path_bad";
         BK_NOT_BACKUP = "backup.not_backup";
         BK_OUTSIDE_DIR = "backup.outside_dir";
