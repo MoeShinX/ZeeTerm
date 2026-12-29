@@ -5888,3 +5888,130 @@ async fn uploading_a_sparse_multi_level_directory_creates_every_ancestor_dir() {
         assert!(mem.remote_dir_exists(dir), "目录未建出：{dir}");
     }
 }
+
+/// U78 返工 R3：有临时文件记录、取消时通道卡住，`reap_all_parts` 只能跑一遍、共享通道只能重置一次，
+/// 且 `Cancelled` 必须在清理结束后才报给界面。
+#[tokio::test]
+async fn cancelling_a_paused_job_with_stalled_channel_resets_only_once() {
+    struct StallPairEndpoints {
+        inner: Arc<MemoryEndpoints>,
+        stall_pair: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::sftp::transfer::backend::RemoteLister for StallPairEndpoints {
+        fn list_dir<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> crate::ssh::BoxFuture<'a, Result<Vec<crate::sftp::fs::DirEntry>, SftpError>> {
+            self.inner.list_dir(path)
+        }
+
+        fn stat_remote<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> crate::ssh::BoxFuture<'a, Result<russh_sftp::protocol::FileAttributes, SftpError>>
+        {
+            self.inner.stat_remote(path)
+        }
+    }
+
+    impl TransferEndpoints for StallPairEndpoints {
+        fn pair<'a>(
+            &'a self,
+            direction: Direction,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            owner: &'a str,
+        ) -> crate::ssh::BoxFuture<'a, Result<crate::sftp::transfer::backend::FilePair, SftpError>>
+        {
+            if self.stall_pair.load(Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            self.inner.pair(direction, peer, source, target, owner)
+        }
+
+        fn plan_remote_copy<'a>(
+            &'a self,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            recursive: bool,
+        ) -> crate::ssh::BoxFuture<'a, Result<plan::TransferPlan, SftpError>> {
+            self.inner.plan_remote_copy(peer, source, target, recursive)
+        }
+
+        fn create_target_dir<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> crate::ssh::BoxFuture<'a, Result<(), SftpError>> {
+            self.inner.create_target_dir(path)
+        }
+
+        fn reset<'a>(&'a self) -> crate::ssh::BoxFuture<'a, ()> {
+            self.inner.reset()
+        }
+
+        fn server_identity<'a>(&'a self) -> crate::ssh::BoxFuture<'a, Result<String, SftpError>> {
+            self.inner.server_identity()
+        }
+    }
+
+    let root = temp_root("u78-r3-stalled-cancel");
+    let src = root.join("big.bin");
+    std::fs::write(&src, vec![0x5Au8; 2 * 1024 * 1024]).unwrap();
+
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let stall_pair = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoints = Arc::new(StallPairEndpoints {
+        inner: mem.clone(),
+        stall_pair: Arc::clone(&stall_pair),
+    });
+    let (engine, mut events) = TransferEngine::new(
+        endpoints,
+        Arc::new(OverwriteAll),
+        TransferOptions {
+            chunk_len: Some(1024),
+            in_flight: 1,
+            ..local_options()
+        },
+    );
+
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: src.display().to_string(),
+        target: "/remote/big.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    // 等它真正写出临时文件后再暂停。
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while mem.remote_part_files("/remote/big.bin").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("应写出临时文件");
+    assert!(engine.pause(id));
+    let mut history = Vec::new();
+    wait_event_for(&mut events, id, &mut history, |r| {
+        r.state == TransferState::Paused
+    })
+    .await;
+
+    // 模拟通道卡死，再取消任务。
+    stall_pair.store(true, Ordering::SeqCst);
+    assert!(engine.cancel(id));
+    let finished = drain_until_finished(&mut events, id, Duration::from_secs(5)).await;
+    assert_eq!(finished.state, TransferState::Cancelled);
+    // 清理必须在报 Cancelled 之前完成（此时 reset 已经发生过 1 次）。
+    assert_eq!(mem.reset_count(), 1, "报 Cancelled 前应已完成一次清理重置");
+    // 等后台 run_job 彻底退出，确认末尾不会再跑第二遍 reap_all_parts 触发第二次 reset。
+    let state = engine.jobs.lock().unwrap().get(&id).cloned().unwrap();
+    let _run_done = state.run_lock.lock().await;
+    assert_eq!(
+        mem.reset_count(),
+        1,
+        "通道卡住时取消只能重置共享通道一次，不能跑两遍 reap_all_parts"
+    );
+}

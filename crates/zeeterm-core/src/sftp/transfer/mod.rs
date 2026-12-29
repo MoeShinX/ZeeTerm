@@ -815,21 +815,24 @@ impl TransferEngine {
     async fn run_job(self: Arc<Self>, state: Arc<JobState>, prefer_resume: bool) {
         // 上一轮还没退出时（例如刚看到 Failed 事件就点了重试），这一轮在这里等。
         let _run = state.run_lock.lock().await;
-        Arc::clone(&self)
+        let reaped = Arc::clone(&self)
             .run_job_locked(Arc::clone(&state), prefer_resume)
             .await;
         // 取消是终点：不管在哪一步取消的，任务记着的临时文件（含上一次失败尝试用别的名字留下的、
         // 还没轮到的文件的）都不会再有人用，统一在这里清。失败不清：留着给重试续传。
-        if self.state_of(&state) == TransferState::Cancelled {
+        // `run_job_locked` 里已经在报 `Cancelled` 之前清过一遍的就不再清：通道卡住时第二遍会再等 1 秒、
+        // 再重置一次共享通道，打断刚恢复的其他任务（U78 返工 R3）。
+        if !reaped && self.state_of(&state) == TransferState::Cancelled {
             self.reap_all_parts(&state).await;
         }
     }
 
-    async fn run_job_locked(self: Arc<Self>, state: Arc<JobState>, prefer_resume: bool) {
+    /// 返回 `true` 表示取消路径上已经调用过 `reap_all_parts`（调用方不要再清一遍）。
+    async fn run_job_locked(self: Arc<Self>, state: Arc<JobState>, prefer_resume: bool) -> bool {
         // 排队期间就被取消了：连规划都不用做（更不能建目录）。
         if state.is_cancelled() {
             self.finish_with_error(&state, SftpError::Cancelled);
-            return;
+            return false;
         }
         self.set_state(&state, TransferState::Planning);
         self.emit(&state, true);
@@ -839,13 +842,13 @@ impl TransferEngine {
             Ok(plan) => plan,
             Err(err) => {
                 self.finish_with_error(&state, err);
-                return;
+                return false;
             }
         };
         // 同步的规划（本地树）中途没法打断，做完之后补一次检查，免得接着去建目录。
         if state.is_cancelled() {
             self.finish_with_error(&state, SftpError::Cancelled);
-            return;
+            return false;
         }
         {
             let mut progress = self.lock_progress(&state);
@@ -860,7 +863,7 @@ impl TransferEngine {
         // 先建目录（目标端）。
         if let Err(err) = self.create_dirs(&state, &plan).await {
             self.finish_with_error(&state, err);
-            return;
+            return false;
         }
 
         let mut failed: Option<SftpError> = None;
@@ -888,7 +891,7 @@ impl TransferEngine {
                 self.reap_all_parts(&state).await;
                 self.set_state(&state, TransferState::Cancelled);
                 self.emit(&state, true);
-                return;
+                return true;
             }
             // 已经开传过的任务从暂停回来：立刻回到「传输中」，即使等名额也不跳回「排队中」；
             // 还没开传过的任务交给下面的抢名额决定报「传输中」还是重新报「排队中」。
@@ -922,7 +925,7 @@ impl TransferEngine {
                                     self.reap_all_parts(&state).await;
                                     self.set_state(&state, TransferState::Cancelled);
                                     self.emit(&state, true);
-                                    return;
+                                    return true;
                                 }
                                 file::ControlState::Paused => {
                                     // 不占名额，回到循环开头进 wait_while_paused 立刻报 Paused。
@@ -938,7 +941,7 @@ impl TransferEngine {
                                     self.reap_all_parts(&state).await;
                                     self.set_state(&state, TransferState::Cancelled);
                                     self.emit(&state, true);
-                                    return;
+                                    return true;
                                 }
                                 file::ControlState::Paused => {
                                     drop(permit);
@@ -955,7 +958,7 @@ impl TransferEngine {
                             Err(_) => {
                                 self.set_state(&state, TransferState::Cancelled);
                                 self.emit(&state, true);
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -987,7 +990,7 @@ impl TransferEngine {
                 Err(SftpError::Cancelled) => {
                     self.set_state(&state, TransferState::Cancelled);
                     self.emit(&state, true);
-                    return;
+                    return false;
                 }
                 Err(err) => {
                     failed = Some(err);
@@ -1009,6 +1012,7 @@ impl TransferEngine {
         };
         self.set_state(&state, final_state);
         self.emit(&state, true);
+        false
     }
 
     /// 展开任务（按方向走本地树或远端树）。
