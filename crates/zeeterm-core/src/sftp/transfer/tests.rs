@@ -5831,3 +5831,60 @@ async fn partial_skip_reports_skipped_files_and_planned_bytes() {
     assert_eq!(mem.remote_contents("/remote/bundle/a.bin"), b"old");
     assert_eq!(mem.remote_contents("/remote/bundle/b.bin"), b"4567");
 }
+
+/// U79 S1：内存后端 `create_target_dir` 要求父目录已存在；上传仅有子目录的中间层和嵌套空目录必须成功。
+#[tokio::test]
+async fn uploading_a_sparse_multi_level_directory_creates_every_ancestor_dir() {
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    // 校验内存后端确实会拒绝父目录不存在的 mkdir。
+    let err = mem
+        .create_target_dir("/remote/missing_parent/child")
+        .await
+        .expect_err("父目录不存在必须报错");
+    assert!(matches!(err, SftpError::NotFound { .. }), "{err:?}");
+
+    let root = temp_root("u79-s1-sparse-upload");
+    std::fs::create_dir_all(root.join("top").join("leaf")).unwrap();
+    std::fs::write(root.join("top").join("leaf").join("data.bin"), b"123").unwrap();
+    std::fs::create_dir_all(root.join("src").join("main").join("java")).unwrap();
+    std::fs::write(
+        root.join("src").join("main").join("java").join("App.java"),
+        b"class App {}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("empty_outer").join("empty_inner").join("deep")).unwrap();
+
+    let (engine, mut events) =
+        TransferEngine::new(mem.clone(), Arc::new(OverwriteAll), local_options());
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: root.display().to_string(),
+        target: "/remote/fresh".into(),
+        peer: None,
+        recursive: true,
+    });
+    let report = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(report.state, TransferState::Done, "{report:?}");
+    assert_eq!(report.done_files, 2);
+    assert_eq!(
+        mem.remote_contents("/remote/fresh/top/leaf/data.bin"),
+        b"123"
+    );
+    assert_eq!(
+        mem.remote_contents("/remote/fresh/src/main/java/App.java"),
+        b"class App {}"
+    );
+    for dir in [
+        "/remote/fresh",
+        "/remote/fresh/top",
+        "/remote/fresh/top/leaf",
+        "/remote/fresh/src",
+        "/remote/fresh/src/main",
+        "/remote/fresh/src/main/java",
+        "/remote/fresh/empty_outer",
+        "/remote/fresh/empty_outer/empty_inner",
+        "/remote/fresh/empty_outer/empty_inner/deep",
+    ] {
+        assert!(mem.remote_dir_exists(dir), "目录未建出：{dir}");
+    }
+}

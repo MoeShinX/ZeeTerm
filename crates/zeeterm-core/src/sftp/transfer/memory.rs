@@ -7,7 +7,7 @@
 // 这里再 panic 让测试失败正合适；不把测试辅助当生产代码去包装成错误返回。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +32,9 @@ fn write_into(fs: &MemoryFs, path: &str, offset: u64, data: &[u8]) {
 #[derive(Default)]
 pub(crate) struct MemoryFs {
     pub(crate) files: Mutex<HashMap<String, Vec<u8>>>,
+    /// 已存在的远端目录（规范化后不带尾斜杠，根目录为 `"/"`），用于模拟真实 SFTP `mkdir`
+    /// 不会自动建父目录的行为。
+    pub(crate) dirs: Mutex<HashSet<String>>,
     /// 文件的权限位（`attributes()` 返回；没登记的是 0o644）。
     pub(crate) modes: Mutex<HashMap<String, u32>>,
     /// 引擎对目标端点的权限相关调用（路径、`create` / `prepare`、参数），按调用顺序：
@@ -593,11 +596,47 @@ pub struct MemoryEndpoints {
     identity: String,
 }
 
+/// 规范化远端目录路径：去掉尾斜杠，根路径保留 `"/"`。
+fn normalize_remote_dir(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 返回规范化远端路径的父目录；`"/"` 返回 `None`。
+fn parent_remote_dir(norm: &str) -> Option<String> {
+    if norm == "/" {
+        return None;
+    }
+    match norm.rfind('/') {
+        Some(0) | None => Some("/".to_owned()),
+        Some(idx) => Some(norm[..idx].to_owned()),
+    }
+}
+
+/// 往内存目录表里登记 `dir` 及其全部祖先目录（仅用于测试夹具初始化和 `put_remote`）。
+fn seed_dir_ancestors(fs: &MemoryFs, dir: &str) {
+    let mut dirs = fs.dirs.lock().expect("锁");
+    dirs.insert("/".to_owned());
+    let norm = normalize_remote_dir(dir);
+    let mut cur = String::new();
+    for part in norm.split('/').filter(|part| !part.is_empty()) {
+        cur.push('/');
+        cur.push_str(part);
+        dirs.insert(cur.clone());
+    }
+}
+
 impl MemoryEndpoints {
     /// `remote_root` 是"远端"的根路径前缀（内存里的键就是 `<root>/...`）。
     pub fn new(remote_root: &str) -> Self {
+        let remote = MemoryEndpoint::new(remote_root, Vec::new());
+        seed_dir_ancestors(&remote.fs, remote_root);
         Self {
-            remote: MemoryEndpoint::new(remote_root, Vec::new()),
+            remote,
             resets: Arc::new(AtomicU64::new(0)),
             identity: format!("memory@{}:22", uuid::Uuid::new_v4().simple()),
         }
@@ -615,7 +654,16 @@ impl MemoryEndpoints {
 
     /// 直接往"远端"放一个文件（造测试数据用）。
     pub fn put_remote(&self, path: &str, contents: Vec<u8>) {
+        if let Some(parent) = parent_remote_dir(&normalize_remote_dir(path)) {
+            seed_dir_ancestors(&self.remote.fs, &parent);
+        }
         write_into(&self.remote.fs, path, 0, &contents);
+    }
+
+    /// "远端"是否已经建出了这个目录。
+    pub fn remote_dir_exists(&self, path: &str) -> bool {
+        let norm = normalize_remote_dir(path);
+        self.remote.fs.dirs.lock().expect("锁").contains(&norm)
     }
 
     /// 直接把"远端"的一个文件删掉（模拟别的程序删了它）。
@@ -725,8 +773,9 @@ impl crate::sftp::transfer::backend::RemoteLister for MemoryEndpoints {
         Box::pin(async move {
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let files = self.remote.fs.files.lock().expect("锁");
+            let dirs = self.remote.fs.dirs.lock().expect("锁");
             let mut names: Vec<String> = Vec::new();
-            for key in files.keys() {
+            for key in files.keys().chain(dirs.iter()) {
                 if let Some(rest) = key.strip_prefix(&prefix) {
                     let name = rest.split('/').next().unwrap_or_default().to_owned();
                     if !name.is_empty() && !names.contains(&name) {
@@ -738,7 +787,8 @@ impl crate::sftp::transfer::backend::RemoteLister for MemoryEndpoints {
             let mut entries = Vec::new();
             for name in names {
                 let full = format!("{prefix}{name}");
-                let is_dir = files.keys().any(|key| key.starts_with(&format!("{full}/")));
+                let is_dir = dirs.contains(&full)
+                    || files.keys().any(|key| key.starts_with(&format!("{full}/")));
                 entries.push(crate::sftp::fs::DirEntry {
                     name: name.clone(),
                     path: full.clone(),
@@ -792,7 +842,9 @@ impl crate::sftp::transfer::backend::RemoteLister for MemoryEndpoints {
                 return Ok(attrs);
             }
             let prefix = format!("{}/", path.trim_end_matches('/'));
-            if files.keys().any(|key| key.starts_with(&prefix)) {
+            let norm = normalize_remote_dir(path);
+            let dirs = self.remote.fs.dirs.lock().expect("锁");
+            if dirs.contains(&norm) || files.keys().any(|key| key.starts_with(&prefix)) {
                 attrs.set_dir(true);
                 return Ok(attrs);
             }
@@ -879,10 +931,24 @@ impl crate::sftp::transfer::backend::TransferEndpoints for MemoryEndpoints {
 
     fn create_target_dir<'a>(
         &'a self,
-        _path: &'a str,
+        path: &'a str,
     ) -> crate::ssh::BoxFuture<'a, Result<(), SftpError>> {
-        // 内存里的"目录"是从键推出来的，不需要真的建。
-        Box::pin(async move { Ok(()) })
+        // 和真实 OpenSSH sftp-server 一致：目标目录已存在返回成功，父目录不存在报 NotFound。
+        Box::pin(async move {
+            let norm = normalize_remote_dir(path);
+            let mut dirs = self.remote.fs.dirs.lock().expect("锁");
+            if norm == "/" || dirs.contains(&norm) {
+                return Ok(());
+            }
+            let parent = parent_remote_dir(&norm).unwrap_or_else(|| "/".to_owned());
+            if !dirs.contains(&parent) {
+                return Err(SftpError::NotFound {
+                    path: path.to_owned(),
+                });
+            }
+            dirs.insert(norm);
+            Ok(())
+        })
     }
 
     fn reset<'a>(&'a self) -> crate::ssh::BoxFuture<'a, ()> {
