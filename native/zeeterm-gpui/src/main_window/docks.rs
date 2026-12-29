@@ -1488,11 +1488,43 @@ impl MainWindow {
         false
     }
 
-    pub(crate) fn do_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 真正退出：先把所有未保存编辑器的草稿并行刷盘（共用 3 秒截止时间），这一步在 `finalize_quit`
+    /// 收掉终端和连接之前。写失败或超时时不退出、弹窗列文件（系统关机 / 注销时不弹窗）。
+    /// 返回 `true` 表示继续退出，`false` 表示已弹窗拦下退出。
+    pub(crate) fn do_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let failures = self.flush_unsaved_editor_drafts(crate::remote_editor::QUIT_FLUSH_WAIT, cx);
+        if !failures.is_empty() && !is_system_shutting_down() {
+            self.modal = Some(Modal::DraftFlushFailed(super::editor_tabs::DraftFlushAsk {
+                failures,
+            }));
+            cx.notify();
+            return false;
+        }
+        self.skip_shutdown_draft_flush = true;
         self.finalize_quit(window, cx);
         cx.quit();
+        true
     }
+}
 
+/// 系统正在关机或注销：退出时不能弹窗拦住系统，尽力落盘后直接退（U79 D3）。
+pub(crate) fn is_system_shutting_down() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetSystemMetrics` 只读系统状态，不接受指针。
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_SHUTTINGDOWN,
+            ) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+impl MainWindow {
     /// 窗口真正关闭：AI 会话、文件视图的连接都收尾。
     pub(super) fn shutdown_docks(&mut self, cx: &mut Context<Self>) {
         self.docks.ai = None;

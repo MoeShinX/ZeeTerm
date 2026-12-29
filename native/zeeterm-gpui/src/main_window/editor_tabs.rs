@@ -10,6 +10,8 @@
 //!
 //! 编辑器本身在 `remote_editor`。
 
+use std::time::{Duration, Instant};
+
 use ::gpui::{App, MouseButton, SharedString, Subscription, Window, px};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,7 +25,9 @@ use super::nav::MainView;
 use crate::app_theme::Tokens;
 use crate::i18n::{Msg, t};
 use crate::icons::Ico;
-use crate::remote_editor::{CloseSave, EditorEvent, OpenSpec, Phase, RemoteEditor};
+use crate::remote_editor::{
+    CloseSave, EditorEvent, FlushResult, OpenSpec, Phase, QUIT_FLUSH_WAIT, RemoteEditor, wait_flush,
+};
 
 /// 本文件（编辑器标签、未保存修改确认）的界面文案。文件名、主机名、路径、保存失败原因来自
 /// 用户、远端或核心库，照原样显示。
@@ -52,6 +56,11 @@ enum EditorTabMsg {
     DontSave,
     Saving,
     Save,
+    DraftFlushTitle,
+    DraftFlushBody,
+    DraftFlushTimedOut,
+    DraftFlushRetry,
+    DraftFlushQuitAnyway,
 }
 
 impl Msg for EditorTabMsg {
@@ -80,6 +89,13 @@ impl Msg for EditorTabMsg {
             Self::DontSave => "不保存",
             Self::Saving => "保存中…",
             Self::Save => "保存",
+            Self::DraftFlushTitle => "有草稿没能保存",
+            Self::DraftFlushBody => {
+                "退出前以下文件的草稿没能写到磁盘，现在退出可能丢失未保存的修改："
+            }
+            Self::DraftFlushTimedOut => "写入超时（超过 3 秒）",
+            Self::DraftFlushRetry => "重试",
+            Self::DraftFlushQuitAnyway => "仍然退出",
         }
     }
 
@@ -114,6 +130,13 @@ impl Msg for EditorTabMsg {
             Self::DontSave => "Don't Save",
             Self::Saving => "Saving…",
             Self::Save => "Save",
+            Self::DraftFlushTitle => "Some drafts could not be saved",
+            Self::DraftFlushBody => {
+                "Before quitting, drafts for these files could not be written to disk. Quitting now may lose unsaved changes:"
+            }
+            Self::DraftFlushTimedOut => "timed out (over 3 seconds)",
+            Self::DraftFlushRetry => "Retry",
+            Self::DraftFlushQuitAnyway => "Quit Anyway",
         }
     }
 }
@@ -142,6 +165,19 @@ pub struct UnsavedAsk {
     /// 选了「保存」，正在等保存结果。
     pub busy: bool,
     pub error: Option<String>,
+}
+
+/// 退出前刷草稿失败 / 超时的一个文件（U79 D3）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftFlushFailure {
+    pub name: String,
+    pub path: String,
+    pub reason: String,
+}
+
+/// 退出前有草稿没落盘：不退出、列出失败的文件，给「重试」「仍然退出」「取消」。
+pub struct DraftFlushAsk {
+    pub failures: Vec<DraftFlushFailure>,
 }
 
 /// 询问里一个文件的说法：文件名 + 路径（路径只在出错时有用）。
@@ -580,20 +616,102 @@ impl MainWindow {
         self.modal = None;
         match purpose {
             UnsavedPurpose::CloseTab(id) => self.do_close_editor_tab(id, false, window, cx),
-            UnsavedPurpose::Quit => self.do_quit(window, cx),
+            UnsavedPurpose::Quit => {
+                self.do_quit(window, cx);
+            }
         }
         cx.notify();
     }
 
-    /// 窗口真正关闭（退出）：编辑器收尾。没保存的内容先落草稿并等写线程处理完，下次启动能找回来。
-    pub(super) fn shutdown_editors(&mut self, cx: &mut Context<Self>) {
-        for tab in self.docks.editor_tabs.drain(..) {
-            tab.view.update(cx, |view, cx| {
-                if view.has_unsaved(cx) {
-                    view.persist_draft_now(cx);
-                }
-                view.shutdown();
+    /// 退出前：给所有没保存的编辑器标签**并行**发草稿保存，并用**同一个**截止时间等它们落盘（U79 D3）。
+    /// 用户已经选了「不保存」的标签 `has_unsaved` 为假，不会再写也不再提示。
+    pub(crate) fn flush_unsaved_editor_drafts(
+        &mut self,
+        timeout: Duration,
+        cx: &mut Context<Self>,
+    ) -> Vec<DraftFlushFailure> {
+        let tabs: Vec<Entity<RemoteEditor>> = self
+            .docks
+            .editor_tabs
+            .iter()
+            .map(|tab| tab.view.clone())
+            .collect();
+        let mut pending = Vec::new();
+        for view in tabs {
+            let unsaved = view.update(cx, |editor, cx| editor.has_unsaved(cx));
+            if !unsaved {
+                continue;
+            }
+            let (name, path, ack) = view.update(cx, |editor, cx| {
+                let ack = editor.start_quit_draft_flush(cx);
+                (editor.file_name(), editor.path().to_owned(), ack)
             });
+            pending.push((name, path, view, ack));
+        }
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let deadline = Instant::now() + timeout;
+        let mut failures = Vec::new();
+        for (name, path, view, ack) in pending {
+            let result = match ack {
+                Some(rx) => wait_flush(&rx, deadline),
+                None => FlushResult::TimedOut,
+            };
+            view.update(cx, |editor, cx| editor.drain_draft_outcomes(cx));
+            match result {
+                FlushResult::Done => {}
+                FlushResult::Failed(reason) => {
+                    failures.push(DraftFlushFailure { name, path, reason });
+                }
+                FlushResult::TimedOut => {
+                    failures.push(DraftFlushFailure {
+                        name,
+                        path,
+                        reason: t(EditorTabMsg::DraftFlushTimedOut).to_owned(),
+                    });
+                }
+            }
+        }
+        failures
+    }
+
+    /// 系统关机 / 注销 / 应用退出钩子：不弹窗，尽力并行刷盘（共用 3 秒截止时间）。
+    pub(crate) fn flush_editor_drafts_best_effort(&mut self, cx: &mut Context<Self>) {
+        if self.docks.editor_tabs.is_empty() {
+            return;
+        }
+        let _ = self.flush_unsaved_editor_drafts(QUIT_FLUSH_WAIT, cx);
+        self.skip_shutdown_draft_flush = true;
+    }
+
+    /// 退出前草稿失败对话框上的「重试」。
+    pub(crate) fn retry_quit_draft_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.do_quit(window, cx);
+        cx.notify();
+    }
+
+    /// 退出前草稿失败对话框上的「仍然退出」：不等草稿，直接收尾退出。
+    pub(crate) fn quit_ignoring_draft_failures(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = None;
+        self.skip_shutdown_draft_flush = true;
+        self.finalize_quit(window, cx);
+        cx.quit();
+    }
+
+    /// 窗口真正关闭（退出）：编辑器收尾。如果调用方还没刷过草稿（例如直接走 `on_close`），
+    /// 并行刷盘共用 3 秒截止时间，再释放所有编辑器。
+    pub(super) fn shutdown_editors(&mut self, cx: &mut Context<Self>) {
+        if !self.skip_shutdown_draft_flush {
+            let _ = self.flush_unsaved_editor_drafts(QUIT_FLUSH_WAIT, cx);
+        }
+        for tab in self.docks.editor_tabs.drain(..) {
+            tab.view.update(cx, |view, _| view.shutdown());
         }
         self.docks.active_editor = None;
     }
@@ -790,6 +908,95 @@ impl MainWindow {
             )
             .into_any_element()
     }
+
+    pub(super) fn draft_flush_failed_body(
+        &self,
+        ask: &DraftFlushAsk,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::widgets::{ButtonLook, text_button};
+        let cancel = cx.entity();
+        let quit = cancel.clone();
+        let retry = cancel.clone();
+        let items: Vec<AnyElement> = ask
+            .failures
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let line: SharedString = format!(
+                    "{}{}{}",
+                    item.name,
+                    t(EditorTabMsg::PathSeparator),
+                    item.reason
+                )
+                .into();
+                let tip: SharedString = item.path.clone().into();
+                div()
+                    .id(("draft-flush-fail", index))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(tokens.danger.opacity(0.10))
+                    .text_sm()
+                    .text_color(tokens.danger)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(line)
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t(EditorTabMsg::DraftFlushTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(tokens.text_muted)
+                            .child(t(EditorTabMsg::DraftFlushBody)),
+                    ),
+            )
+            .child(v_flex().gap_1p5().children(items))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(text_button(
+                        "draft-flush-cancel",
+                        t(EditorTabMsg::Cancel),
+                        ButtonLook::Outline,
+                        move |_, window, cx| {
+                            cancel.update(cx, |this, cx| this.close_modal(window, cx));
+                        },
+                    ))
+                    .child(text_button(
+                        "draft-flush-quit",
+                        t(EditorTabMsg::DraftFlushQuitAnyway),
+                        ButtonLook::Danger,
+                        move |_, window, cx| {
+                            quit.update(cx, |this, cx| {
+                                this.quit_ignoring_draft_failures(window, cx)
+                            });
+                        },
+                    ))
+                    .child(text_button(
+                        "draft-flush-retry",
+                        t(EditorTabMsg::DraftFlushRetry),
+                        ButtonLook::Primary,
+                        move |_, window, cx| {
+                            retry.update(cx, |this, cx| this.retry_quit_draft_flush(window, cx));
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -843,5 +1050,182 @@ mod tests {
         );
         assert!(message.contains("还有 2 个文件传输"), "{message}");
         assert!(message.contains("都会继续退出"), "{message}");
+    }
+
+    /// U79 D3：多标签退出前并行刷盘，写失败的拦下退出并弹窗列文件名、不收掉标签；
+    /// 已选「不保存」的不再提示；重试成功后放行退出；多标签超时共用同一个截止时间。
+    #[::gpui::test]
+    fn multi_tab_quit_blocks_on_failed_or_timed_out_drafts_and_skips_discarded_tabs(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::super::MainWindow;
+        use super::super::modal::Modal;
+        use crate::remote_editor::{ChannelSource, OpenSpec, Phase};
+        use crate::settings_store::AppSettings;
+        use crate::ssh_backend::runtime;
+        use crate::test_sftp_server::{Options, TempRoot, spawn};
+        use crate::test_ssh_server::connect_trusting;
+        use zeeterm_core::sftp::SftpChannel;
+
+        let root = TempRoot::new("u79-d3-quit-root");
+        root.write("ok.txt", b"v1");
+        root.write("bad.txt", b"v1");
+        root.write("discarded.txt", b"v1");
+        let known_hosts = TempRoot::new("u79-d3-quit-kh");
+        let drafts_dir = TempRoot::new("u79-d3-quit-drafts");
+        // 普通文件挡住父目录位置，让 bad.txt 写草稿必定失败。
+        let blocker = drafts_dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("建占位文件");
+
+        let rt = runtime().expect("runtime");
+        let (_conn, channel) = rt.block_on(async {
+            let addr = spawn(root.path().into(), 0, Options { posix_rename: true })
+                .await
+                .expect("起假 SFTP 服务器");
+            let conn = Arc::new(connect_trusting(addr, known_hosts.path()).await);
+            let channel = Arc::new(SftpChannel::open(&conn).await.expect("开 SFTP 通道"));
+            (conn, channel)
+        });
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppSettings::init_for_test(cx);
+        });
+        let window = cx.add_window(MainWindow::new);
+        let open_tab = |main: &mut MainWindow,
+                        path: &str,
+                        draft_path: std::path::PathBuf,
+                        window: &mut ::gpui::Window,
+                        cx: &mut ::gpui::Context<MainWindow>| {
+            main.open_editor_tab(
+                OpenSpec {
+                    host_id: 999_005,
+                    host_label: "web-1".to_owned(),
+                    path: path.to_owned(),
+                    source: ChannelSource::Ready(Arc::clone(&channel)),
+                },
+                window,
+                cx,
+            );
+            let tab = main
+                .docks
+                .editor_tabs
+                .last()
+                .expect("刚开的标签")
+                .view
+                .clone();
+            tab.update(cx, |editor, _| editor.set_test_draft_path(draft_path));
+            tab
+        };
+
+        let (tab_ok, tab_bad, tab_discarded) = window
+            .update(cx, |main, window, cx| {
+                let ok = open_tab(
+                    main,
+                    "/ok.txt",
+                    drafts_dir.path().join("ok.json"),
+                    window,
+                    cx,
+                );
+                let bad = open_tab(main, "/bad.txt", blocker.join("bad.json"), window, cx);
+                let disc = open_tab(
+                    main,
+                    "/discarded.txt",
+                    blocker.join("discarded.json"),
+                    window,
+                    cx,
+                );
+                (ok, bad, disc)
+            })
+            .expect("打开三个编辑器标签");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = window
+                .update(cx, |_, window, cx| {
+                    let mut all_ready = true;
+                    for tab in [&tab_ok, &tab_bad, &tab_discarded] {
+                        let phase = tab.update(cx, |editor, cx| {
+                            editor.test_poll_events(window, cx);
+                            editor.phase()
+                        });
+                        if phase != Phase::Ready {
+                            all_ready = false;
+                        }
+                    }
+                    all_ready
+                })
+                .expect("轮询加载");
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待三个编辑器加载超时");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 三个标签都有未保存改动，其中 discarded.txt 用户已选「不保存」。
+        window
+            .update(cx, |main, window, cx| {
+                tab_ok.update(cx, |e, cx| e.test_set_text("ok-v2".to_owned(), window, cx));
+                tab_bad.update(cx, |e, cx| e.test_set_text("bad-v2".to_owned(), window, cx));
+                tab_discarded.update(cx, |e, cx| {
+                    e.test_set_text("drop-v2".to_owned(), window, cx);
+                    e.discard_unsaved_state();
+                });
+
+                // 退出前刷盘：bad.txt 失败 → 拦下退出、不收掉编辑器、弹窗只列 bad.txt（不列已选「不保存」的）。
+                let proceeded = main.do_quit(window, cx);
+                assert!(!proceeded, "草稿写失败时不能退出");
+                assert_eq!(
+                    main.docks.editor_tabs.len(),
+                    3,
+                    "拦下退出时绝不能先跑 finalize_quit 收掉标签"
+                );
+                let Some(Modal::DraftFlushFailed(ask)) = &main.modal else {
+                    panic!("应弹出 DraftFlushFailed 对话框");
+                };
+                assert_eq!(ask.failures.len(), 1, "{:?}", ask.failures);
+                assert_eq!(ask.failures[0].name, "bad.txt");
+
+                // 点「取消」：关掉框，标签全在。
+                main.close_modal(window, cx);
+                assert!(main.modal.is_none());
+                assert_eq!(main.docks.editor_tabs.len(), 3);
+
+                // 测试多标签超时共用一个截止时间（2 个慢标签共只等一份超时，不串行等两份）。
+                tab_ok.update(cx, |e, cx| {
+                    e.set_test_slow_draft_writer(Duration::from_millis(700));
+                    e.test_set_text("ok-v3".to_owned(), window, cx);
+                });
+                tab_bad.update(cx, |e, cx| {
+                    e.set_test_draft_path(drafts_dir.path().join("bad-recovered.json"));
+                    e.set_test_slow_draft_writer(Duration::from_millis(700));
+                    e.test_set_text("bad-v3".to_owned(), window, cx);
+                });
+                let started = Instant::now();
+                let failures = main.flush_unsaved_editor_drafts(Duration::from_millis(220), cx);
+                let elapsed = started.elapsed();
+                assert_eq!(failures.len(), 2, "两个慢标签都应报超时：{failures:?}");
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "多标签应共用同一个截止时间：{elapsed:?}"
+                );
+
+                // 修好后重试：全部写成功，允许退出并完成 finalize_quit。
+                tab_ok.update(cx, |e, cx| {
+                    e.set_test_slow_draft_writer(Duration::ZERO);
+                    e.test_set_text("ok-final".to_owned(), window, cx);
+                });
+                tab_bad.update(cx, |e, cx| {
+                    e.set_test_slow_draft_writer(Duration::ZERO);
+                    e.test_set_text("bad-final".to_owned(), window, cx);
+                });
+                assert!(main.do_quit(window, cx), "全部落盘后应放行退出");
+                assert!(main.docks.editor_tabs.is_empty(), "退出收尾后标签应已清空");
+            })
+            .expect("验证退出流程");
     }
 }

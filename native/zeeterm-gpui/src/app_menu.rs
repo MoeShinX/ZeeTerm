@@ -84,7 +84,9 @@ pub(crate) fn install(
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| {
                         if this.request_quit(cx) {
-                            this.do_quit(window, cx);
+                            if !this.do_quit(window, cx) {
+                                window.activate_window();
+                            }
                         } else {
                             // 要先确认：确认框在主窗口里，把它叫到前面。
                             window.activate_window();

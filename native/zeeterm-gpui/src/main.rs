@@ -269,16 +269,25 @@ fn main() {
         // 退出后安装：更新窗口只把安装计划排进进程级队列，真正启动安装器放在
         // 退出回调里。订阅一被丢弃就会注销，所以这里 forget 让它活到进程结束；
         // 进程退出时本来也不需要再回收这点内存。
-        std::mem::forget(cx.on_app_quit(|_| async {
-            // 会话日志的写线程各自在收尾；这里有限等一下（最多 2 秒）让排着的写完，超时 / 写失败
-            // 记进设置，下次打开设置里的会话日志时看得到。
-            app_prefs::finish_session_logs_at_exit();
-            update::run_pending_install();
-            // 设置要求时，一并关掉本次运行拉起的 X 服务器（用户自己开的不动）。
-            x11_glue::shutdown_owned();
-            // 从 Dock 右键「退出」、注销关机这类退出不经过主窗口的退出流程，也要把智能体的共用进程
-            // （按进程组）收掉；走过 `finalize_quit` 的再调一次只是空转。各平台都一样。
-            agent_host::shutdown_global();
+        std::mem::forget(cx.on_app_quit(|cx| {
+            // 系统关机 / 注销 / Dock 右键退出可能不经过主窗口的退出流程：不弹窗，尽力并行把没保存的
+            // 编辑器草稿落盘（共用 3 秒截止时间）。已经走过 `finalize_quit` 的这里只是空转（U79 D3）。
+            if let Some((_, main)) = file_window::main_window(cx) {
+                let _ = main.update(cx, |this, cx| {
+                    this.flush_editor_drafts_best_effort(cx);
+                });
+            }
+            async {
+                // 会话日志的写线程各自在收尾；这里有限等一下（最多 2 秒）让排着的写完，超时 / 写失败
+                // 记进设置，下次打开设置里的会话日志时看得到。
+                app_prefs::finish_session_logs_at_exit();
+                update::run_pending_install();
+                // 设置要求时，一并关掉本次运行拉起的 X 服务器（用户自己开的不动）。
+                x11_glue::shutdown_owned();
+                // 从 Dock 右键「退出」、注销关机这类退出不经过主窗口的退出流程，也要把智能体的共用进程
+                // （按进程组）收掉；走过 `finalize_quit` 的再调一次只是空转。各平台都一样。
+                agent_host::shutdown_global();
+            }
         }));
 
         // 自动同步的调度器：一个进程一个，和同步设置窗口的开关无关。
@@ -348,13 +357,19 @@ fn main() {
                         false
                     }
                     tray::CloseAction::Quit => {
+                        if main_window::is_system_shutting_down() {
+                            close_view.update(cx, |this, cx| {
+                                this.flush_editor_drafts_best_effort(cx);
+                                this.finalize_quit(window, cx);
+                            });
+                            cx.quit();
+                            return true;
+                        }
                         // 有进行中的传输 / AI 回合先问一下；确认后由主窗口自己退出。
                         if !close_view.update(cx, |this, cx| this.request_quit(cx)) {
                             return false;
                         }
-                        close_view.update(cx, |this, cx| this.finalize_quit(window, cx));
-                        cx.quit();
-                        true
+                        close_view.update(cx, |this, cx| this.do_quit(window, cx))
                     }
                 }
             });

@@ -304,6 +304,8 @@ pub enum Modal {
     Tokenway(Box<super::ai_presets::TokenwayDialog>),
     /// 编辑器有未保存修改：保存 / 不保存 / 取消。
     Unsaved(super::editor_tabs::UnsavedAsk),
+    /// 退出前编辑器草稿没能落盘：重试 / 仍然退出 / 取消（U79 D3）。
+    DraftFlushFailed(super::editor_tabs::DraftFlushAsk),
     /// 启动时的恢复提示：上次没处理完的修改。
     Recovery(super::recovery_ui::RecoveryUi),
     /// 启动时的崩溃提示：上次是 panic 退出的，问要不要反馈（V2-U62）。
@@ -391,6 +393,7 @@ impl Modal {
                     | Self::HostCsvImport(_)
                     | Self::QuickJsonImport(_)
                     | Self::CrashReport(_)
+                    | Self::DraftFlushFailed(_)
             ))
             || matches!(self, Self::HostProps(_))
             || matches!(self, Self::Connections(dialog) if dialog.ask.is_none())
@@ -659,6 +662,8 @@ impl MainWindow {
             Some(Modal::HostCsvImport(_)) => self.host_csv_confirm(window, cx),
             Some(Modal::QuickJsonImport(_)) => self.quick_json_confirm(true, window, cx),
             Some(Modal::Unsaved(_)) => self.answer_unsaved(true, window, cx),
+            // 三个按钮各有后果（重试 / 仍然退出 / 取消），回车不替用户选。
+            Some(Modal::DraftFlushFailed(_)) => {}
             // 恢复提示每一项有自己的按钮，回车不替用户选。
             Some(Modal::Recovery(_)) => {}
             // 三个按钮各管各的：回车不替用户选（尤其不能一回车就把崩溃记录发出去）。
@@ -894,6 +899,7 @@ impl MainWindow {
             Modal::GenerateKey(dialog) => (480.0, self.generate_key_body(dialog, tokens, cx)),
             Modal::InstallKey(dialog) => (480.0, self.install_key_body(dialog, tokens, cx)),
             Modal::Unsaved(ask) => (440.0, self.unsaved_body(ask, tokens, cx)),
+            Modal::DraftFlushFailed(ask) => (460.0, self.draft_flush_failed_body(ask, tokens, cx)),
             Modal::Recovery(ui) => (600.0, self.recovery_body(ui, tokens, cx)),
             Modal::CrashReport(prompt) => (480.0, self.crash_prompt_body(prompt, tokens, cx)),
             Modal::X11Needed(prompt) => (460.0, self.x11_prompt_body(prompt, tokens, cx)),

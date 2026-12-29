@@ -190,7 +190,10 @@ pub fn spawn(
                         let main = main.clone();
                         let finished = window
                             .update(cx, move |_, window, cx| {
-                                main.update(cx, |this, cx| this.do_quit(window, cx));
+                                let quit = main.update(cx, |this, cx| this.do_quit(window, cx));
+                                if !quit {
+                                    set_visible(window, true);
+                                }
                             })
                             .is_ok();
                         if !finished {
