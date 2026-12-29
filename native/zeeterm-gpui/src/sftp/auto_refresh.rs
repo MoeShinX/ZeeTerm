@@ -25,43 +25,50 @@ pub(super) const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// 一栏的「待刷新」状态。
 #[derive(Debug, Default)]
 pub(super) struct AutoRefresh {
-    /// 需要刷新的目录（标记时的当前目录）。
-    pub(super) dirty: Option<String>,
+    /// 需要刷新的目录列表（去重；切目录期间当前目录 A 和目标目录 B 都可以记进来，互不覆盖，U79 F3）。
+    pub(super) dirty: Vec<String>,
     /// 上一次真正发出自动刷新的时间。
     pub(super) last: Option<Instant>,
+    /// 本栏有一笔自动刷新读取还在后台没回来（本地安静刷新不设 `pane.loading`，靠它防重入）。
+    pub(super) in_flight: bool,
     /// 测试用：实际发出的自动刷新次数。
     #[cfg(test)]
     pub(super) issued: u32,
 }
 
 impl AutoRefresh {
-    /// 把 `dir` 标成待刷新（同一目录重复标记只算一次）。
-    pub(super) fn mark(&mut self, dir: String) {
-        self.dirty = Some(dir);
+    /// 把 `dir` 标成待刷新（按 `same_dir` 去重；不覆盖另一个目录的待刷新标记）。
+    pub(super) fn mark(&mut self, dir: String, same_dir: impl Fn(&str, &str) -> bool) {
+        if !self.dirty.iter().any(|existing| same_dir(existing, &dir)) {
+            self.dirty.push(dir);
+        }
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        self.dirty.is_some()
+        !self.dirty.is_empty()
     }
 
     /// 现在该不该刷新：返回要刷新的目录。
     ///
-    /// - 有用户切换在读取（`switching`）：先不刷，标记留着；
-    /// - 标记的目录已经不是当前目录（切换成功了）：标记作废；
+    /// - 这一栏有任何读取还没回来（`busy`：切换目录、用户刷新、自动刷新在途）：先按住，全部标记留着；
+    /// - 结算后清理不再是当前目录的旧标记，只看当前目录有没有待刷新；
     /// - 距上一次自动刷新不到 [`AUTO_REFRESH_INTERVAL`]：先不刷，等心跳。
     pub(super) fn take_due(
         &mut self,
         now: Instant,
         current: &str,
-        switching: bool,
+        busy: bool,
         same_dir: impl Fn(&str, &str) -> bool,
     ) -> Option<String> {
-        let dir = self.dirty.as_deref()?;
-        if switching {
+        if self.dirty.is_empty() || busy {
             return None;
         }
-        if current.is_empty() || !same_dir(dir, current) {
-            self.dirty = None;
+        if current.is_empty() {
+            self.dirty.clear();
+            return None;
+        }
+        self.dirty.retain(|dir| same_dir(dir, current));
+        if self.dirty.is_empty() {
             return None;
         }
         if self
@@ -71,7 +78,8 @@ impl AutoRefresh {
             return None;
         }
         self.last = Some(now);
-        self.dirty.take()
+        self.dirty.clear();
+        Some(current.to_owned())
     }
 }
 
@@ -134,14 +142,18 @@ impl SftpDemo {
         }
     }
 
-    /// 一个传输完成：目标的上级目录正好是当前显示的目录才标成待刷新。
+    /// 一个传输完成：目标的上级目录是当前显示目录、或正在切换的目标目录时标成待刷新（U79 F3）。
     pub(super) fn mark_transfer_done(&mut self, direction: Direction, target: &str) {
         let Some((side, parent)) = target_parent(direction, target) else {
             return;
         };
+        let same = Self::same_dir_for(side);
         let current = self.pane(side).path.clone();
-        if !current.is_empty() && Self::same_dir_for(side)(&parent, &current) {
-            self.auto_state(side).mark(current);
+        let pending = self.pane(side).pending_path.clone();
+        if !current.is_empty() && same(&parent, &current) {
+            self.auto_state(side).mark(current, same);
+        } else if let Some(dest) = pending.filter(|dest| !dest.is_empty() && same(&parent, dest)) {
+            self.auto_state(side).mark(dest, same);
         }
     }
 
@@ -149,18 +161,20 @@ impl SftpDemo {
     pub(super) fn mark_current_dirty(&mut self, side: Side) {
         let current = self.pane(side).path.clone();
         if !current.is_empty() {
-            self.auto_state(side).mark(current);
+            let same = Self::same_dir_for(side);
+            self.auto_state(side).mark(current, same);
         }
     }
 
     /// 到点了就发出自动刷新；返回有没有发。
     pub(super) fn flush_auto_refresh(&mut self, side: Side, cx: &mut Context<Self>) -> bool {
         let current = self.pane(side).path.clone();
-        let switching = self.pane(side).is_switching_dir();
+        // 这一栏有任何读取还在路上（换目录、用户刷新、自动刷新自己），先按住不抢序号（U79 F3）。
+        let busy = self.pane(side).loading || self.auto_state(side).in_flight;
         let same = Self::same_dir_for(side);
         let Some(dir) = self
             .auto_state(side)
-            .take_due(Instant::now(), &current, switching, same)
+            .take_due(Instant::now(), &current, busy, same)
         else {
             return false;
         };
@@ -169,7 +183,12 @@ impl SftpDemo {
             self.auto_state(side).issued += 1;
         }
         match side {
-            Side::Remote => self.navigate_remote(&dir, NavMode::Auto, None, cx),
+            Side::Remote => {
+                if !self.fixture && self.channel.is_some() {
+                    self.remote_auto.in_flight = true;
+                }
+                self.navigate_remote(&dir, NavMode::Auto, None, cx);
+            }
             Side::Local => self.reload_local_quiet(dir),
         }
         true
@@ -188,9 +207,10 @@ impl SftpDemo {
 
     /// 本地栏的安静刷新：后台读，回到界面时不改状态栏（见 [`NavMode::Auto`]）。
     fn reload_local_quiet(&mut self, dir: String) {
+        self.local_auto.in_flight = true;
         let sender = self.sender.clone();
         let requested = dir.clone();
-        let _ = request_listing(
+        if request_listing(
             &self.local_lister,
             &self.local_gate,
             LocalRequest::Dir(dir),
@@ -203,7 +223,11 @@ impl SftpDemo {
                     initial: false,
                 });
             },
-        );
+        )
+        .is_err()
+        {
+            self.local_auto.in_flight = false;
+        }
     }
 }
 
@@ -221,7 +245,7 @@ mod tests {
         let start = Instant::now();
         let mut issued = 0;
         for i in 0..100u64 {
-            auto.mark("/srv/a".to_owned());
+            auto.mark("/srv/a".to_owned(), same_remote_dir);
             let now = start + Duration::from_millis(i * 5);
             if auto
                 .take_due(now, "/srv/a", false, same_remote_dir)
@@ -246,7 +270,7 @@ mod tests {
     fn a_pending_user_switch_holds_the_refresh_and_success_drops_it() {
         let mut auto = AutoRefresh::default();
         let now = Instant::now();
-        auto.mark("/srv/a".to_owned());
+        auto.mark("/srv/a".to_owned(), same_remote_dir);
         assert_eq!(auto.take_due(now, "/srv/a", true, same_remote_dir), None);
         assert!(auto.is_pending(), "切换期间留着");
         // 切换失败、还在 A：补刷新。
@@ -255,7 +279,7 @@ mod tests {
             Some("/srv/a".to_owned())
         );
         // 切换成功到 B：A 的标记作废。
-        auto.mark("/srv/a".to_owned());
+        auto.mark("/srv/a".to_owned(), same_remote_dir);
         assert_eq!(
             auto.take_due(
                 now + Duration::from_secs(2),

@@ -298,3 +298,214 @@ fn a_failed_local_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut T
         });
     }
 }
+
+/// U79 F3：本地栏用户同目录刷新在途时，自动刷新不能抢序号、不能把用户的提示文字顶掉。
+#[gpui::test]
+fn local_auto_refresh_must_not_steal_a_users_same_dir_refresh(cx: &mut TestAppContext) {
+    let Some(h) = Harness::open(cx) else {
+        return;
+    };
+    let temp = tempfile::Builder::new()
+        .prefix("zeeterm-u79-f3-local-")
+        .tempdir()
+        .unwrap();
+    let a = temp.path().display().to_string();
+    // 先把建视图时的本地首屏和「主机不存在」的连接失败都收掉。
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        h.with(cx, |view, window, cx| {
+            while let Ok(event) = view.events.try_recv() {
+                view.apply(event, window, cx);
+            }
+        });
+    }
+    h.with(cx, |view, _window, cx| {
+        view.local.path = a.clone();
+        view.local.loading = false;
+        view.local.pending_path = None;
+        view.local_auto = super::auto_refresh::AutoRefresh::default();
+        view.local_auto
+            .mark(a.clone(), super::auto_refresh::same_local_dir);
+        view.refresh_with_notice(super::menu::Side::Local, "DELETED-3".to_owned(), cx);
+        // 读取在途：自动刷新必须按住，不能抢新序号。
+        assert!(!view.tick_auto_refresh(cx), "同目录刷新在途时不该抢发");
+    });
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        h.with(cx, |view, window, cx| {
+            while let Ok(event) = view.events.try_recv() {
+                view.apply(event, window, cx);
+            }
+        });
+    }
+    h.with(cx, |view, _, _| {
+        assert!(
+            view.status.contains("DELETED-3"),
+            "status = {}",
+            view.status
+        );
+    });
+}
+
+/// U79 F3：远端栏同目录刷新在途时不抢序号、提示留得住；慢目录读取（超过 1 秒）期间持续有上传完成，
+/// 不会作废在途读取，回来后列表更新且立刻补下一轮；断线重连后自动刷新照常恢复。
+#[gpui::test]
+fn remote_same_dir_refresh_slow_listing_and_reconnect_keep_auto_refresh_working(
+    cx: &mut TestAppContext,
+) {
+    let Some(h) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, window, cx| {
+        view.fixture = true;
+        view.remote.path = "/srv/a".to_owned();
+        view.remote.pending_path = None;
+        view.remote_auto = super::auto_refresh::AutoRefresh::default();
+
+        // 1. 远端同目录用户刷新在途：不能抢新序号，读回来后保留用户提示，再补一次安静刷新。
+        let user_seq = view.listing.next();
+        view.remote.loading = true;
+        view.transfers
+            .push(row(501, Direction::Upload, "/srv/a/up1.bin"));
+        view.apply(done(501, Direction::Upload), window, cx);
+        assert_eq!(view.remote_auto.issued, 0, "同目录刷新在途时不该抢发");
+        assert!(view.listing.is_latest(user_seq), "不能抢走用户刷新的序号");
+        view.apply(
+            super::SftpEvent::Listed {
+                seq: user_seq,
+                path: "/srv/a".to_owned(),
+                entries: Vec::new(),
+                mode: super::model::NavMode::Refresh,
+                notice: Some("DELETED-REMOTE".to_owned()),
+            },
+            window,
+            cx,
+        );
+        assert!(
+            view.status.contains("DELETED-REMOTE"),
+            "自动刷新不能盖掉用户操作提示：{}",
+            view.status
+        );
+        assert_eq!(view.remote_auto.issued, 1, "用户刷新回来后补一次安静刷新");
+
+        // 2. 慢目录读取（已超过 1 秒）且期间持续有任务完成：在途期间不抢发，回来后立刻补下一轮。
+        view.remote_auto.issued = 0;
+        let slow_seq = view.listing.next();
+        view.remote.loading = true;
+        view.remote_auto.in_flight = true;
+        view.remote_auto.last =
+            Some(std::time::Instant::now() - super::auto_refresh::AUTO_REFRESH_INTERVAL * 2);
+        view.transfers
+            .push(row(502, Direction::Upload, "/srv/a/up2.bin"));
+        view.apply(done(502, Direction::Upload), window, cx);
+        assert!(
+            view.listing.is_latest(slow_seq),
+            "超过 1 秒的在途自动刷新不能被下一轮作废"
+        );
+        assert_eq!(view.remote_auto.issued, 0);
+        // 慢读取终于回来：列表更新，紧接着把期间积压的标记补上。
+        view.apply(
+            super::SftpEvent::Listed {
+                seq: slow_seq,
+                path: "/srv/a".to_owned(),
+                entries: Vec::new(),
+                mode: super::model::NavMode::Auto,
+                notice: None,
+            },
+            window,
+            cx,
+        );
+        assert!(!view.remote_auto.in_flight);
+        assert_eq!(view.remote_auto.issued, 1, "慢读取回来后立刻补发下一轮");
+
+        // 3. 断线时正在读取/自动刷新：清掉在途标记，重连后新上传完成仍能自动刷新。
+        view.remote_auto.issued = 0;
+        view.remote_auto.last = None;
+        view.remote.loading = true;
+        view.remote_auto.in_flight = true;
+        view.fixture = false;
+        view.phase = super::Phase::Ready;
+        view.mark_disconnected(cx);
+        assert!(!view.remote.loading);
+        assert!(!view.remote_auto.in_flight);
+        // 模拟重连成功回来（断线时 engine_gen 已递增，新引擎用新代次）。
+        view.fixture = true;
+        view.phase = super::Phase::Ready;
+        view.transfers
+            .push(row(503, Direction::Upload, "/srv/a/up3.bin"));
+        let epoch = view.engine_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let mut ev = done(503, Direction::Upload);
+        if let super::SftpEvent::Transfer { generation, .. } = &mut ev {
+            *generation = epoch;
+        }
+        view.apply(ev, window, cx);
+        assert_eq!(view.remote_auto.issued, 1, "断线重连后自动刷新应正常恢复");
+    });
+}
+
+/// U79 F3：从 A 切到 B 期间，A 和 B 各有上传完成：两个标记都不丢；
+/// 切到 B 成功则补刷 B（不刷 A）；切到 B 失败留在 A 则补刷 A（B 的标记作废）。
+#[gpui::test]
+fn switching_to_b_tracks_both_source_and_destination_completions(cx: &mut TestAppContext) {
+    let Some(h) = Harness::open(cx) else {
+        return;
+    };
+    for succeed in [true, false] {
+        h.with(cx, |view, window, cx| {
+            view.fixture = true;
+            view.remote_auto = super::auto_refresh::AutoRefresh::default();
+            view.remote.path = "/srv/a".to_owned();
+            let seq = view.listing.next();
+            view.remote.loading = true;
+            view.remote.pending_path = Some("/srv/b".to_owned());
+            let base = if succeed { 600 } else { 610 };
+            view.transfers
+                .push(row(base, Direction::Upload, "/srv/a/in-a.bin"));
+            view.apply(done(base, Direction::Upload), window, cx);
+            view.transfers
+                .push(row(base + 1, Direction::Upload, "/srv/b/in-b.bin"));
+            view.apply(done(base + 1, Direction::Upload), window, cx);
+            assert_eq!(view.remote_auto.issued, 0, "切换在途时不刷");
+            assert_eq!(
+                view.remote_auto.dirty.len(),
+                2,
+                "A 和 B 两个目录的待刷新标记都不能丢"
+            );
+
+            if succeed {
+                view.apply(
+                    super::SftpEvent::Listed {
+                        seq,
+                        path: "/srv/b".to_owned(),
+                        entries: Vec::new(),
+                        mode: super::model::NavMode::Visit,
+                        notice: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.remote.path, "/srv/b");
+                assert_eq!(
+                    view.remote_auto.issued, 1,
+                    "切到 B 成功：补刷一次 B，让切入期间落盘的文件看得见"
+                );
+                assert!(!view.remote_auto.is_pending(), "A 的旧标记应已作废");
+            } else {
+                view.apply(
+                    super::SftpEvent::ListFailed {
+                        seq,
+                        path: "/srv/b".to_owned(),
+                        mode: super::model::NavMode::Visit,
+                        message: "Permission denied".to_owned(),
+                        disconnected: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.remote.path, "/srv/a");
+                assert_eq!(view.remote_auto.issued, 1, "切到 B 失败留在 A：补刷一次 A");
+                assert!(!view.remote_auto.is_pending(), "B 的标记应已作废");
+            }
+        });
+    }
+}

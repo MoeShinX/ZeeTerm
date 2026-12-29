@@ -190,6 +190,7 @@ impl SftpDemo {
             return;
         }
         let Some(channel) = self.channel.clone() else {
+            self.remote_auto.in_flight = false;
             // 自动刷新时没有连接（断开 / 重连中）：安静放弃，不盖掉状态栏。
             if mode != NavMode::Auto {
                 self.warn(t(SftpMsg::NotConnectedYet));
@@ -199,12 +200,14 @@ impl SftpDemo {
         };
         let trimmed = path.trim();
         if trimmed.is_empty() {
+            self.remote_auto.in_flight = false;
             self.warn(t(SftpMsg::NavPathEmptyWait));
             cx.notify();
             return;
         }
         let target = normalize(&join(&self.remote.path, trimmed));
         if mode != NavMode::Auto {
+            self.remote_auto.in_flight = false;
             self.say(format!("{}{target}", t(SftpMsg::NavReadingPrefix)));
         }
         self.remote.loading = true;
@@ -237,6 +240,7 @@ impl SftpDemo {
             Err(err) => {
                 self.remote.loading = false;
                 self.remote.pending_path = None;
+                self.remote_auto.in_flight = false;
                 self.warn(err);
             }
         }
@@ -271,6 +275,7 @@ impl SftpDemo {
             format!("{}{target}", t(SftpMsg::NavReadingPrefix))
         });
         self.local.loading = true;
+        self.local_auto.in_flight = false;
         // 记住「正在切到别的目录」：读回来之前自动刷新不请求新序号（U79 S2）。
         self.local.pending_path = (target != self.local.path).then(|| target.clone());
         let request = LocalRequest::Dir(target);
@@ -336,6 +341,7 @@ impl SftpDemo {
         if !accepts(&self.local_gate, &reply) {
             return;
         }
+        self.local_auto.in_flight = false;
         let target = reply.target;
         match reply.result {
             Ok(rows) => {
