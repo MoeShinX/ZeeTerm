@@ -1228,7 +1228,7 @@ impl SftpDemo {
                 let accent = tokens.accent;
                 let view_id = self.view_id;
                 move |style, drag, _, _| {
-                    if drag.view_id == view_id && drag.side != side {
+                    if super::drag::accepts_drag(drag.view_id, drag.side, view_id, side) {
                         style.border_color(accent)
                     } else {
                         style
@@ -1550,7 +1550,7 @@ impl SftpDemo {
                     })
                     .when_some(drop_dir, |row, path| {
                         row.drag_over::<SftpDrag>(move |style, drag, _, _| {
-                            if drag.view_id == view_id && drag.side != side {
+                            if super::drag::accepts_drag(drag.view_id, drag.side, view_id, side) {
                                 style.bg(drag_over_bg)
                             } else {
                                 style
@@ -1558,7 +1558,12 @@ impl SftpDemo {
                         })
                         .on_drop::<SftpDrag>(cx.listener(
                             move |this, drag: &SftpDrag, _window, cx| {
-                                if drag.view_id == this.view_id && drag.side != side {
+                                if super::drag::accepts_drag(
+                                    drag.view_id,
+                                    drag.side,
+                                    this.view_id,
+                                    side,
+                                ) {
                                     cx.stop_propagation();
                                     this.drop_pane_drag(side, Some(path.clone()), drag, cx);
                                 }

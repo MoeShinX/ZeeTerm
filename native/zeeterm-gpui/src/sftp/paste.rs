@@ -362,11 +362,12 @@ async fn paste_remote(
         }
         _ => None,
     };
-    let same_host = request
-        .source
-        .server_key
-        .as_deref()
-        .is_none_or(|key| key == ctx.browse.server_key());
+    let same_host = !other_view
+        || request
+            .source
+            .server_key
+            .as_deref()
+            .is_some_and(|key| key == ctx.browse.server_key());
 
     let target_attrs = ctx.browse.stat(&request.target_dir).await.map_err(|err| {
         format!(

@@ -119,6 +119,7 @@ fn local_request(items: Vec<ClipItem>, target_dir: &Path) -> PasteRequest {
             server_key: None,
             provider: None,
             source_slot: None,
+            host_label: None,
         },
         this_view: 1,
     }
@@ -329,6 +330,7 @@ fn paste_rules_follow_the_clipboard_side() {
         server_key: Some("u@h:22".to_owned()),
         provider: None,
         source_slot: None,
+        host_label: None,
     };
     clip::set(clip::ClipContent {
         side: Side::Remote,
@@ -451,6 +453,7 @@ fn remote_request(
             server_key: Some(ctx.browse.server_key().to_owned()),
             provider: None,
             source_slot: None,
+            host_label: None,
         },
         this_view: 1,
     }
@@ -600,6 +603,7 @@ fn live_relay_copy_goes_through_the_local_queue_for_force_and_for_another_host()
                 server_key: Some("someone@other-host:22".to_owned()),
                 provider: Some(Arc::downgrade(&src_provider)),
                 source_slot: None,
+                host_label: None,
             },
             this_view: 1,
         };
@@ -651,6 +655,7 @@ fn live_relay_copy_goes_through_the_local_queue_for_force_and_for_another_host()
                 server_key: Some("someone@other-host:22".to_owned()),
                 provider: Some(dead),
                 source_slot: None,
+                host_label: None,
             },
             this_view: 1,
         };
