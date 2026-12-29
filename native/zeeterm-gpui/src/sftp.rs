@@ -431,6 +431,7 @@ enum SftpMsg {
     PasteAlreadyExistsPrefix,
     PasteAlreadyExistsSuffix,
     PasteSourceClosed,
+    PasteSourceChanged,
     PasteTargetUnavailablePrefix,
     PasteNotAFolderSuffix,
     PasteIntoSelfLinkSuffix,
@@ -940,6 +941,7 @@ impl Msg for SftpMsg {
             Self::PasteAlreadyExistsPrefix => "「",
             Self::PasteAlreadyExistsSuffix => "」也已经存在",
             Self::PasteSourceClosed => "复制的源所在的连接已经关闭，请重新打开那个标签再复制",
+            Self::PasteSourceChanged => "源主机连接已变化，无法重试，请重新发起复制",
             Self::PasteTargetUnavailablePrefix => "目标文件夹不可用：",
             Self::PasteNotAFolderSuffix => " 不是文件夹",
             Self::PasteIntoSelfLinkSuffix => {
@@ -1499,6 +1501,9 @@ impl Msg for SftpMsg {
             Self::PasteAlreadyExistsSuffix => "\" already exists",
             Self::PasteSourceClosed => {
                 "The connection for the copy source is closed; reopen that tab and copy again"
+            }
+            Self::PasteSourceChanged => {
+                "The source host changed; cannot retry — start the copy again"
             }
             Self::PasteTargetUnavailablePrefix => "The target folder is unavailable: ",
             Self::PasteNotAFolderSuffix => " is not a folder",
@@ -2235,6 +2240,8 @@ pub struct SftpDemo {
     busy: Option<Busy>,
     /// 传输数据面（跨主机复制时登记给对端的引擎）。
     provider: Option<Arc<SftpChannelProvider>>,
+    /// 供跨主机重试查询的活数据面槽位（断线清为 `None`，重连后写入新数据面，关视图随 `Arc` 释放）。
+    live_peer: paste::LivePeerSlot,
     /// 登录 shell 的类型缓存（粘贴时决定能不能用 cp）。
     shell_kind: Arc<std::sync::Mutex<Option<zeeterm_core::ai::shell_kind::ShellKind>>>,
     /// 远端交互 shell 的细分缓存（U75：生成 POSIX / fish / PowerShell / cmd 各自的 cd 与清行前缀）。
@@ -2422,6 +2429,7 @@ impl SftpDemo {
             channel: None,
             busy: None,
             provider: None,
+            live_peer: Arc::new(std::sync::Mutex::new(None)),
             shell_kind: Arc::new(std::sync::Mutex::new(None)),
             interactive_shell: Arc::new(std::sync::Mutex::new(None)),
             terminal_state: zeeterm_core::sftp::terminal_cd::TerminalTargetState::NoTerminal,
@@ -2625,6 +2633,10 @@ impl SftpDemo {
         self.engine = None;
         self.endpoints = None;
         self.provider = None;
+        *self
+            .live_peer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.paste_retry = None;
         self.channel = None;
         self.factory = None;

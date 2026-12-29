@@ -184,6 +184,10 @@ impl SftpDemo {
         self.engine = None;
         self.endpoints = None;
         self.provider = None;
+        *self
+            .live_peer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.sync_install_state();
     }
 
