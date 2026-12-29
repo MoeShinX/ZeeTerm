@@ -514,6 +514,12 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "{path} cannot be resumed (the target is not smaller than the source); overwriting instead"
         }
         "xfer.note_renamed_to" => "Target already exists; renamed to {renamed}",
+        "xfer.note_size_changed" => {
+            "{target} changed size before the transfer started (planned {planned} bytes, actual {actual} bytes)"
+        }
+        "xfer.note_size_unverified" => {
+            "{target}: the server did not report the source size; not verified"
+        }
         "xfer.tree_too_deep" => {
             "Folders are nested more than {max} levels deep; refusing to expand them: {dir}"
         }

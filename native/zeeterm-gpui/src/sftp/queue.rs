@@ -29,6 +29,7 @@ enum QueueMsg {
     ReconcileTransferredPrefix,
     ReconcileSkippedMiddle,
     ReconcileSkippedFileSuffix,
+    SizeUnverifiedSuffix,
 }
 
 impl Msg for QueueMsg {
@@ -52,6 +53,7 @@ impl Msg for QueueMsg {
             Self::ReconcileTransferredPrefix => "传了 ",
             Self::ReconcileSkippedMiddle => "，跳过 ",
             Self::ReconcileSkippedFileSuffix => " 个文件",
+            Self::SizeUnverifiedSuffix => "，服务器没有提供源文件大小，未核对",
         }
     }
 
@@ -75,6 +77,9 @@ impl Msg for QueueMsg {
             Self::ReconcileTransferredPrefix => "transferred ",
             Self::ReconcileSkippedMiddle => ", skipped ",
             Self::ReconcileSkippedFileSuffix => " files",
+            Self::SizeUnverifiedSuffix => {
+                "; the server did not report the source size, not verified"
+            }
         }
     }
 }
@@ -92,6 +97,8 @@ pub(super) struct RowFacts<'a> {
     pub(super) speed_bps: u64,
     pub(super) finished: Option<Instant>,
     pub(super) skipped_notes: usize,
+    /// 传输时服务器没有给源大小（引擎写了 `XFER_NOTE_SIZE_UNVERIFIED`）：对账不写「字节数与源一致」。
+    pub(super) size_unverified: bool,
 }
 
 /// 按 `Reason::key()` 数出规划/遍历阶段的跳过说明条数（只计 3 个 `XFER_NOTE_SKIPPED_*`，
@@ -113,6 +120,13 @@ pub(super) fn count_skipped_notes(notes: &[Reason]) -> usize {
 /// 这一行总共跳过了多少项（目标已存在跳过的文件数 + 规划/遍历跳过的链接与非 UTF-8 条数）。
 pub(super) fn row_skipped_count(row: &RowFacts<'_>) -> usize {
     (row.skipped_files as usize).saturating_add(row.skipped_notes)
+}
+
+/// 说明里有没有「服务器没有提供源文件大小，未核对」（按 `Reason::key()` 判断，不匹配译文）。
+pub(super) fn has_unverified_size(notes: &[Reason]) -> bool {
+    notes
+        .iter()
+        .any(|note| note.key() == reason_keys::XFER_NOTE_SIZE_UNVERIFIED)
 }
 
 /// 队列显示分组顺序：1 需要处理 → 2 进行中 → 3 暂停/等重连 → 4 排队 → 5 历史（默认收起）。
@@ -577,6 +591,13 @@ pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -
                 size_long(row.total_bytes)
             )
         }
+    } else if bytes_ok && row.size_unverified {
+        // 没有源大小可对：只写传了多少，并说明未核对（U79 S4）。
+        format!(
+            "{}{}",
+            size_long(row.done_bytes),
+            t(QueueMsg::SizeUnverifiedSuffix)
+        )
     } else if bytes_ok {
         format!(
             "{}{}",
@@ -613,9 +634,13 @@ pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -
             ));
         }
     }
+    let prefix = if row.size_unverified && bytes_ok {
+        ""
+    } else {
+        t(super::SftpMsg::QueueReconciledPrefix)
+    };
     Some(format!(
-        "{}{}",
-        t(super::SftpMsg::QueueReconciledPrefix),
+        "{prefix}{}",
         parts.join(t(super::SftpMsg::QueuePartSeparator))
     ))
 }
@@ -655,7 +680,31 @@ mod tests {
             speed_bps: 0,
             finished: None,
             skipped_notes: 0,
+            size_unverified: false,
         }
+    }
+
+    #[test]
+    fn an_unverified_size_never_claims_the_bytes_match() {
+        let notes = vec![Reason::new(
+            reason_keys::XFER_NOTE_SIZE_UNVERIFIED,
+            "/srv/a.bin：服务器没有提供源文件大小，未核对",
+        )];
+        assert!(super::has_unverified_size(&notes));
+        assert!(!super::has_unverified_size(&[]));
+        let state = TransferState::Done;
+        let mut row = facts(&state, (1, 1), (12_305, 12_305));
+        row.size_unverified = true;
+        let text = reconcile_summary(&row, None).expect("有对账话");
+        assert!(
+            !text.contains("字节数与源一致") && !text.contains("bytes match"),
+            "{text}"
+        );
+        assert!(
+            text.contains("未核对") || text.contains("not verified"),
+            "{text}"
+        );
+        assert!(!reconcile_is_mismatch(&row));
     }
 
     #[test]

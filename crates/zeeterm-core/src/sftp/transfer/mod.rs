@@ -359,6 +359,9 @@ struct FileRun {
     /// 这个文件已经计入任务 `done_bytes` 的字节数。重传（续传位置回退、从头来、重试）时先扣掉
     /// 它再按新起点计，所以同一段数据不会被累加两次，进度也不会超过总量。
     counted_bytes: u64,
+    /// 这个文件现在计入任务 `total_bytes` 的大小（U79 S4）：`None` = 还是计划里的大小（未知按 0）。
+    /// 开始传输时源大小变了、或传完才知道大小时改它，并按差值调整任务总量；续传 / 暂停后重进不会重复加减。
+    total_bytes: Option<u64>,
     /// 这个文件的源路径（清理别的名字下的临时文件时要用它建端点）；开始传这个文件时记下。
     source: Option<String>,
     /// 目标端可能还留着本任务临时文件的那些目标路径（尝试过的实际目标）。
@@ -428,6 +431,7 @@ impl JobState {
         for run in files.values_mut() {
             run.actual_target = None;
             run.counted_bytes = 0;
+            run.total_bytes = None;
         }
     }
 
@@ -456,6 +460,18 @@ impl JobState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let run = files.entry(planned_target.to_owned()).or_default();
         std::mem::replace(&mut run.counted_bytes, new)
+    }
+
+    /// 把这个文件计入总量的大小改成 `new`，返回改之前的值（没改过就是计划大小，未知按 0）。
+    fn replace_total(&self, planned_target: &str, planned_size: Option<u64>, new: u64) -> u64 {
+        let mut files = self
+            .files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let run = files.entry(planned_target.to_owned()).or_default();
+        run.total_bytes
+            .replace(new)
+            .unwrap_or_else(|| planned_size.unwrap_or(0))
     }
 }
 
@@ -1235,6 +1251,27 @@ impl TransferEngine {
             let source_size = self
                 .until_cancelled(state, self.source_size_or_missing(&source, &planned.source))
                 .await?;
+            // 开始传这个文件时的实际大小和计划不同（排队 / 暂停期间源被改了）：按新大小计入总量，
+            // 进度上限也跟着换（U79 S4）。大小未知的等传完按实际字节补。
+            if let Some(actual) = source_size {
+                self.adjust_file_total(state, planned, actual);
+                if let Some(expected) = planned.size.filter(|expected| *expected != actual) {
+                    self.push_note(
+                        state,
+                        Reason::new(
+                            reason_keys::XFER_NOTE_SIZE_CHANGED,
+                            format!(
+                                "{} 开始传输时大小有变化（计划 {expected} 字节，实际 {actual} 字节）",
+                                planned.target
+                            ),
+                        )
+                        .with("target", &planned.target)
+                        .with("planned", expected)
+                        .with("actual", actual),
+                    );
+                }
+            }
+            let size_cap = source_size;
             let actual_len = if resume_from_partial {
                 self.until_cancelled(state, target_endpoint.partial_len())
                     .await?
@@ -1326,7 +1363,7 @@ impl TransferEngine {
             };
             // 本文件计入进度的字节数对齐到这次的起点：续传前缀算已完成，回退 / 从头来则先扣掉
             // 之前多计的，同一段数据不会被累加两次（断线重试、重传都走这里）。
-            self.set_counted(state, &planned.target, planned.size, resume_len);
+            self.set_counted(state, &planned.target, size_cap, resume_len);
             // 上传 Unix 本地文件：远端新文件按源权限创建（0600 的私钥不能落成服务器默认的 0644）。
             // 源没有 Unix 权限位（Windows）时 `local_source_mode` 给 `None`，保持服务器默认。
             if matches!(state.job.direction, Direction::Upload) {
@@ -1344,7 +1381,7 @@ impl TransferEngine {
                 {
                     let state = Arc::clone(state);
                     let engine = Arc::clone(self);
-                    let planned_size = planned.size;
+                    let planned_size = size_cap;
                     move |done, _total| {
                         // `done` 只在整批写成功之后才报：就是已确认的连续前缀。
                         state.record_confirmed(&confirmed_key, done);
@@ -1460,13 +1497,21 @@ impl TransferEngine {
                     }
                     // 临时文件已经改名成最终文件，没有临时文件要记着了。
                     state.forget_part(&planned.target, &target);
-                    // 传完的文件整个算进度（大小以计划为准，没有就用这次读到的源大小）。
-                    self.set_counted(
-                        state,
-                        &planned.target,
-                        planned.size,
-                        planned.size.unwrap_or(copied_len),
-                    );
+                    // 传完的文件按实际提交的字节数计（U79 S4）。传输时服务器没给源大小的：总量补上
+                    // 实际字节，并说明没有核对（没有数可对）。
+                    let committed = resume_len.saturating_add(bytes);
+                    if source_size.is_none() {
+                        self.adjust_file_total(state, planned, committed);
+                        self.push_note(
+                            state,
+                            Reason::new(
+                                reason_keys::XFER_NOTE_SIZE_UNVERIFIED,
+                                format!("{}：服务器没有提供源文件大小，未核对", planned.target),
+                            )
+                            .with("target", &planned.target),
+                        );
+                    }
+                    self.set_counted(state, &planned.target, None, committed);
                     self.lock_progress(state).current = None;
                     return Ok(FileOutcome::Done);
                 }
@@ -1540,8 +1585,8 @@ impl TransferEngine {
 
     /// 把一个文件计入进度的字节数改成 `new`（`done_bytes` 同步加减差值）。
     ///
-    /// 不超过计划里的文件大小：源在传输期间变大时，多出来的部分不能让进度超过总量。
-    /// 大小未知（`None`）的文件总量里按 0 计，这里不封顶（速度和进度条还要用它）。
+    /// 不超过这个文件现在的大小：源在传输期间变大时，多出来的部分不能让进度超过总量。
+    /// 大小未知（`None`）时不封顶（速度和进度条还要用它）。
     fn set_counted(
         &self,
         state: &Arc<JobState>,
@@ -1553,6 +1598,15 @@ impl TransferEngine {
         let old = state.replace_counted(planned_target, new);
         let mut progress = self.lock_progress(state);
         progress.done_bytes = progress.done_bytes.saturating_sub(old).saturating_add(new);
+    }
+
+    /// 一个文件计入任务总量的大小改成 `new`（`total_bytes` 按差值调整，同一个大小重复调不动）。
+    fn adjust_file_total(&self, state: &Arc<JobState>, planned: &plan::PlannedFile, new: u64) {
+        let old = state.replace_total(&planned.target, planned.size, new);
+        if old != new {
+            let mut progress = self.lock_progress(state);
+            progress.total_bytes = progress.total_bytes.saturating_sub(old).saturating_add(new);
+        }
     }
 
     /// 临时文件名里的任务标识：同一个任务的重试 / 续传不变，别的任务不同。
