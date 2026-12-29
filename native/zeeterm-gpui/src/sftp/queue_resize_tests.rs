@@ -380,7 +380,7 @@ fn sample_transfer(
     row
 }
 
-/// U78 窗口测试：历史行点一下展开、再点收起；点「清除已完成」只清历史且不触发展开。
+/// U78 窗口测试：历史行点一下展开、再点收起；点「清除历史」只清历史且不触发展开。
 #[gpui::test]
 fn history_row_toggles_and_clear_button_does_not_toggle_history(cx: &mut TestAppContext) {
     use zeeterm_core::sftp::transfer::TransferState;
@@ -440,7 +440,7 @@ fn history_row_toggles_and_clear_button_does_not_toggle_history(cx: &mut TestApp
     h.draw(cx);
     assert!(!h.read(cx, |v| v.queue_history_open));
 
-    // 收起状态下点「清除已完成」：清掉历史项、保留失败项，并且不能把历史组翻开。
+    // 收起状态下点「清除历史」：清掉历史项、保留失败项，并且不能把历史组翻开。
     {
         let mut vcx = h.vcx(cx);
         let clear = vcx
@@ -693,4 +693,106 @@ fn narrow_sidebar_header_gives_stats_enough_room_at_180px(cx: &mut TestAppContex
         stats.right(),
         header.right()
     );
+}
+
+/// U78 返工 R1：停靠 180/320/360/420 与独立窗口 640、中英文下，历史行左侧所有内容
+/// （摘要、跳过提示、最近文件名）的右沿绝不超过清除按钮的左沿，且按钮不溢出所在行。
+#[gpui::test]
+fn history_header_content_never_overlaps_clear_button_across_widths(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, cx| {
+        view.transfers.push(sample_transfer(
+            601,
+            "app-bundle-1.1.8.tar.gz",
+            TransferState::Done,
+            362_000_000,
+            362_000_000,
+        ));
+        let mut skipped_dir = sample_transfer(
+            602,
+            "config-bundle",
+            TransferState::Done,
+            48_000_000,
+            60_000_000,
+        );
+        skipped_dir.total_files = 14;
+        skipped_dir.done_files = 14;
+        skipped_dir.skipped_files = 1;
+        skipped_dir.skipped_bytes = 12_000_000;
+        skipped_dir.skipped_notes = 1;
+        view.transfers.push(skipped_dir);
+        view.transfers.push(sample_transfer(
+            603,
+            "old-log.tar.gz",
+            TransferState::Cancelled,
+            4_000_000,
+            90_000_000,
+        ));
+        view.transfers.push(sample_transfer(
+            604,
+            "README.md",
+            TransferState::Skipped,
+            0,
+            12_400,
+        ));
+        cx.notify();
+    });
+
+    let prev_lang = crate::i18n::current();
+    for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+        cx.update(|cx| crate::i18n::set(lang, cx));
+        for (dock, width) in [
+            (true, 180.0_f32),
+            (true, 320.0),
+            (true, 360.0),
+            (true, 420.0),
+            (false, 640.0),
+        ] {
+            cx.simulate_window_resize(h.window.into(), size(px(width), px(700.0)));
+            h.with(cx, |view, cx| {
+                view.dock = dock;
+                cx.notify();
+            });
+            for _ in 0..4 {
+                h.draw(cx);
+            }
+            let mut vcx = h.vcx(cx);
+            let clear = vcx
+                .debug_bounds("sftp-clear-finished")
+                .expect("清除历史按钮");
+            let clear_left = f32::from(clear.left());
+            let clear_right = f32::from(clear.right());
+            assert!(
+                clear_right <= width + 1.0,
+                "{lang:?} dock={dock} width={width}: 清除按钮右沿 {clear_right} 超出窗口"
+            );
+            let summary = vcx
+                .debug_bounds("sftp-history-summary")
+                .expect("历史摘要文字");
+            assert!(
+                f32::from(summary.right()) <= clear_left + 1.0,
+                "{lang:?} dock={dock} width={width}: 历史摘要右沿 {} 超过清除按钮左沿 {clear_left}",
+                f32::from(summary.right())
+            );
+            if let Some(skipped) = vcx.debug_bounds("sftp-history-skipped") {
+                assert!(
+                    f32::from(skipped.right()) <= clear_left + 1.0,
+                    "{lang:?} dock={dock} width={width}: 跳过提示右沿 {} 超过清除按钮左沿 {clear_left}",
+                    f32::from(skipped.right())
+                );
+            }
+            if let Some(recent) = vcx.debug_bounds("sftp-history-recent") {
+                assert!(
+                    f32::from(recent.right()) <= clear_left + 1.0,
+                    "{lang:?} dock={dock} width={width}: 最近文件名右沿 {} 超过清除按钮左沿 {clear_left}",
+                    f32::from(recent.right())
+                );
+            }
+        }
+    }
+    cx.update(|cx| crate::i18n::set(prev_lang, cx));
 }
