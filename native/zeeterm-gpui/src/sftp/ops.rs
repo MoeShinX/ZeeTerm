@@ -800,6 +800,7 @@ impl SftpDemo {
             current: String::new(),
             cancelling: false,
         });
+        self.sync_unfinished_atomic();
         self.say(format!("{}{subject}", t(SftpMsg::OpsDeletingPrefix)));
         let sender = self.sender.clone();
         runtime.spawn(async move {
@@ -1507,6 +1508,7 @@ impl SftpDemo {
             files: None,
             local: false,
         });
+        self.sync_unfinished_atomic();
         Some((op, cancel))
     }
 
@@ -1597,6 +1599,7 @@ impl SftpDemo {
     ) {
         if self.busy.as_ref().is_some_and(|busy| busy.op == op) {
             self.busy = None;
+            self.sync_unfinished_atomic();
         }
         match result {
             Ok(Some(outcome)) => {
@@ -1694,6 +1697,7 @@ impl SftpDemo {
     ) {
         if self.busy.as_ref().is_some_and(|busy| busy.op == op) {
             self.busy = None;
+            self.sync_unfinished_atomic();
         }
         match result {
             Ok(None) => self.say(t(SftpMsg::OpsExtractCancelled)),
@@ -1783,6 +1787,7 @@ impl SftpDemo {
     ) {
         if self.busy.as_ref().is_some_and(|busy| busy.op == op) {
             self.busy = None;
+            self.sync_unfinished_atomic();
         }
         match result {
             Ok(Some(outcome)) => {

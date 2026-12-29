@@ -135,7 +135,7 @@ impl std::fmt::Debug for PeerRef {
 }
 
 /// 登记在引擎里的对端名字：每个视图一个。
-fn peer_name(view: u64) -> String {
+pub(super) fn peer_name(view: u64) -> String {
     format!("view-{view}")
 }
 

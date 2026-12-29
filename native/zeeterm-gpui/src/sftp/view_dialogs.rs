@@ -350,6 +350,36 @@ fn dialog_title(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// 远端对话框里显眼标出目标主机名（双服务器模式下避免误删或误改错机器的权限）。
+pub(super) fn dialog_header(
+    title: impl Into<SharedString>,
+    host: Option<&str>,
+    tokens: &Tokens,
+) -> Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .child(div().min_w_0().truncate().child(dialog_title(title)))
+        .children(host.map(|label| {
+            h_flex()
+                .flex_none()
+                .max_w(px(160.0))
+                .px_2()
+                .py_0p5()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .bg(tokens.subtle)
+                .border_1()
+                .border_color(tokens.border)
+                .text_xs_ui()
+                .text_color(tokens.text_muted)
+                .child(Icon::new(crate::icons::Ico::Server).size_3().flex_none())
+                .child(div().min_w_0().truncate().child(label.to_owned()))
+        }))
+}
+
 fn buttons(children: Vec<AnyElement>) -> Div {
     h_flex().gap_2().justify_end().children(children)
 }
@@ -466,10 +496,11 @@ impl SftpDemo {
                 d.from.as_ref().map(|f| f.path.clone()).unwrap_or_default(),
             ),
         };
+        let host = (d.side == Side::Remote).then_some(self.host_label.as_str());
         let valid = check == NameCheck::Ok;
         v_flex()
             .gap_3()
-            .child(dialog_title(title))
+            .child(dialog_header(title, host, tokens))
             .child(note(desc, tokens))
             .child(Input::new(&d.input))
             .children(match &check {
@@ -521,9 +552,14 @@ impl SftpDemo {
         let cancel = entity.clone();
         let ok = entity.clone();
         let (names, more) = delete_names(&d.entries);
+        let host = (d.side == Side::Remote).then_some(self.host_label.as_str());
+        let title = match host {
+            Some(label) => format!("{} ({label})", delete_title(d.side, d.entries.len())),
+            None => delete_title(d.side, d.entries.len()),
+        };
         v_flex()
             .gap_3()
-            .child(dialog_title(delete_title(d.side, d.entries.len())))
+            .child(dialog_header(title, host, tokens))
             .child(note(delete_description(&d.entries), tokens))
             .child(name_list(names, more, tokens))
             .child(buttons(vec![
@@ -635,9 +671,14 @@ impl SftpDemo {
         });
         let recursive_entity = entity.clone();
         let is_dir = d.entry.kind == EntryKind::Dir;
+        let title = format!(
+            "{} ({})",
+            t(SftpDialogViewMsg::PermissionsTitle),
+            self.host_label
+        );
         v_flex()
             .gap_3()
-            .child(dialog_title(t(SftpDialogViewMsg::PermissionsTitle)))
+            .child(dialog_header(title, Some(self.host_label.as_str()), tokens))
             .child(note(d.entry.name.clone(), tokens).truncate())
             .child(grid_head)
             .children(rows)
@@ -863,9 +904,10 @@ impl SftpDemo {
             )
             .into_any_element(),
         );
+        let host = (d.side == Side::Remote).then_some(self.host_label.as_str());
         v_flex()
             .gap_3()
-            .child(dialog_title(title))
+            .child(dialog_header(title, host, tokens))
             .child(v_flex().gap_1p5().children(rows))
             .child(buttons(footer))
             .into_any_element()
@@ -885,7 +927,11 @@ impl SftpDemo {
         let check = validate_local_dir(&text);
         v_flex()
             .gap_3()
-            .child(dialog_title(t(SftpDialogViewMsg::DownloadTitle)))
+            .child(dialog_header(
+                t(SftpDialogViewMsg::DownloadTitle),
+                Some(self.host_label.as_str()),
+                tokens,
+            ))
             .child(note(
                 format!(
                     "{}{}{}",
@@ -954,7 +1000,11 @@ impl SftpDemo {
             .map(|text| format!("…{text}"));
         v_flex()
             .gap_3()
-            .child(dialog_title(t(SftpDialogViewMsg::ExtractConflictTitle)))
+            .child(dialog_header(
+                t(SftpDialogViewMsg::ExtractConflictTitle),
+                Some(self.host_label.as_str()),
+                tokens,
+            ))
             .child(note(
                 format!(
                     "{}{}{}{}{}{}{}",
@@ -1017,7 +1067,11 @@ impl SftpDemo {
         let (cancel, ok) = (entity.clone(), entity.clone());
         v_flex()
             .gap_3()
-            .child(dialog_title(t(SftpDialogViewMsg::OverwriteTitle)))
+            .child(dialog_header(
+                t(SftpDialogViewMsg::OverwriteTitle),
+                Some(self.host_label.as_str()),
+                tokens,
+            ))
             .child(note(
                 format!(
                     "{}{}{}",

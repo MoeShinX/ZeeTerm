@@ -590,14 +590,27 @@ impl Render for SftpDemo {
             .child(div().flex_1())
             .child(self.local_toggle(&tokens, cx));
 
-        let remote_pane = self.render_pane(Side::Remote, &tokens, cx);
-        let local_pane = (!self.local_hidden).then(|| self.render_pane(Side::Local, &tokens, cx));
+        let show_pane_headers = !self.local_hidden && self.can_switch_left();
+        let right_header = show_pane_headers.then(|| self.render_right_pane_header(&tokens));
+        let remote_pane = self.render_pane(Side::Remote, right_header, &tokens, cx);
+        let left_pane = (!self.local_hidden).then(|| {
+            let left_header = self
+                .can_switch_left()
+                .then(|| self.render_left_pane_header(&tokens, cx));
+            if let Some(left_view) = self.left_remote_entity() {
+                left_view.update(cx, |child, cx| {
+                    child.render_pane(Side::Remote, left_header, &tokens, cx)
+                })
+            } else {
+                self.render_pane(Side::Local, left_header, &tokens, cx)
+            }
+        });
         // 本地栏和远端栏怎么排：设置选「自动」时按这个视图现在的宽度在左右 / 上下之间切换；
         // 两栏的目录、选区、滚动位置都存在 `Pane` 里，换排法只是换个容器，不会丢。
         let stacked = local_stacked(self.arrange, self.view_width.get(), dock);
         let (gap, pad) = if dock { (6.0, 6.0) } else { (8.0, 8.0) };
         let remote_slot = div().flex().flex_1().min_h_0().min_w_0().child(remote_pane);
-        let body = match local_pane {
+        let body = match left_pane {
             None => div()
                 .flex()
                 .flex_col()
@@ -652,7 +665,7 @@ impl Render for SftpDemo {
                 .child(div().flex_1().typo(Role::Body, &tokens).child(format!(
                     "{}{}{}",
                     t(SftpViewMsg::CloseBusyPrefix),
-                    self.unfinished_work(),
+                    self.unfinished(),
                     t(SftpViewMsg::CloseBusySuffix)
                 )))
                 .child(
@@ -671,9 +684,9 @@ impl Render for SftpDemo {
                         .label(t(SftpViewMsg::CancelAndClose))
                         .compact()
                         .on_click(move |_, window, cx| {
-                            close_entity.update(cx, |this, _cx| {
+                            close_entity.update(cx, |this, cx| {
                                 this.close_confirmed = true;
-                                this.close();
+                                this.close_with_cx(cx);
                             });
                             window.remove_window();
                         }),
@@ -704,7 +717,10 @@ impl Render for SftpDemo {
                 .into_any_element()
         });
 
-        let overlay = self.render_dialog(&tokens, window, cx);
+        let overlay = self
+            .render_left_picker(&tokens, cx)
+            .or_else(|| self.render_dialog(&tokens, window, cx))
+            .or_else(|| self.render_left_dialog(&tokens, window, cx));
         let width_cell = self.view_width.clone();
         let entity_id = cx.entity_id();
         v_flex()
@@ -736,6 +752,7 @@ impl Render for SftpDemo {
             .children(self.render_busy_bar(&tokens, cx))
             .children(self.render_delete_bar(&tokens, cx))
             .children(self.render_paste_retry_bar(&tokens, cx))
+            .children(self.render_left_switch_bar(&tokens, cx))
             .children(close_bar)
             .children(self.render_conflict_panel(&tokens, cx))
             .child(self.render_queue(&tokens, cx))
@@ -776,11 +793,18 @@ impl Render for SftpDemo {
 // ---------------------------------------------------------------------------
 
 impl SftpDemo {
-    fn render_pane(&mut self, side: Side, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_pane(
+        &mut self,
+        side: Side,
+        pane_header: Option<AnyElement>,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entity = cx.entity();
         let dock = self.dock;
         let focused = self.focused_side == side;
         let is_remote = side == Side::Remote;
+        let has_pane_header = pane_header.is_some();
         let offset = crate::datetime::local_utc_offset();
         let now_year = current_year(offset);
 
@@ -809,7 +833,13 @@ impl SftpDemo {
         let measure = pane.measured_width.clone();
         let entity_id = cx.entity_id();
 
-        let id_suffix = if is_remote { "remote" } else { "local" };
+        let id_suffix = if self.is_left_child {
+            "left-remote"
+        } else if is_remote {
+            "remote"
+        } else {
+            "local"
+        };
         let plan = toolbar_plan(
             dock,
             is_remote,
@@ -887,7 +917,7 @@ impl SftpDemo {
                     };
                     bar.child(
                         tool_button(
-                            "sftp-open-in-terminal-remote",
+                            SharedString::from(format!("sftp-open-in-terminal-{id_suffix}")),
                             Ico::Terminal,
                             tip,
                             open_term_disabled.is_some(),
@@ -963,7 +993,7 @@ impl SftpDemo {
                         )
                     }
                 })
-                .when(!is_remote, |bar| {
+                .when(!is_remote && !has_pane_header, |bar| {
                     bar.child(
                         tool_button(
                             "sftp-close-local-pane",
@@ -1188,6 +1218,7 @@ impl SftpDemo {
                 .absolute()
                 .size_full(),
             )
+            .children(pane_header)
             .child(toolbar)
             .child(header)
             .child(list)
@@ -1229,7 +1260,13 @@ impl SftpDemo {
         let entity = cx.entity();
         let pane = self.pane(side);
         let is_remote = side == Side::Remote;
-        let id_suffix = if is_remote { "remote" } else { "local" };
+        let id_suffix = if self.is_left_child {
+            "left-remote"
+        } else if is_remote {
+            "remote"
+        } else {
+            "local"
+        };
 
         if let Some(edit) = &pane.path_edit {
             let esc_entity = entity.clone();
@@ -1366,13 +1403,21 @@ impl SftpDemo {
     ) -> Vec<AnyElement> {
         let pane = self.pane(side);
         let focused_pane = self.focused_side == side;
-        let id_name = match side {
-            Side::Remote => "sftp-row-remote",
-            Side::Local => "sftp-row-local",
+        let id_name = if self.is_left_child {
+            "sftp-row-left-remote"
+        } else {
+            match side {
+                Side::Remote => "sftp-row-remote",
+                Side::Local => "sftp-row-local",
+            }
         };
-        let id_name_cell = match side {
-            Side::Remote => "sftp-name-remote",
-            Side::Local => "sftp-name-local",
+        let id_name_cell = if self.is_left_child {
+            "sftp-name-left-remote"
+        } else {
+            match side {
+                Side::Remote => "sftp-name-remote",
+                Side::Local => "sftp-name-local",
+            }
         };
         let hover = tokens.hover;
         let rows: Vec<(usize, Entry, bool, bool)> = range

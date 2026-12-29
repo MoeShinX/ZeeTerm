@@ -471,6 +471,7 @@ impl SftpDemo {
                 .filter(|row| !row.state.is_terminal())
                 .count(),
         );
+        self.sync_unfinished_atomic();
     }
 
     /// 进度事件 → 对应的行；结束事件顺手更新状态栏。

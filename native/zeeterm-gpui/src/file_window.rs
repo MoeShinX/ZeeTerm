@@ -542,7 +542,7 @@ impl FileWindow {
     fn do_close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
         if let Some(tab) = self.take_tab(id) {
-            tab.view.update(cx, |view, _| view.shutdown_embedded());
+            tab.view.update(cx, |view, cx| view.shutdown_embedded(cx));
         }
         if self.tabs.is_empty() {
             crate::window_state::save_files_window(window);
@@ -687,7 +687,7 @@ impl FileWindow {
 
     fn shutdown_all(&mut self, cx: &mut Context<Self>) {
         for tab in self.tabs.drain(..) {
-            tab.view.update(cx, |view, _| view.shutdown_embedded());
+            tab.view.update(cx, |view, cx| view.shutdown_embedded(cx));
         }
         self.active = None;
     }
