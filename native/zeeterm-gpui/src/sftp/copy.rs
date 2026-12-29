@@ -70,6 +70,7 @@ impl SftpDemo {
             provider: remote
                 .then(|| self.provider.as_ref().map(Arc::downgrade))
                 .flatten(),
+            source_slot: remote.then(|| Arc::downgrade(&self.live_peer)),
         };
         let count = items.len();
         clip::set(ClipContent {

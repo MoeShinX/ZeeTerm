@@ -100,21 +100,36 @@ pub(super) struct PastedJob {
     pub(super) peer: Option<PeerRef>,
 }
 
-/// 跨主机复制的源端：引擎里登记的名字 + 源主机数据面的弱引用。
+/// 源视图当前活跃的数据面和服务器身份：源断线重连后换上新的，供重试跨主机任务时校验 `server_key` 并重新登记。
+pub(super) struct LivePeer {
+    pub(super) server_key: String,
+    pub(super) provider: Arc<dyn TransferChannelProvider>,
+}
+
+/// 源视图持有的活数据面槽位：视图关闭时 `Arc` 释放、弱引用升不上去；断开时置 `None`；连上后写入新值。
+pub(super) type LivePeerSlot = Arc<std::sync::Mutex<Option<LivePeer>>>;
+
+/// 跨主机复制的源端：引擎里登记的名字、建立任务时的服务器身份、源主机数据面的弱引用，
+/// 以及源视图活数据面槽位的弱引用。
 ///
 /// 传输行要把它存下来：断线重建引擎后，重试要按它重新 `register_peer`，否则新引擎的
 /// `provider_for(None)` 会拿**目标**主机当源，目标机碰巧有同路径时就复制错内容还报成功。
-/// 用弱引用是因为源标签关了以后不该靠这一行把它的连接留着；弱引用升不上去 = 源已关闭，重试直接拒绝。
+/// 如果源那台断线重连换了新数据面，原 `provider` 弱引用会失效；此时若源视图仍开着、已连上且
+/// `server_key` 没变，就从 `source_slot` 取新数据面重新登记；`server_key` 变了或已关/断开则拒绝，
+/// 绝不退回成 `peer: None`。
 #[derive(Clone)]
 pub(super) struct PeerRef {
     pub(super) name: String,
+    pub(super) server_key: String,
     pub(super) provider: std::sync::Weak<dyn TransferChannelProvider>,
+    pub(super) source_slot: Option<std::sync::Weak<std::sync::Mutex<Option<LivePeer>>>>,
 }
 
 impl std::fmt::Debug for PeerRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerRef")
             .field("name", &self.name)
+            .field("server_key", &self.server_key)
             .finish_non_exhaustive()
     }
 }
@@ -426,14 +441,17 @@ async fn paste_remote(
         conflict: None,
     };
 
-    // 源在另一台主机：把它的数据面登记给这边的引擎，并留一份弱引用给传输行（重试要用）。
+    // 源在另一台主机：把它的数据面登记给这边的引擎，并留一份弱引用和源槽位给传输行（重试要用）。
     let mut peer_ref: Option<PeerRef> = None;
     if !same_host && let Some(provider) = &source_provider {
         let provider: Arc<dyn TransferChannelProvider> = provider.clone();
         let name = peer_name(request.source.view);
+        let source_key = request.source.server_key.clone().unwrap_or_default();
         peer_ref = Some(PeerRef {
             name: name.clone(),
+            server_key: source_key,
             provider: Arc::downgrade(&provider),
+            source_slot: request.source.source_slot.clone(),
         });
         ctx.endpoints.register_peer(&name, provider);
     }

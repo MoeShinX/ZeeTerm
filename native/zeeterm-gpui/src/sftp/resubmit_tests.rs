@@ -16,7 +16,7 @@ use zeeterm_core::ssh::BoxFuture;
 
 use super::SftpMsg;
 use super::TransferRow;
-use super::paste::PeerRef;
+use super::paste::{LivePeer, LivePeerSlot, PeerRef};
 use super::transfer::{find_row, plan_resubmit, submit_local_uploads};
 
 /// 开通道一律失败，错误文字带着自己的标签：看错误就知道请求落在了哪台主机的数据面上。
@@ -46,7 +46,9 @@ fn failed_row(peer: Option<PeerRef>) -> TransferRow {
 fn peer_ref(name: &str, provider: &Arc<dyn TransferChannelProvider>) -> PeerRef {
     PeerRef {
         name: name.to_owned(),
+        server_key: "u@src:22".to_owned(),
         provider: Arc::downgrade(provider),
+        source_slot: None,
     }
 }
 
@@ -104,12 +106,82 @@ fn retrying_is_refused_when_the_source_connection_is_gone() {
     };
     let row = failed_row(Some(PeerRef {
         name: "view-3".to_owned(),
+        server_key: "u@src:22".to_owned(),
         provider: dead,
+        source_slot: None,
     }));
     let Err(message) = plan_resubmit(&row) else {
         panic!("源已关闭，不能重试");
     };
     assert!(message.contains("已经关闭"), "{message}");
+}
+
+/// U79 N1a：源断线重连换了新数据面后，若源视图仍开着、已连上且 `server_key` 没变，重试登记新数据面并走新通道。
+#[test]
+fn retrying_succeeds_after_source_reconnects_with_same_server_key() {
+    let slot: LivePeerSlot = Arc::new(std::sync::Mutex::new(None));
+    let dead: Weak<dyn TransferChannelProvider> = {
+        let old: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-old"));
+        Arc::downgrade(&old)
+    };
+    let row = failed_row(Some(PeerRef {
+        name: "view-3".to_owned(),
+        server_key: "u@src:22".to_owned(),
+        provider: dead,
+        source_slot: Some(Arc::downgrade(&slot)),
+    }));
+
+    // 源尚在断开状态：拒绝重试。
+    assert!(plan_resubmit(&row).is_err(), "源断开时不能重试");
+
+    // 源用相同 server_key 重连上并换了新数据面：重试取新数据面、保持 peer 名称不变。
+    let fresh: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-fresh"));
+    *slot.lock().unwrap() = Some(LivePeer {
+        server_key: "u@src:22".to_owned(),
+        provider: Arc::clone(&fresh),
+    });
+    let plan = plan_resubmit(&row).expect("源已重连且 server_key 不变，应允许重试");
+    assert_eq!(plan.job.peer.as_deref(), Some("view-3"), "绝不能退回成 peer: None");
+    let (name, provider) = plan.peer_provider.expect("应返回新数据面");
+    assert_eq!(name, "view-3");
+    assert!(Arc::ptr_eq(&provider, &fresh));
+    let target: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("target"));
+    let rebuilt = SftpEndpoints::new(target);
+    rebuilt.register_peer(&name, provider);
+    let err = pair_error(&rebuilt, plan.job.peer.as_deref());
+    assert!(err.contains("labelled:source-fresh"), "{err}");
+
+    // 刷新后的 PeerRef 指向新数据面。
+    let refreshed = plan.refreshed_peer.expect("应刷新 PeerRef");
+    assert!(refreshed.provider.upgrade().is_some_and(|p| Arc::ptr_eq(&p, &fresh)));
+}
+
+/// U79 N1a：源视图换成了另一台服务器（`server_key` 变了）必须拒绝重试，绝不退回成 `peer: None`。
+#[test]
+fn retrying_is_refused_when_source_server_key_changed() {
+    let slot: LivePeerSlot = Arc::new(std::sync::Mutex::new(None));
+    let dead: Weak<dyn TransferChannelProvider> = {
+        let old: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-a"));
+        Arc::downgrade(&old)
+    };
+    let other: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-b"));
+    *slot.lock().unwrap() = Some(LivePeer {
+        server_key: "u@other:22".to_owned(),
+        provider: other,
+    });
+    let row = failed_row(Some(PeerRef {
+        name: "view-3".to_owned(),
+        server_key: "u@src:22".to_owned(),
+        provider: dead,
+        source_slot: Some(Arc::downgrade(&slot)),
+    }));
+    let Err(message) = plan_resubmit(&row) else {
+        panic!("server_key 变了必须拒绝重试");
+    };
+    assert!(
+        message.contains("已变化") || message.to_ascii_lowercase().contains("changed"),
+        "{message}"
+    );
 }
 
 /// 同一台主机上的复制没有 peer，重试也没有。

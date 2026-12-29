@@ -116,19 +116,37 @@ pub(super) struct ResubmitPlan {
     pub(super) job: TransferJob,
     /// 跨主机复制：要登记进新引擎的 (登记名, 源主机数据面)；同一台主机上的任务是 `None`。
     pub(super) peer_provider: Option<(String, Arc<dyn TransferChannelProvider>)>,
+    /// 重新提交后新行要记下来的 `PeerRef`（源重连换了新数据面时指向新数据面）。
+    pub(super) refreshed_peer: Option<super::paste::PeerRef>,
 }
 
-/// 由一个失败的行重建任务。行记着跨主机复制的源端就带上它（`peer` 用同一个登记名），
-/// 源主机的数据面升不上去（源标签已关闭 / 已重连换了新的）就拒绝，不回退成 `peer: None`。
+/// 由一个失败的行重建任务。行记着跨主机复制的源端就带上它（`peer` 用同一个登记名）：
+/// - 原数据面弱引用还活着 → 直接用；
+/// - 原数据面失效（源断线重连换了新的）→ 查源视图槽位：源仍开着、已连上且 `server_key` 没变就换新数据面；
+///   `server_key` 变了或源已关/断开则拒绝，绝不退回成 `peer: None`。
 pub(super) fn plan_resubmit(row: &TransferRow) -> Result<ResubmitPlan, String> {
-    let peer_provider = match &row.peer {
-        None => None,
+    let (peer_provider, refreshed_peer) = match &row.peer {
+        None => (None, None),
         Some(peer) => {
-            let provider = peer
-                .provider
-                .upgrade()
-                .ok_or_else(|| t(SftpMsg::PasteSourceClosed).to_owned())?;
-            Some((peer.name.clone(), provider))
+            if let Some(provider) = peer.provider.upgrade() {
+                (Some((peer.name.clone(), provider)), Some(peer.clone()))
+            } else if let Some(slot) = peer.source_slot.as_ref().and_then(|w| w.upgrade()) {
+                let guard = slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(live) = guard.as_ref() else {
+                    return Err(t(SftpMsg::PasteSourceClosed).to_owned());
+                };
+                if live.server_key != peer.server_key {
+                    return Err(t(SftpMsg::PasteSourceChanged).to_owned());
+                }
+                let provider = Arc::clone(&live.provider);
+                let mut updated = peer.clone();
+                updated.provider = Arc::downgrade(&provider);
+                (Some((peer.name.clone(), provider)), Some(updated))
+            } else {
+                return Err(t(SftpMsg::PasteSourceClosed).to_owned());
+            }
         }
     };
     Ok(ResubmitPlan {
@@ -140,6 +158,7 @@ pub(super) fn plan_resubmit(row: &TransferRow) -> Result<ResubmitPlan, String> {
             peer: row.peer.as_ref().map(|peer| peer.name.clone()),
         },
         peer_provider,
+        refreshed_peer,
     })
 }
 
@@ -368,6 +387,17 @@ impl SftpDemo {
                     }
                 });
                 self.resolver = Some(resolver);
+                if let Some(server_key) = self.channel.as_ref().map(|c| c.server_key().to_owned()) {
+                    let dyn_provider: Arc<dyn TransferChannelProvider> = provider.clone();
+                    *self
+                        .live_peer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(super::paste::LivePeer {
+                            server_key,
+                            provider: dyn_provider,
+                        });
+                }
                 self.provider = Some(provider);
                 self.engine = Some(engine);
                 self.endpoints = Some(endpoints);
@@ -966,7 +996,7 @@ impl SftpDemo {
         }
         let row = self.transfers.remove(position);
         if self
-            .submit_job_from(plan.job, row.name.clone(), row.peer.clone())
+            .submit_job_from(plan.job, row.name.clone(), plan.refreshed_peer)
             .is_err()
         {
             self.transfers

@@ -32,6 +32,8 @@ pub(super) struct ClipSource {
     pub(super) server_key: Option<String>,
     /// 源的传输数据面：跨主机复制时登记给目标这边的引擎。
     pub(super) provider: Option<Weak<SftpChannelProvider>>,
+    /// 源视图当前的活数据面槽位：源断线重连后重试跨主机任务时校验 `server_key` 并取新数据面。
+    pub(super) source_slot: Option<Weak<Mutex<Option<super::paste::LivePeer>>>>,
 }
 
 impl std::fmt::Debug for ClipSource {
@@ -591,6 +593,7 @@ mod tests {
                 view: 7,
                 server_key: Some("u@h:22".to_owned()),
                 provider: None,
+                source_slot: None,
             },
         });
         assert_eq!(
