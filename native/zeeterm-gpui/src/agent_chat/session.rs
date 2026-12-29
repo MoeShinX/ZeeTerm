@@ -1051,9 +1051,11 @@ impl AgentChatDemo {
             // 别在清空的对话里冒出一条回复；用户马上在新对话里再发消息也不会和它混在一起。
             self.fence.cancel_start();
             self.start_cancel = None;
-            self.unsent_text = None;
             self.resume_requested = false;
         }
+        self.unsent_text = None;
+        self.unsent_images.clear();
+        self.restore_input = None;
         self.stop_requested = false;
     }
 
