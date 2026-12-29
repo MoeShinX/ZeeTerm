@@ -275,6 +275,93 @@ pub fn total_under(groups: &[Group], hosts: &[Host], group_id: i64) -> usize {
         .count()
 }
 
+/// 一次扫完所有分组和主机，算好每个分组（含全部子分组）下的主机总数。
+///
+/// 结果与逐个调用 [`total_under`] 完全一致，包括分组数据成环、自环、指向不存在的父分组、
+/// 主机指向不存在的分组；不做跨帧缓存。
+pub fn totals_by_group(groups: &[Group], hosts: &[Host]) -> HashMap<i64, usize> {
+    let mut direct: HashMap<i64, usize> = HashMap::new();
+    for host in hosts {
+        if let Some(id) = host.group_id {
+            *direct.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    let mut parent_of: HashMap<i64, Option<i64>> = HashMap::with_capacity(groups.len());
+    for group in groups {
+        if parent_of.insert(group.id, group.parent_id).is_some() {
+            // 极端异常数据含重复分组 id 时退回逐个调用 `total_under`，保证结果完全一致。
+            let mut out = HashMap::with_capacity(groups.len());
+            for g in groups {
+                out.entry(g.id)
+                    .or_insert_with(|| total_under(groups, hosts, g.id));
+            }
+            return out;
+        }
+    }
+
+    // 统计每个分组有多少个子节点在 `groups` 中。
+    let mut remaining_children: HashMap<i64, usize> = HashMap::with_capacity(groups.len());
+    for group in groups {
+        remaining_children.entry(group.id).or_insert(0);
+    }
+    for group in groups {
+        if let Some(parent_id) = group.parent_id
+            && parent_of.contains_key(&parent_id)
+        {
+            *remaining_children.entry(parent_id).or_insert(0) += 1;
+        }
+    }
+
+    // 自底向上（Kahn 拓扑剥叶）：把无环子树的主机数累加到祖先及环入口节点。
+    let mut totals: HashMap<i64, usize> = HashMap::with_capacity(groups.len());
+    let mut queue: Vec<i64> = remaining_children
+        .iter()
+        .filter_map(|(&id, &rem)| (rem == 0).then_some(id))
+        .collect();
+    let mut done: HashSet<i64> = HashSet::with_capacity(groups.len());
+
+    while let Some(id) = queue.pop() {
+        done.insert(id);
+        let sub = totals.get(&id).copied().unwrap_or(0) + direct.get(&id).copied().unwrap_or(0);
+        totals.insert(id, sub);
+        if let Some(parent_id) = parent_of.get(&id).copied().flatten()
+            && let Some(rem) = remaining_children.get_mut(&parent_id)
+        {
+            *totals.entry(parent_id).or_insert(0) += sub;
+            *rem = rem.saturating_sub(1);
+            if *rem == 0 {
+                queue.push(parent_id);
+            }
+        }
+    }
+
+    // 剩下的未处理节点都在环上（或自环）：同一环上任意节点可达完全相同的节点集合，总数为环上各点子树和。
+    for group in groups {
+        if done.contains(&group.id) {
+            continue;
+        }
+        let mut cycle = Vec::new();
+        let mut cur = Some(group.id);
+        while let Some(id) = cur {
+            if !done.insert(id) {
+                break;
+            }
+            cycle.push(id);
+            cur = parent_of.get(&id).copied().flatten();
+        }
+        let cycle_total: usize = cycle
+            .iter()
+            .map(|id| totals.get(id).copied().unwrap_or(0) + direct.get(id).copied().unwrap_or(0))
+            .sum();
+        for id in cycle {
+            totals.insert(id, cycle_total);
+        }
+    }
+
+    totals
+}
+
 /// 树里一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeRow {
@@ -318,9 +405,33 @@ pub fn visible_rows(
     let mut rows = vec![TreeRow::All {
         count: filter.map_or(hosts.len(), |f| f.total),
     }];
+    // 没搜索时先单趟算好全部各分组总数（不做跨帧缓存），避免每个分组重扫整张表。
+    let precomputed_totals = filter.is_none().then(|| totals_by_group(groups, hosts));
+    let mut groups_by_parent: HashMap<Option<i64>, Vec<&Group>> = HashMap::new();
+    for group in groups {
+        if filter.is_none_or(|f| f.group_ids.contains(&group.id)) {
+            groups_by_parent
+                .entry(group.parent_id)
+                .or_default()
+                .push(group);
+        }
+    }
+    for list in groups_by_parent.values_mut() {
+        list.sort_by(|a, b| compare_order((a.sort, &a.name), (b.sort, &b.name)));
+    }
+    let mut hosts_by_group: HashMap<Option<i64>, Vec<&Host>> = HashMap::new();
+    for host in hosts {
+        if filter.is_none_or(|f| f.host_ids.contains(&host.id)) {
+            hosts_by_group.entry(host.group_id).or_default().push(host);
+        }
+    }
+    for list in hosts_by_group.values_mut() {
+        list.sort_by(|a, b| compare_order((a.sort, &a.name), (b.sort, &b.name)));
+    }
     struct Ctx<'a> {
-        groups: &'a [Group],
-        hosts: &'a [Host],
+        groups_by_parent: &'a HashMap<Option<i64>, Vec<&'a Group>>,
+        hosts_by_group: &'a HashMap<Option<i64>, Vec<&'a Host>>,
+        totals: Option<&'a HashMap<i64, usize>>,
         filter: Option<&'a TreeFilter>,
         expanded: &'a BTreeSet<String>,
     }
@@ -341,37 +452,45 @@ pub fn visible_rows(
             name: group.name.clone(),
             depth,
             expanded: open,
-            count: ctx.filter.map_or_else(
-                || total_under(ctx.groups, ctx.hosts, group.id),
-                |f| f.counts.get(&group.id).copied().unwrap_or(0),
-            ),
+            count: match ctx.filter {
+                Some(f) => f.counts.get(&group.id).copied().unwrap_or(0),
+                None => ctx
+                    .totals
+                    .and_then(|map| map.get(&group.id).copied())
+                    .unwrap_or(0),
+            },
         });
         if open {
-            for child in groups_under(ctx.groups, Some(group.id), ctx.filter) {
-                branch(rows, ctx, child, depth + 1, visited);
+            if let Some(children) = ctx.groups_by_parent.get(&Some(group.id)) {
+                for child in children {
+                    branch(rows, ctx, child, depth + 1, visited);
+                }
             }
-            for host in hosts_under(ctx.hosts, Some(group.id), ctx.filter) {
-                rows.push(TreeRow::Host {
-                    id: host.id,
-                    depth: depth + 1,
-                });
+            if let Some(group_hosts) = ctx.hosts_by_group.get(&Some(group.id)) {
+                for host in group_hosts {
+                    rows.push(TreeRow::Host {
+                        id: host.id,
+                        depth: depth + 1,
+                    });
+                }
             }
         }
         visited.remove(&group.id);
     }
     let ctx = Ctx {
-        groups,
-        hosts,
+        groups_by_parent: &groups_by_parent,
+        hosts_by_group: &hosts_by_group,
+        totals: precomputed_totals.as_ref(),
         filter,
         expanded,
     };
     let mut visited = HashSet::new();
-    let roots = groups_under(groups, None, filter);
+    let roots = groups_by_parent.get(&None).map(Vec::as_slice).unwrap_or(&[]);
     let root_count = roots.len();
     for group in roots {
         branch(&mut rows, &ctx, group, 0, &mut visited);
     }
-    let root_hosts = hosts_under(hosts, None, filter);
+    let root_hosts = hosts_by_group.get(&None).map(Vec::as_slice).unwrap_or(&[]);
     if flat {
         if root_count > 0 && !root_hosts.is_empty() {
             rows.push(TreeRow::Divider);
@@ -802,5 +921,76 @@ mod tests {
         // 读不懂的值当作没存过。
         assert!(effective_flat(Some("maybe"), flat));
         assert!(!effective_flat(None, Some("flat")));
+    }
+
+    #[test]
+    fn totals_by_group_matches_total_under_on_random_trees_cycles_and_dangling_ids() {
+        // 确定性伪随机，覆盖普通树、森林、环、自环、悬空 parent_id 与悬空主机 group_id。
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next = || -> u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 16
+        };
+
+        for case in 0..120 {
+            let group_n = (next() % 24) as i64 + 1;
+            let host_n = (next() % 60) as i64;
+            let mut groups = Vec::with_capacity(group_n as usize);
+            for id in 1..=group_n {
+                let roll = next() % 10;
+                let parent_id = if roll < 3 {
+                    None
+                } else if roll < 7 {
+                    // 正常树或可能成环的已有分组。
+                    Some((next() % (group_n as u64)) as i64 + 1)
+                } else if roll == 7 {
+                    // 自环。
+                    Some(id)
+                } else {
+                    // 指向不存在的分组。
+                    Some(group_n + 100 + (next() % 5) as i64)
+                };
+                groups.push(group(id, parent_id, &format!("g{id}")));
+            }
+            let mut hosts = Vec::with_capacity(host_n as usize);
+            for hid in 1..=host_n {
+                let roll = next() % 10;
+                let gid = if roll < 2 {
+                    None
+                } else if roll < 8 {
+                    Some((next() % (group_n as u64)) as i64 + 1)
+                } else {
+                    // 主机指向不存在的分组。
+                    Some(group_n + 200 + (next() % 5) as i64)
+                };
+                hosts.push(host(hid, gid, &format!("h{hid}")));
+            }
+
+            let fast = totals_by_group(&groups, &hosts);
+            for g in &groups {
+                let expected = total_under(&groups, &hosts, g.id);
+                let got = fast.get(&g.id).copied().unwrap_or(0);
+                assert_eq!(
+                    got, expected,
+                    "case {case} group {} (parent={:?}) 总数不一致",
+                    g.id, g.parent_id
+                );
+            }
+
+            // 同步校验 visible_rows 里每个 Group 行的 count 都和 total_under 一致。
+            let all_open: BTreeSet<String> =
+                groups.iter().map(|g| group_key(Some(g.id))).collect();
+            for row in visible_rows(&groups, &hosts, None, &all_open, false) {
+                if let TreeRow::Group { id, count, .. } = row {
+                    assert_eq!(
+                        count,
+                        total_under(&groups, &hosts, id),
+                        "case {case} row {id}"
+                    );
+                }
+            }
+        }
     }
 }
