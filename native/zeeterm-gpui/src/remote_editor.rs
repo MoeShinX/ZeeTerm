@@ -38,6 +38,7 @@ mod view;
 
 pub use commands::init as init_commands;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -651,8 +652,14 @@ pub struct RemoteEditor {
     draft_source: Option<PathBuf>,
     /// 还没显示的加密保留的旧草稿（最近的在前）：当前提示条处理掉之后依次显示。
     kept_queue: Vec<PathBuf>,
-    /// 旧草稿的加密另存已经交给写线程、还没回报。
-    preserving: bool,
+    /// 发出过的旧草稿另存请求编号：递增，用于区分迟到的 `Preserved` 回报（U79 F2）。
+    preserve_seq: u64,
+    /// 当前正在等待的旧草稿另存编号；用户已丢弃 / 恢复 / 保存后会清空，迟到回报不再改界面。
+    preserve_waiting: Option<u64>,
+    /// 用户点过「丢弃 / 恢复」后被取消等待的另存编号：如果写线程仍写出了文件，收到成功回报后顺手删掉。
+    delete_on_preserve: HashSet<u64>,
+    /// 从加密保留文件恢复出来的草稿：要等主草稿（或远端保存）确认落盘后才删这些保留文件（U79 F2）。
+    pending_delete_kept: Vec<(u64, PathBuf)>,
     /// 写线程确认写成的最新草稿标识（修订号 + 远端版本 + 服务器身份）：全一致才跳过重盘（U79 F1）。
     last_saved_draft: Option<DraftStamp>,
     /// 已经交给写线程、还没回报的草稿标识。
@@ -824,7 +831,10 @@ impl RemoteEditor {
             draft_preserved: false,
             draft_source: None,
             kept_queue: Vec::new(),
-            preserving: false,
+            preserve_seq: 0,
+            preserve_waiting: None,
+            delete_on_preserve: HashSet::new(),
+            pending_delete_kept: Vec::new(),
             last_saved_draft: None,
             inflight_draft: None,
             draft_absent: false,
@@ -1259,7 +1269,17 @@ impl RemoteEditor {
                 self.draft = None;
                 self.draft_source = None;
                 self.draft_preserved = false;
-                self.preserving = false;
+                self.preserve_waiting = None;
+                // 恢复后的内容已经保存到远端：对应的加密保留文件可以删掉了（U79 F2）。
+                let mut keep_pending = Vec::new();
+                for (rev, kept_path) in self.pending_delete_kept.drain(..) {
+                    if saved_revision >= rev {
+                        self.drafts.send(DraftJob::Delete(kept_path));
+                    } else {
+                        keep_pending.push((rev, kept_path));
+                    }
+                }
+                self.pending_delete_kept = keep_pending;
                 // 远端版本已经更新：先前按旧版本写下的草稿（含保存期间打字生成的）不再视为最新版本已落盘。
                 self.last_saved_draft = None;
                 self.inflight_draft = None;
@@ -1373,7 +1393,8 @@ impl RemoteEditor {
                 self.draft = None;
                 self.draft_source = None;
                 self.draft_preserved = false;
-                self.preserving = false;
+                self.preserve_waiting = None;
+                self.pending_delete_kept.clear();
                 self.last_saved_draft = None;
                 self.inflight_draft = None;
                 self.draft_absent = true;
@@ -1412,7 +1433,8 @@ impl RemoteEditor {
                 self.draft_source = None;
                 self.kept_queue.clear();
                 self.draft_preserved = false;
-                self.preserving = false;
+                self.preserve_waiting = None;
+                self.pending_delete_kept.clear();
                 self.last_saved_draft = None;
                 self.inflight_draft = None;
                 self.draft_absent = true;
@@ -1507,7 +1529,9 @@ impl RemoteEditor {
         });
         self.draft_source = None;
         self.draft_preserved = false;
-        self.preserving = false;
+        self.preserve_waiting = None;
+        self.delete_on_preserve.clear();
+        self.pending_delete_kept.clear();
         self.last_saved_draft = None;
         self.inflight_draft = None;
         self.draft_absent = !has_main_draft;
@@ -1846,7 +1870,7 @@ impl RemoteEditor {
         }
     }
 
-    /// 取走写线程回报的草稿写入 / 旧草稿加密另存结果（U79 D3 / F1）。
+    /// 取走写线程回报的草稿写入 / 旧草稿加密另存结果（U79 D3 / F1 / F2）。
     fn apply_draft_outcomes(&mut self, cx: &mut Context<Self>) -> bool {
         let outcomes = self.drafts.take_outcomes();
         if outcomes.is_empty() {
@@ -1855,20 +1879,28 @@ impl RemoteEditor {
         let mut preserved_now = false;
         for outcome in outcomes {
             match outcome {
-                DraftOutcome::Preserved { result } => {
-                    self.preserving = false;
-                    match result {
-                        Ok(kept_path) => {
-                            self.draft_preserved = true;
-                            self.draft_source = Some(kept_path);
-                            self.status = crate::i18n::t(StatusMsg::DraftKeptEncrypted).to_owned();
-                            preserved_now = true;
+                DraftOutcome::Preserved { id, result } => {
+                    if self.preserve_waiting == Some(id) {
+                        self.preserve_waiting = None;
+                        match result {
+                            Ok(kept_path) => {
+                                self.draft_preserved = true;
+                                self.draft_source = Some(kept_path);
+                                self.status =
+                                    crate::i18n::t(StatusMsg::DraftKeptEncrypted).to_owned();
+                                preserved_now = true;
+                            }
+                            Err(err) => {
+                                self.status = format!(
+                                    "{}{err}",
+                                    crate::i18n::t(StatusMsg::DraftKeepFailedPrefix)
+                                );
+                            }
                         }
-                        Err(err) => {
-                            self.status = format!(
-                                "{}{err}",
-                                crate::i18n::t(StatusMsg::DraftKeepFailedPrefix)
-                            );
+                    } else if self.delete_on_preserve.remove(&id) {
+                        // 另存请求发出后用户已经丢弃或恢复了那份旧草稿：不碰当前界面，顺手删掉刚另存的那份。
+                        if let Ok(kept_path) = result {
+                            self.drafts.send(DraftJob::Delete(kept_path));
                         }
                     }
                 }
@@ -1897,9 +1929,19 @@ impl RemoteEditor {
                                         || stamp.revision >= prev.revision
                                 })
                             {
-                                self.last_saved_draft = Some(stamp);
+                                self.last_saved_draft = Some(stamp.clone());
                             }
                             self.draft_absent = false;
+                            // 恢复出来的修订号确认写进主草稿后，才删掉原来的加密保留文件（U79 F2）。
+                            let mut keep_pending = Vec::new();
+                            for (rev, kept_path) in self.pending_delete_kept.drain(..) {
+                                if stamp.revision >= rev {
+                                    self.drafts.send(DraftJob::Delete(kept_path));
+                                } else {
+                                    keep_pending.push((rev, kept_path));
+                                }
+                            }
+                            self.pending_delete_kept = keep_pending;
                         }
                         Err(err) => {
                             self.status = format!(
@@ -1980,12 +2022,14 @@ impl RemoteEditor {
         }
         // 提示条里那份旧草稿还占着主草稿文件：必须先加密另存成功，才能允许新草稿覆盖原文件。
         if self.needs_preserve() && !force {
-            if !self.preserving
+            if self.preserve_waiting.is_none()
                 && let Some(DraftNotice::Restorable(old) | DraftNotice::Stale(old)) = &self.draft
             {
-                self.preserving = true;
+                self.preserve_seq = self.preserve_seq.wrapping_add(1);
+                let id = self.preserve_seq;
+                self.preserve_waiting = Some(id);
                 self.drafts
-                    .send(DraftJob::Preserve(self.draft_path.clone(), old.clone()));
+                    .send(DraftJob::Preserve(id, self.draft_path.clone(), old.clone()));
             }
             return;
         }
@@ -2023,12 +2067,14 @@ impl RemoteEditor {
         self.inflight_draft = Some(stamp);
         self.draft_absent = false;
         if self.needs_preserve() {
-            if !self.preserving
+            if self.preserve_waiting.is_none()
                 && let Some(DraftNotice::Restorable(old) | DraftNotice::Stale(old)) = &self.draft
             {
-                self.preserving = true;
+                self.preserve_seq = self.preserve_seq.wrapping_add(1);
+                let id = self.preserve_seq;
+                self.preserve_waiting = Some(id);
                 self.drafts
-                    .send(DraftJob::Preserve(self.draft_path.clone(), old.clone()));
+                    .send(DraftJob::Preserve(id, self.draft_path.clone(), old.clone()));
             }
             // 退出前强刷：写线程先另存旧草稿，另存成了才覆盖原文件，失败就不覆盖并回报错误。
             self.drafts
@@ -2101,7 +2147,7 @@ impl RemoteEditor {
     }
 
     /// 恢复草稿：只替换编辑器文字，不写远端；主草稿留着，下一轮自动保存会刷新它；
-    /// 从加密保留的旧草稿恢复时，那份保留文件用完了就删掉。
+    /// 从加密保留的旧草稿恢复时，先马上发一次主草稿保存，确认新草稿落盘（或保存到远端）后才删保留文件（U79 F2）。
     pub(crate) fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.draft, Some(DraftNotice::Restorable(_))) {
             return;
@@ -2109,16 +2155,23 @@ impl RemoteEditor {
         let Some(DraftNotice::Restorable(draft)) = self.draft.take() else {
             return;
         };
-        if let Some(kept_path) = self.draft_source.take() {
-            self.drafts.send(DraftJob::Delete(kept_path));
-        } else {
-            // 用户自己决定恢复主草稿：这份草稿就是此刻的编辑内容，不用再单独另存。
+        let restored_kept = self.draft_source.take();
+        if restored_kept.is_none() {
+            // 用户自己决定恢复主草稿：这份草稿就是此刻的编辑内容，不用再单独另存；
+            // 如果之前已经有一次在途另存，收到成功回报后顺手删掉那份多余的保留文件。
+            if let Some(id) = self.preserve_waiting.take() {
+                self.delete_on_preserve.insert(id);
+            }
             self.draft_preserved = true;
         }
-        self.preserving = false;
         let label = draft_age_label(draft.saved_at_unix, now_unix());
         self.set_text(draft.text, window, cx);
+        if let Some(kept_path) = restored_kept {
+            self.pending_delete_kept.push((self.revision, kept_path));
+        }
         self.advance_kept_notice();
+        // 立刻落一份主草稿，确认写成功后才清理保留文件（写失败则保留文件仍留在磁盘上）。
+        self.autosave_draft(false, cx);
         self.status = format!(
             "{}{label}{}",
             crate::i18n::t(StatusMsg::DraftRestoredPrefix),
@@ -2138,10 +2191,12 @@ impl RemoteEditor {
         if self.draft.take().is_none() {
             return;
         }
-        self.preserving = false;
         if let Some(kept_path) = self.draft_source.take() {
             self.drafts.send(DraftJob::Delete(kept_path));
         } else {
+            if let Some(id) = self.preserve_waiting.take() {
+                self.delete_on_preserve.insert(id);
+            }
             self.drafts.send(DraftJob::Delete(self.draft_path.clone()));
             self.draft_absent = true;
             self.last_saved_draft = None;
@@ -2157,8 +2212,10 @@ impl RemoteEditor {
     // ---- 关闭 ----
 
     /// 宿主要关这个标签了，而且用户选了「不保存」：草稿也一起删（同 0.2.14 的 `closeDoc(discard)`）。
+    /// 从加密保留文件恢复但还没确认落盘的保留文件不删（U79 F2）。
     pub(crate) fn discard_unsaved_state(&mut self) {
         self.drafts.send(DraftJob::Delete(self.draft_path.clone()));
+        self.pending_delete_kept.clear();
         self.draft_absent = true;
         self.last_saved_draft = None;
         self.inflight_draft = None;
@@ -3811,5 +3868,197 @@ mod tests {
             2,
             "保存前写 1 次 + 保存后按新版本重写 1 次，之后静置不再写"
         );
+    }
+
+    /// U79 F2：恢复加密保留的旧草稿时，主草稿写失败必须保住保留文件；写成功后才删掉保留文件。
+    #[::gpui::test]
+    fn restoring_a_kept_draft_survives_a_failing_write_and_deletes_after_success(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use super::drafts::{
+            Dpapi, DraftCipher, DraftWriter, EditDraft, list_kept, read_draft, write_kept_with,
+        };
+        use crate::settings_store::AppSettings;
+        use crate::test_sftp_server::TempRoot;
+
+        struct ToggleSeal(Arc<AtomicBool>);
+        impl DraftCipher for ToggleSeal {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+                if self.0.load(Ordering::SeqCst) {
+                    Err("no".to_owned())
+                } else {
+                    Dpapi.seal(plain)
+                }
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+                Dpapi.open(sealed)
+            }
+        }
+
+        const HOST: i64 = 999_080;
+        let root = TempRoot::new("u79-f2-root");
+        root.write("note.txt", b"v1");
+        let known_hosts = TempRoot::new("u79-f2-kh");
+        let drafts = TempRoot::new("u79-f2-drafts");
+        let main_draft = draft_file_in(drafts.path(), HOST, "/note.txt");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppSettings::init_for_test(cx);
+        });
+        let (first, _c1) = open_note_editor(cx, &root, &known_hosts, drafts.path(), HOST);
+        let version = first
+            .update(cx, |e, _, _| {
+                let v = e.version.unwrap().0;
+                e.shutdown();
+                v
+            })
+            .unwrap();
+        write_kept_with(
+            &Dpapi,
+            &main_draft,
+            &EditDraft {
+                path: "/note.txt".to_owned(),
+                host_id: Some(HOST),
+                base_version: version,
+                text: "KEPT".to_owned(),
+                saved_at_unix: 1_700_000_000,
+                revision: 0,
+                server: None,
+            },
+        )
+        .expect("kept");
+        let fail = Arc::new(AtomicBool::new(true));
+        let (window, _c2) = open_note_editor(cx, &root, &known_hosts, drafts.path(), HOST);
+        window
+            .update(cx, |editor, window, cx| {
+                editor.drafts = DraftWriter::spawn_with(Arc::new(ToggleSeal(fail.clone())));
+                editor.restore_draft(window, cx);
+                assert_eq!(editor.editor.read(cx).value().to_string(), "KEPT");
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                editor.poll_events(window, cx);
+            })
+            .unwrap();
+        assert!(
+            !main_draft.exists() && list_kept(&main_draft).len() == 1,
+            "主草稿写失败时，保留文件必须还在磁盘上"
+        );
+
+        // 写恢复正常后：下一拍写进主草稿并确认成功，保留文件才被删掉。
+        fail.store(false, Ordering::SeqCst);
+        window
+            .update(cx, |editor, window, cx| {
+                editor.autosave_draft(false, cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                editor.poll_events(window, cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                editor.shutdown();
+            })
+            .unwrap();
+        assert_eq!(
+            read_draft(&main_draft, HOST, "/note.txt")
+                .expect("read")
+                .map(|d| d.text),
+            Some("KEPT".to_owned())
+        );
+        assert!(
+            list_kept(&main_draft).is_empty(),
+            "新主草稿确认写成功后，保留文件应已清理"
+        );
+    }
+
+    /// U79 F2：旧草稿另存回报晚于用户点「丢弃」，提示条已切到另一份保留草稿时，
+    /// 迟到的回报不能改写当前提示条来源，顺手清掉多余的另存文件，再次丢弃删的是正在显示的那份。
+    #[::gpui::test]
+    fn a_late_preserve_outcome_after_discard_keeps_the_next_kept_draft_target_intact(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        use super::drafts::{Dpapi, EditDraft, list_kept, write_draft, write_kept_with};
+        use crate::settings_store::AppSettings;
+        use crate::test_sftp_server::TempRoot;
+
+        const HOST: i64 = 999_081;
+        let root = TempRoot::new("u79-f2-late-root");
+        root.write("note.txt", b"v1");
+        let known_hosts = TempRoot::new("u79-f2-late-kh");
+        let drafts = TempRoot::new("u79-f2-late-drafts");
+        let main_draft = draft_file_in(drafts.path(), HOST, "/note.txt");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            AppSettings::init_for_test(cx);
+        });
+        let (first, _c1) = open_note_editor(cx, &root, &known_hosts, drafts.path(), HOST);
+        let version = first
+            .update(cx, |e, _, _| {
+                let v = e.version.unwrap().0;
+                e.shutdown();
+                v
+            })
+            .unwrap();
+        let older_kept = write_kept_with(
+            &Dpapi,
+            &main_draft,
+            &EditDraft {
+                path: "/note.txt".to_owned(),
+                host_id: Some(HOST),
+                base_version: version,
+                text: "OLDER-KEPT".to_owned(),
+                saved_at_unix: 1_700_000_000,
+                revision: 0,
+                server: None,
+            },
+        )
+        .expect("older kept");
+        write_draft(
+            &main_draft,
+            &EditDraft {
+                path: "/note.txt".to_owned(),
+                host_id: Some(HOST),
+                base_version: version,
+                text: "MAIN-OLD".to_owned(),
+                saved_at_unix: 1_700_000_010,
+                revision: 0,
+                server: None,
+            },
+        )
+        .expect("main draft");
+
+        let (window, _c2) = open_note_editor(cx, &root, &known_hosts, drafts.path(), HOST);
+        window
+            .update(cx, |editor, window, cx| {
+                // 先打字触发主草稿另存，但不 poll_events，让 Preserved 成功回报先排在通道里。
+                editor.set_text("TYPED".to_owned(), window, cx);
+                editor.autosave_draft(false, cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                // 在回报到达前用户点丢弃主草稿：提示条切到 OLDER-KEPT。
+                editor.discard_draft(cx);
+                assert_eq!(
+                    editor.draft.as_ref().map(|n| n.draft().text.as_str()),
+                    Some("OLDER-KEPT")
+                );
+                assert_eq!(editor.draft_source.as_ref(), Some(&older_kept));
+
+                // 迟到的 Preserved 回报到达：不能把 draft_source 顶掉，多余另存出的文件应被删掉。
+                editor.poll_events(window, cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                assert_eq!(
+                    editor.draft_source.as_ref(),
+                    Some(&older_kept),
+                    "迟到回报绝不能改写正在显示的保留草稿路径"
+                );
+                assert_eq!(list_kept(&main_draft), vec![older_kept.clone()]);
+
+                // 再次点丢弃：删掉的是正在显示的 OLDER-KEPT。
+                editor.discard_draft(cx);
+                let _ = editor.drafts.flush(Duration::from_secs(3));
+                assert!(list_kept(&main_draft).is_empty());
+                editor.shutdown();
+            })
+            .unwrap();
     }
 }

@@ -513,7 +513,8 @@ pub(super) enum DraftJob {
     /// 旧草稿没能另存就不覆盖它）。
     SaveAfterPreserve(PathBuf, EditDraft),
     /// 把提示条里那份旧草稿加密另存到主草稿旁边（见 [`write_kept_with`]）：主草稿文件之后会被新草稿覆盖。
-    Preserve(PathBuf, EditDraft),
+    /// 带上 `id` 以便界面丢弃/恢复/保存后认出迟到的回报（U79 F2）。
+    Preserve(u64, PathBuf, EditDraft),
     /// 无条件删（用户主动丢弃、明确选了「不保存」）。
     Delete(PathBuf),
     /// 保存成功之后删：只删修订号不晚于 `revision` 的草稿。保存期间继续输入产生的更新草稿
@@ -550,7 +551,10 @@ pub(super) enum DraftOutcome {
         result: Result<(), String>,
     },
     /// 旧草稿加密另存的结果（成功是另存文件的路径）。
-    Preserved { result: Result<PathBuf, String> },
+    Preserved {
+        id: u64,
+        result: Result<PathBuf, String>,
+    },
 }
 
 /// `Flush` 的回复：到这一刻为止，还有哪些草稿最后一次写失败了（空 = 都落盘了）。
@@ -674,8 +678,8 @@ pub(super) fn queue_draft_job(
         DraftJob::SaveAfterPreserve(path, draft) => {
             pending.insert(path.clone(), DraftJob::SaveAfterPreserve(path, draft));
         }
-        DraftJob::Preserve(path, draft) => {
-            pending.insert(preserve_key(&path), DraftJob::Preserve(path, draft));
+        DraftJob::Preserve(id, path, draft) => {
+            pending.insert(preserve_key(&path), DraftJob::Preserve(id, path, draft));
         }
         DraftJob::Delete(path) => {
             pending.insert(path.clone(), DraftJob::Delete(path));
@@ -725,14 +729,14 @@ pub(super) fn run_draft_writer_with(
             .partition(|job| matches!(job, DraftJob::Preserve(..)));
         for job in preserves.into_iter().chain(others) {
             match job {
-                DraftJob::Preserve(main, draft) => {
+                DraftJob::Preserve(id, main, draft) => {
                     let result =
                         write_kept_with(cipher, &main, &draft).map_err(|err| err.to_string());
                     if let Err(err) = &result {
                         tracing::warn!(%err, path = %main.display(), "另存旧草稿失败");
                     }
                     preserved_ok.insert(main, result.is_ok());
-                    let _ = report.send(DraftOutcome::Preserved { result });
+                    let _ = report.send(DraftOutcome::Preserved { id, result });
                 }
                 DraftJob::Save(path, draft) => {
                     let stamp = draft.stamp();
@@ -1752,6 +1756,7 @@ mod tests {
 
         let writer = DraftWriter::spawn_with(std::sync::Arc::new(SealFails));
         writer.send(DraftJob::Preserve(
+            1,
             main.clone(),
             sample_draft("original-old-draft"),
         ));
