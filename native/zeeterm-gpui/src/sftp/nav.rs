@@ -338,7 +338,8 @@ impl SftpDemo {
         notice: Option<String>,
         initial: bool,
     ) {
-        if !accepts(&self.local_gate, &reply) {
+        // 左侧服务器子视图没有本地栏，后台首屏本地列表不应覆盖状态栏（例如中转提示）。
+        if self.is_left_child || !accepts(&self.local_gate, &reply) {
             return;
         }
         self.local_auto.in_flight = false;
