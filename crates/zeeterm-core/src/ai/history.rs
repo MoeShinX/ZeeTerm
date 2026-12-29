@@ -16,7 +16,9 @@
 //! 丢最早的消息）。写文件先写临时文件再改名，写到一半断电不会留下半个文件；读到坏
 //! 文件跳过并记日志，不让整个列表打不开。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -186,10 +188,74 @@ pub enum HistoryError {
     InvalidId,
     #[error("历史会话不存在")]
     NotFound,
+    #[error("这条历史会话已被删除")]
+    Deleted,
     #[error("历史会话文件损坏：{0}")]
     Corrupt(String),
     #[error("读写历史会话失败：{0}")]
     Io(String),
+}
+
+#[derive(Default)]
+struct CoordState {
+    clear_epoch: u64,
+    next_seq: u64,
+    deleted_ids: HashSet<(String, String)>,
+    deleted_sessions: HashSet<(String, String)>,
+    latest_seq: HashMap<(String, String), u64>,
+    id_locks: HashMap<(String, String), Arc<Mutex<()>>>,
+    transcript_locks: HashMap<(String, String), Arc<Mutex<()>>>,
+}
+
+/// 同一进程里按历史目录共享的协调器：保证同一条历史按顺序写入、已删除或已清空的记录不会被迟到的保存写回。
+///
+/// 锁序固定为 `clear_lock` → `id_lock` → `transcript_lock` → `state`，不会死锁。
+struct StoreCoord {
+    clear_lock: RwLock<()>,
+    state: Mutex<CoordState>,
+}
+
+impl StoreCoord {
+    fn new() -> Self {
+        Self {
+            clear_lock: RwLock::new(()),
+            state: Mutex::new(CoordState::default()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn id_lock(&self, agent: &str, id: &str) -> Arc<Mutex<()>> {
+        let mut state = self.lock_state();
+        state
+            .id_locks
+            .entry((agent.to_string(), id.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn transcript_lock(&self, agent: &str, session_id: &str) -> Arc<Mutex<()>> {
+        let mut state = self.lock_state();
+        state
+            .transcript_locks
+            .entry((agent.to_string(), session_id.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
+fn store_coord(root: &Path) -> Arc<StoreCoord> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<StoreCoord>>>> = OnceLock::new();
+    let map = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(root.to_path_buf())
+        .or_insert_with(|| Arc::new(StoreCoord::new()))
+        .clone()
 }
 
 /// 历史会话的存取。
@@ -208,6 +274,54 @@ impl HistoryStore {
     /// 历史目录（`<数据目录>\ai-history`）。
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn coord(&self) -> Arc<StoreCoord> {
+        store_coord(&self.root)
+    }
+
+    /// 当前清空代次：每次「清空历史」递增，用于识别并拦住清空前发起的保存与对话记录写入。
+    pub fn current_clear_epoch(&self) -> u64 {
+        self.coord().lock_state().clear_epoch
+    }
+
+    /// 分配一个单调递增的保存序号（界面线程同步分配，后台按序保存，旧的不能盖掉新的）。
+    pub fn next_save_seq(&self) -> u64 {
+        let coord = self.coord();
+        let mut state = coord.lock_state();
+        state.next_seq = state.next_seq.saturating_add(1);
+        state.next_seq
+    }
+
+    /// 进程内是否已标记删除这条历史。
+    pub fn is_deleted(&self, agent: &str, id: &str) -> bool {
+        let coord = self.coord();
+        let state = coord.lock_state();
+        state
+            .deleted_ids
+            .contains(&(agent.to_string(), id.to_string()))
+    }
+
+    /// 立刻在进程内把某条历史（及已知的智能体会话标识）标记为已删除，阻止在途或后续保存再写回。
+    pub fn mark_deleted(&self, agent: &str, id: &str, session_id: Option<&str>) {
+        let coord = self.coord();
+        let mut state = coord.lock_state();
+        state.deleted_ids.insert((agent.to_string(), id.to_string()));
+        if let Some(sid) = session_id {
+            if valid_agent_session_id(sid) {
+                state
+                    .deleted_sessions
+                    .insert((agent.to_string(), sid.to_string()));
+            }
+        }
+    }
+
+    /// 开始一次清空历史：立刻递增清空代次，让此前在途的保存和内置助手记录写入立刻失效。
+    pub fn begin_clear(&self) -> u64 {
+        let coord = self.coord();
+        let mut state = coord.lock_state();
+        state.clear_epoch = state.clear_epoch.saturating_add(1);
+        state.clear_epoch
     }
 
     fn agent_dir(&self, agent: &str) -> Result<PathBuf, HistoryError> {
@@ -236,7 +350,50 @@ impl HistoryStore {
         secrets: &[&str],
         now_ms: u64,
     ) -> Result<Option<HistorySummary>, HistoryError> {
+        let seq = self.next_save_seq();
+        let epoch = self.current_clear_epoch();
+        self.save_ordered(agent, draft, agent_session_id, secrets, now_ms, seq, epoch)
+    }
+
+    /// 按调用方分配的序号与清空代次保存一个会话：
+    /// - 同一条历史互斥串行写入；
+    /// - 已被删除或早于当前清空代次的保存返回 `Err(HistoryError::Deleted)`，绝不写回；
+    /// - 序号早于已落盘最新版本的旧保存直接跳过，返回 `Ok(None)`，不能盖掉新内容。
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_ordered(
+        &self,
+        agent: &str,
+        draft: HistoryDraft,
+        agent_session_id: Option<String>,
+        secrets: &[&str],
+        now_ms: u64,
+        seq: u64,
+        created_clear_epoch: u64,
+    ) -> Result<Option<HistorySummary>, HistoryError> {
         let path = self.file_of(agent, &draft.id)?;
+        let coord = self.coord();
+        let _clear_guard = coord
+            .clear_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id_lock = coord.id_lock(agent, &draft.id);
+        let _id_guard = id_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let key = (agent.to_string(), draft.id.clone());
+        {
+            let state = coord.lock_state();
+            if state.clear_epoch > created_clear_epoch || state.deleted_ids.contains(&key) {
+                return Err(HistoryError::Deleted);
+            }
+            if let Some(&last) = state.latest_seq.get(&key) {
+                if seq < last {
+                    return Ok(None);
+                }
+            }
+        }
+
         let messages: Vec<HistoryMessage> = draft
             .messages
             .into_iter()
@@ -268,7 +425,24 @@ impl HistoryStore {
         let (bytes, message_count) = encode_within_limit(record.clone())?;
         let dir = self.agent_dir(agent)?;
         std::fs::create_dir_all(&dir).map_err(|e| HistoryError::Io(e.to_string()))?;
+
+        // 真正写盘前再确认一次有没有在刚过去的空档里被删除或清空。
+        {
+            let state = coord.lock_state();
+            if state.clear_epoch > created_clear_epoch || state.deleted_ids.contains(&key) {
+                return Err(HistoryError::Deleted);
+            }
+        }
         write_atomically(&dir, &path, &bytes)?;
+        {
+            let mut state = coord.lock_state();
+            if state.clear_epoch > created_clear_epoch || state.deleted_ids.contains(&key) {
+                drop(state);
+                let _ = std::fs::remove_file(&path);
+                return Err(HistoryError::Deleted);
+            }
+            state.latest_seq.insert(key, seq);
+        }
         self.prune(&dir, &path);
         Ok(Some(HistorySummary {
             id: record.id,
@@ -331,11 +505,40 @@ impl HistoryStore {
         Ok(record)
     }
 
-    /// 删一个会话（不存在也算成功）。
+    /// 删一个会话（不存在也算成功），并在进程内标记已删除，防止排队保存或内置助手完整记录写回。
     pub fn delete(&self, agent: &str, id: &str) -> Result<(), HistoryError> {
+        self.delete_with_session(agent, id, None)
+    }
+
+    /// 删一个会话并同时屏蔽已知的智能体会话完整记录（例如当前正在用的对话尚未把 session_id 写入历史文件时）。
+    pub fn delete_with_session(
+        &self,
+        agent: &str,
+        id: &str,
+        known_session_id: Option<&str>,
+    ) -> Result<(), HistoryError> {
         let path = self.file_of(agent, id)?;
-        // 内置助手的完整对话记录（含思考块签名）和这条历史一起走。
+        self.mark_deleted(agent, id, known_session_id);
+        let coord = self.coord();
+        let _clear_guard = coord
+            .clear_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id_lock = coord.id_lock(agent, id);
+        let _id_guard = id_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 内置助手的完整对话记录（含思考块签名）和这条历史一起走，同时登记到已删会话集合。
         self.drop_transcript_of(&path);
+        if let Some(sid) = known_session_id {
+            if valid_agent_session_id(sid) {
+                let t_lock = coord.transcript_lock(agent, sid);
+                let _t_guard = t_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = self.transcript_delete_unlocked(agent, sid);
+            }
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -345,6 +548,17 @@ impl HistoryStore {
 
     /// 清空所有智能体的历史，返回删掉了几个会话。只删我们自己的文件，目录里别的东西不碰。
     pub fn clear(&self) -> Result<usize, HistoryError> {
+        self.begin_clear();
+        self.finish_clear()
+    }
+
+    /// 在调用方已先调用 [`Self::begin_clear`] 之后执行实际磁盘清理（拿写锁等完所有在途写入后再删）。
+    pub fn finish_clear(&self) -> Result<usize, HistoryError> {
+        let coord = self.coord();
+        let _clear_guard = coord
+            .clear_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut removed = 0;
         for agent in AGENTS {
             let dir = self.root.join(agent);
@@ -356,7 +570,17 @@ impl HistoryStore {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let transcript = is_transcript_file(&path);
-                let ours = history_file_id(&path).is_some() || is_temp_file(&path) || transcript;
+                let hist_id = history_file_id(&path);
+                let ours = hist_id.is_some() || is_temp_file(&path) || transcript;
+                if let Some(id) = hist_id {
+                    let mut state = coord.lock_state();
+                    state.deleted_ids.insert((agent.to_string(), id));
+                } else if transcript {
+                    if let Some(sid) = transcript_session_id(&path) {
+                        let mut state = coord.lock_state();
+                        state.deleted_sessions.insert((agent.to_string(), sid));
+                    }
+                }
                 if ours
                     && std::fs::remove_file(&path).is_ok()
                     && !is_temp_file(&path)
@@ -378,7 +602,35 @@ impl HistoryStore {
         session_id: &str,
         bytes: &[u8],
     ) -> Result<(), HistoryError> {
+        let epoch = self.current_clear_epoch();
+        self.transcript_save_guarded(agent, session_id, bytes, epoch)
+    }
+
+    /// 带清空代次与已删除会话检查的完整对话记录保存：对应历史被删或历史已清空时拒绝写回。
+    pub fn transcript_save_guarded(
+        &self,
+        agent: &str,
+        session_id: &str,
+        bytes: &[u8],
+        created_clear_epoch: u64,
+    ) -> Result<(), HistoryError> {
         let path = self.transcript_file_of(agent, session_id)?;
+        let coord = self.coord();
+        let _clear_guard = coord
+            .clear_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let t_lock = coord.transcript_lock(agent, session_id);
+        let _t_guard = t_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (agent.to_string(), session_id.to_string());
+        {
+            let state = coord.lock_state();
+            if state.clear_epoch > created_clear_epoch || state.deleted_sessions.contains(&key) {
+                return Err(HistoryError::Deleted);
+            }
+        }
         let dir = self.agent_dir(agent)?;
         std::fs::create_dir_all(&dir).map_err(|e| HistoryError::Io(e.to_string()))?;
         write_atomically(&dir, &path, bytes)
@@ -406,6 +658,23 @@ impl HistoryStore {
 
     /// 删对话记录（不存在也算成功）。
     pub fn transcript_delete(&self, agent: &str, session_id: &str) -> Result<(), HistoryError> {
+        let coord = self.coord();
+        let _clear_guard = coord
+            .clear_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let t_lock = coord.transcript_lock(agent, session_id);
+        let _t_guard = t_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.transcript_delete_unlocked(agent, session_id)
+    }
+
+    fn transcript_delete_unlocked(
+        &self,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<(), HistoryError> {
         let path = self.transcript_file_of(agent, session_id)?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -423,7 +692,7 @@ impl HistoryStore {
             .join(format!("{session_id}{TRANSCRIPT_SUFFIX}")))
     }
 
-    /// 历史会话文件对应的对话记录一起删（读不出来就算了）。
+    /// 历史会话文件对应的对话记录一起删（读不出来就算了）。调用方已持有 `clear_lock.read()`。
     fn drop_transcript_of(&self, history_file: &Path) {
         let Ok(record) = read_record(history_file) else {
             return;
@@ -434,7 +703,18 @@ impl HistoryStore {
         else {
             return;
         };
-        if let Err(err) = self.transcript_delete(&record.agent, &session) {
+        let coord = self.coord();
+        {
+            let mut state = coord.lock_state();
+            state
+                .deleted_sessions
+                .insert((record.agent.clone(), session.clone()));
+        }
+        let t_lock = coord.transcript_lock(&record.agent, &session);
+        let _t_guard = t_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(err) = self.transcript_delete_unlocked(&record.agent, &session) {
             tracing::warn!(error = %err, "删除对话记录失败");
         }
     }
@@ -499,6 +779,12 @@ fn is_transcript_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(TRANSCRIPT_SUFFIX))
+}
+
+fn transcript_session_id(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let sid = name.strip_suffix(TRANSCRIPT_SUFFIX)?;
+    valid_agent_session_id(sid).then(|| sid.to_string())
 }
 
 fn is_temp_file(path: &Path) -> bool {
@@ -711,6 +997,7 @@ impl crate::error::ErrorWithCode for HistoryError {
             HistoryError::InvalidAgent(_) => "history.invalid_agent",
             HistoryError::InvalidId => "history.invalid_id",
             HistoryError::NotFound => "history.not_found",
+            HistoryError::Deleted => "history.deleted",
             HistoryError::Corrupt(_) => "history.corrupt",
             HistoryError::Io(_) => "history.io",
         }
@@ -721,7 +1008,7 @@ impl crate::error::ErrorWithCode for HistoryError {
             HistoryError::InvalidAgent(detail)
             | HistoryError::Corrupt(detail)
             | HistoryError::Io(detail) => vec![("detail", detail.clone())],
-            HistoryError::InvalidId | HistoryError::NotFound => Vec::new(),
+            HistoryError::InvalidId | HistoryError::NotFound | HistoryError::Deleted => Vec::new(),
         }
     }
 }
@@ -1352,6 +1639,101 @@ mod tests {
         std::fs::write(store.root().join("builtin").join("h2.json"), b"{ broken").unwrap();
         store.delete("builtin", "h2").unwrap();
         store.delete("builtin", "h1").unwrap();
+        assert_eq!(store.transcript_load("builtin", "bi_a").unwrap(), None);
+    }
+
+    #[test]
+    fn deleted_history_and_transcript_cannot_be_written_back() {
+        let (_dir, store) = store();
+        seeded(&store, "h1", "bi_a");
+        store.delete("builtin", "h1").unwrap();
+
+        let _ = store.save(
+            "builtin",
+            draft("h1", vec![user("迟到的保存")]),
+            Some("bi_a".to_owned()),
+            &[],
+            2_000,
+        );
+        let _ = store.transcript_save("builtin", "bi_a", br#"{"version":1,"late":true}"#);
+
+        assert!(
+            store.load("builtin", "h1").is_err(),
+            "已删除的历史不能被迟到的保存写回"
+        );
+        assert_eq!(
+            store.transcript_load("builtin", "bi_a").unwrap(),
+            None,
+            "已删除的内置助手完整记录不能被写回"
+        );
+    }
+
+    #[test]
+    fn out_of_order_saves_never_let_older_overwrite_newer() {
+        let (_dir, store) = store();
+        let epoch = store.current_clear_epoch();
+        let seq_old = store.next_save_seq();
+        let seq_new = store.next_save_seq();
+
+        // 两次保存倒着完成：较新的 seq_new 先落盘，较旧的 seq_old 后到。
+        store
+            .save_ordered(
+                "claude",
+                draft("h1", vec![user("第一句"), assistant("新版回复")]),
+                None,
+                &[],
+                2_000,
+                seq_new,
+                epoch,
+            )
+            .unwrap()
+            .expect("新保存应写入");
+        let stale = store
+            .save_ordered(
+                "claude",
+                draft("h1", vec![user("第一句"), assistant("旧版回复")]),
+                None,
+                &[],
+                1_000,
+                seq_old,
+                epoch,
+            )
+            .unwrap();
+        assert!(stale.is_none(), "较旧序号的保存必须被跳过");
+        let rec = store.load("claude", "h1").unwrap();
+        assert_eq!(
+            rec.messages,
+            vec![user("第一句"), assistant("新版回复")],
+            "旧保存绝不能盖掉新内容"
+        );
+    }
+
+    #[test]
+    fn clear_blocks_queued_save_and_transcript_from_writing_back() {
+        let (_dir, store) = store();
+        seeded(&store, "h1", "bi_a");
+        let epoch_before = store.current_clear_epoch();
+        let seq_queued = store.next_save_seq();
+
+        assert_eq!(store.clear().unwrap(), 1);
+
+        assert!(matches!(
+            store.save_ordered(
+                "builtin",
+                draft("h1", vec![user("排队里的保存")]),
+                Some("bi_a".to_owned()),
+                &[],
+                3_000,
+                seq_queued,
+                epoch_before,
+            ),
+            Err(HistoryError::Deleted)
+        ));
+        assert!(matches!(
+            store.transcript_save_guarded("builtin", "bi_a", br#"{"version":1}"#, epoch_before),
+            Err(HistoryError::Deleted)
+        ));
+        assert!(store.list("builtin").unwrap().is_empty());
         assert_eq!(store.transcript_load("builtin", "bi_a").unwrap(), None);
     }
 }

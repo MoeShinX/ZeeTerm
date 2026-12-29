@@ -239,6 +239,7 @@ struct Inner {
     events: mpsc::UnboundedSender<AgentEvent>,
     signals: Option<mpsc::UnboundedSender<BuiltinSignal>>,
     history: Option<HistoryStore>,
+    history_clear_epoch: u64,
     tuning: BuiltinTuning,
     state: Mutex<State>,
 }
@@ -296,6 +297,9 @@ impl BuiltinConversation {
         }
 
         let capability = scope.agent_capability();
+        let history_clear_epoch = history
+            .as_ref()
+            .map_or(0, HistoryStore::current_clear_epoch);
         let this = Self {
             inner: Arc::new(Inner {
                 session_id,
@@ -309,6 +313,7 @@ impl BuiltinConversation {
                 events,
                 signals,
                 history,
+                history_clear_epoch,
                 tuning,
                 state: Mutex::new(State {
                     messages,
@@ -451,8 +456,17 @@ impl Inner {
                     return;
                 }
             };
-        if let Err(err) = history.transcript_save(HISTORY_AGENT, &self.session_id, &bytes) {
-            tracing::warn!(error = %err, "ZeePilot 的对话记录保存失败");
+        match history.transcript_save_guarded(
+            HISTORY_AGENT,
+            &self.session_id,
+            &bytes,
+            self.history_clear_epoch,
+        ) {
+            Ok(()) => {}
+            Err(crate::ai::history::HistoryError::Deleted) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "ZeePilot 的对话记录保存失败");
+            }
         }
     }
 

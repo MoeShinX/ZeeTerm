@@ -979,12 +979,14 @@ impl AgentsDemo {
         }
         let sender = self.sender.clone();
         let data_dir = crate::settings::data_dir();
+        // 先同步递增清空代次：此刻之前发起的后台保存、内置助手记录写入和正在用的对话窗口立刻感知并停止写回。
+        HistoryStore::new(&data_dir).begin_clear();
         match runtime() {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         HistoryStore::new(&data_dir)
-                            .clear()
+                            .finish_clear()
                             .map_err(|err| err.to_string())
                     })
                     .await

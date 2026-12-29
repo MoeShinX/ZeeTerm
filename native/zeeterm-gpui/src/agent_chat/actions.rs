@@ -360,6 +360,8 @@ impl AgentChatDemo {
         // 新对话另起一条历史：下一次发送重新分配 id，不覆盖上一个对话的文件。
         self.history_id = None;
         self.history_save = None;
+        self.history_clear_epoch = history_store().current_clear_epoch();
+        self.history_deleted_notice_shown = false;
         self.link_notice = None;
         self.shown_messages = MESSAGES_PER_PAGE;
         self.close_history();
@@ -391,12 +393,12 @@ impl AgentChatDemo {
         cx.notify();
     }
 
-    /// 「历史」：开 / 关面板；打开时刷新列表（本地扫描，不碰网络）。
+    /// 「历史」：开 / 关面板；打开时在后台刷新列表（不阻塞界面线程）。
     pub(super) fn toggle_history(&mut self, cx: &mut Context<Self>) {
         if self.history == HistoryPanel::Closed {
             self.history = HistoryPanel::List;
             self.history_armed = None;
-            self.refresh_history();
+            self.refresh_history(cx);
         } else {
             self.close_history();
         }
@@ -407,20 +409,50 @@ impl AgentChatDemo {
     pub(super) fn close_history(&mut self) {
         self.history = HistoryPanel::Closed;
         self.history_armed = None;
+        self.history_loading = false;
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
     }
 
-    /// 重新读当前智能体的历史列表；读失败时保留 `HistoryError` 的文字给面板。
-    pub(super) fn refresh_history(&mut self) {
-        match load_history_rows(self.agent) {
-            Ok(rows) => {
-                self.history_rows = rows;
-                self.history_error = None;
-            }
-            Err(err) => {
-                self.history_rows.clear();
-                self.history_error = Some(format!("{}{err}", t(ChatMsg::ReadHistoryFailedPrefix)));
-            }
-        }
+    /// 在后台重新读当前智能体的历史列表；关闭面板或换了智能体后旧结果丢掉。
+    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        let load_gen = self.history_load_gen;
+        let agent = self.agent;
+        let data_dir = crate::settings::data_dir();
+        self.history_loading = true;
+        self.history_error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    HistoryStore::new(&data_dir)
+                        .list(agent.id())
+                        .map_err(|err| crate::error_text::error_text(&err))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.history_load_gen != load_gen
+                    || this.history != HistoryPanel::List
+                    || this.agent != agent
+                {
+                    return;
+                }
+                this.history_loading = false;
+                match result {
+                    Ok(rows) => {
+                        this.history_rows = rows;
+                        this.history_error = None;
+                    }
+                    Err(err) => {
+                        this.history_rows.clear();
+                        this.history_error =
+                            Some(format!("{}{err}", t(ChatMsg::ReadHistoryFailedPrefix)));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 「查看」：读整条历史，只读显示在面板里。
@@ -442,20 +474,39 @@ impl AgentChatDemo {
     }
 
     /// 「删除」：第一下只武装确认，第二下才真删；同一时间只允许一行。
+    /// 删除正在使用的对话时，先标记删除并停掉回合（不触发保存），再删文件并回到新对话。
     pub(super) fn delete_history(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.history_armed.as_deref() != Some(id) {
             self.history_armed = Some(id.to_owned());
             cx.notify();
             return;
         }
-        match delete_history_record(self.agent, id) {
+        let deleting_current = self.history_id.as_deref() == Some(id);
+        let known_session_id = if deleting_current {
+            self.session
+                .as_ref()
+                .and_then(|s| s.conversation.resume_id())
+                .or_else(|| self.pending_resume.clone())
+        } else {
+            None
+        };
+        // 先在进程级登记删除，阻止停回合或在途的保存与内置助手记录把文件写回。
+        history_store().mark_deleted(self.agent.id(), id, known_session_id.as_deref());
+        if deleting_current && self.chat.is_running() {
+            self.stop_turn_without_save(cx);
+        }
+        match delete_history_record(self.agent, id, known_session_id.as_deref()) {
             Ok(()) => {
                 self.history_armed = None;
                 self.history_error = None;
-                self.refresh_history();
-                if matches!(&self.history, HistoryPanel::Detail(record) if record.id.as_str() == id)
-                {
-                    self.history = HistoryPanel::List;
+                if deleting_current {
+                    self.new_conversation(cx);
+                } else {
+                    if matches!(&self.history, HistoryPanel::Detail(record) if record.id.as_str() == id)
+                    {
+                        self.history = HistoryPanel::List;
+                    }
+                    self.refresh_history(cx);
                 }
             }
             Err(err) => {
@@ -516,6 +567,8 @@ impl AgentChatDemo {
         self.loading_image_slots = 0;
         self.conversation_gen = self.conversation_gen.wrapping_add(1);
         self.history_save = None;
+        self.history_clear_epoch = history_store().current_clear_epoch();
+        self.history_deleted_notice_shown = false;
         self.link_notice = None;
         self.shown_messages = MESSAGES_PER_PAGE;
         // 回到它当初锚定的主机（旧历史没有锚定就保持未锁定）。

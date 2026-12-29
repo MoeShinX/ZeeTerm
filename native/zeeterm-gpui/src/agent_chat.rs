@@ -100,8 +100,9 @@ use demo::{
 };
 use fence::{StartVerdict, TurnFence};
 use history::{
-    continue_conversation, delete_history_record, history_host, history_id_for_turn, history_meta,
-    history_title, history_tool_status, load_history_record, load_history_rows, resume_session_id,
+    HistorySaveOutcome, continue_conversation, delete_history_record, history_host,
+    history_id_for_turn, history_meta, history_store, history_title, history_tool_status,
+    load_history_record, resume_session_id,
 };
 use model::{
     ApprovalDetail, ApprovalState, AssistantMessage, BodyMode, CardKind, ChatMessage, HistoryPanel,
@@ -222,6 +223,14 @@ pub struct AgentChatDemo {
     history: HistoryPanel,
     /// 历史列表缓存（打开面板和增删之后刷新）。
     history_rows: Vec<HistorySummary>,
+    /// 后台正在读取历史列表。
+    history_loading: bool,
+    /// 历史列表后台加载代次：关闭面板、切换智能体或再次刷新时递增，丢弃旧结果。
+    history_load_gen: u64,
+    /// 当前对话开始（或续接）时对应的清空历史代次，用于感知设置页「清空历史」。
+    history_clear_epoch: u64,
+    /// 是否已经提示过当前历史在别的窗口被删除（避免重复刷屏）。
+    history_deleted_notice_shown: bool,
     /// 历史列表 / 查看 / 删除的错误（`HistoryError` 的文字）。
     history_error: Option<String>,
     /// 已点过一次「删除」的历史 id；同一时间只允许一行。
@@ -345,6 +354,10 @@ impl AgentChatDemo {
             shown_messages: MESSAGES_PER_PAGE,
             history: HistoryPanel::Closed,
             history_rows: Vec::new(),
+            history_loading: false,
+            history_load_gen: 0,
+            history_clear_epoch: history_store().current_clear_epoch(),
+            history_deleted_notice_shown: false,
             history_error: None,
             history_armed: None,
             history_shown: MESSAGES_PER_PAGE,
@@ -383,6 +396,9 @@ impl AgentChatDemo {
                 let alive = this.update_in(cx, |this, window, cx| {
                     let mut changed = this.sync_agent_state();
                     if this.sync_exec_mode() {
+                        changed = true;
+                    }
+                    if this.sync_external_history_deletions(cx) {
                         changed = true;
                     }
                     if let Some(text) = this.restore_input.take() {

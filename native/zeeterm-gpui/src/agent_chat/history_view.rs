@@ -57,7 +57,7 @@ impl AgentChatDemo {
                             .compact()
                             .on_click(move |_, _, cx| {
                                 refresh_entity.update(cx, |this, cx| {
-                                    this.refresh_history();
+                                    this.refresh_history(cx);
                                     cx.notify();
                                 });
                             }),
@@ -82,7 +82,15 @@ impl AgentChatDemo {
                     .child(redact_paths(error)),
             );
         }
-        if self.history_rows.is_empty() && self.history_error.is_none() {
+        if self.history_loading {
+            panel = panel.child(
+                div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(ChatMsg::HistoryLoading)),
+            );
+        } else if self.history_rows.is_empty() && self.history_error.is_none() {
             panel = panel.child(
                 div()
                     .p_2()
@@ -103,6 +111,7 @@ impl AgentChatDemo {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let armed = self.history_armed.as_deref() == Some(summary.id.as_str());
+        let is_current = self.history_id.as_deref() == Some(summary.id.as_str());
         let view_entity = entity.clone();
         let continue_entity = entity.clone();
         let delete_entity = entity.clone();
@@ -227,6 +236,14 @@ impl AgentChatDemo {
                     }))
                     .child(meta),
             )
+            .when(armed && is_current, |row| {
+                row.child(
+                    div()
+                        .text_xs_ui()
+                        .text_color(cx.theme().danger)
+                        .child(t(ChatMsg::ConfirmDeleteCurrent)),
+                )
+            })
             .into_any_element()
     }
 
