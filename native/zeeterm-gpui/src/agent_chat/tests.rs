@@ -2696,3 +2696,188 @@ fn user_display_text_marks_image_attachments() {
     assert!(two_with_text.contains("2"));
     assert!(two_with_text.ends_with("\n帮我看报错"));
 }
+
+/// U79 A1：A 对话贴了图片并正在编辑排队消息后：
+/// - 续接一个不能续接的历史失败（留在 A）：图片原封不动；
+/// - 续接有效历史 B 成功：pending_images / unsent_images / queue_edit 全部清空；
+/// - A 之前启动失败的迟到结果不会把 A 的图片放回 B。
+#[gpui::test]
+fn continuing_history_clears_images_only_on_success_and_blocks_stale_restore(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{HistoryDraft, HistoryMessage, HistoryStore};
+    use crate::clipboard_image::PastedImage;
+    use gpui::AppContext as _;
+    use gpui_kit::component::input::TextareaState;
+
+    if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+        return;
+    }
+    let store = HistoryStore::new(&crate::settings::data_dir());
+    let id_b = format!("u79-a1-b-{}", std::process::id());
+    let id_c = format!("u79-a1-c-{}", std::process::id());
+    let _ = store.delete(AgentKind::Claude.id(), &id_b);
+    let _ = store.delete(AgentKind::Claude.id(), &id_c);
+    // B：有 session_id，可续接。
+    let draft_b = HistoryDraft {
+        id: id_b.clone(),
+        host_label: Some("web-1".to_owned()),
+        anchor: None,
+        usage: None,
+        messages: vec![HistoryMessage::User {
+            text: "hello B".to_owned(),
+        }],
+    };
+    store
+        .save(
+            AgentKind::Claude.id(),
+            draft_b,
+            Some("sess-b".to_owned()),
+            &[],
+            1_000,
+        )
+        .expect("save B");
+    // C：没有 session_id，不可续接。
+    let draft_c = HistoryDraft {
+        id: id_c.clone(),
+        host_label: Some("web-1".to_owned()),
+        anchor: None,
+        usage: None,
+        messages: vec![HistoryMessage::User {
+            text: "hello C".to_owned(),
+        }],
+    };
+    store
+        .save(AgentKind::Claude.id(), draft_c, None, &[], 2_000)
+        .expect("save C");
+
+    let make_img = |n: u8| PastedImage {
+        mime: "image/png".to_owned(),
+        ext: "png",
+        bytes: vec![n; 8],
+        name: Some(format!("a-{n}.png")),
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo
+    });
+    window
+        .update(cx, |demo, window, cx| {
+            demo.pending_images = vec![make_img(1)];
+            demo.unsent_images = vec![make_img(2)];
+            let (stale_turn, _cancel) = demo.begin_start();
+            // 1. 续接 C（无 session_id）失败：仍留在 A，图片必须都在。
+            demo.continue_history(&id_c, cx);
+            assert_eq!(demo.pending_images.len(), 1, "续接失败不能清待发图片");
+            assert_eq!(demo.unsent_images.len(), 1, "续接失败不能清未发图片");
+
+            // 2. 续接 B 成功：A 的 pending_images、unsent_images、queue_edit 全部清空。
+            let edit_state = cx.new(|cx| TextareaState::new(window, cx));
+            demo.queue_edit = Some((1, edit_state));
+            demo.continue_history(&id_b, cx);
+            assert!(
+                demo.pending_images.is_empty(),
+                "切到 B 后不能带着 A 的待发图片"
+            );
+            assert!(
+                demo.unsent_images.is_empty(),
+                "切到 B 后不能带着 A 的未发图片"
+            );
+            assert!(demo.queue_edit.is_none(), "切到 B 后不能留着 A 的队列编辑态");
+
+            // 3. A 之前的启动失败迟到：不能把旧图放回 B。
+            let _ = demo.host_tx.send(super::session::HostEvent::StartFailed {
+                turn: stale_turn,
+                err: "old start failed".to_owned(),
+            });
+            demo.poll_host_events(cx);
+            assert!(
+                demo.pending_images.is_empty(),
+                "过期启动失败不能把 A 的图放回 B"
+            );
+        })
+        .expect("window");
+    let _ = store.delete(AgentKind::Claude.id(), &id_b);
+    let _ = store.delete(AgentKind::Claude.id(), &id_c);
+}
+
+/// U79 A1：已有 4 张图片时再贴 10 张本地图片文件，只读第 1 张（在后台读），其余 9 张不读且提示超出上限。
+#[gpui::test]
+fn pasting_ten_images_with_four_pending_reads_only_one_and_reports_overflow(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::clipboard_image::{MAX_CHAT_IMAGES, PastedImage};
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+
+    let dir = tempfile::Builder::new()
+        .prefix("zeeterm-u79-a1-paste-")
+        .tempdir()
+        .expect("tempdir");
+    // 第 1 张是合法 PNG；第 2~10 张故意放超上限/坏文件，如果被读了就会报错而不是成功追加 1 张。
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let mut paths = Vec::new();
+    let first = dir.path().join("ok-0.png");
+    std::fs::write(&first, &png).unwrap();
+    paths.push(first);
+    for i in 1..10 {
+        let bad = dir.path().join(format!("should-not-read-{i}.png"));
+        // 空文件：如果被 load_image_file 读到就会返回 DecodeFailed 错误。
+        std::fs::write(&bad, b"").unwrap();
+        paths.push(bad);
+    }
+
+    let make_img = |n: u8| PastedImage {
+        mime: "image/png".to_owned(),
+        ext: "png",
+        bytes: vec![n; 4],
+        name: Some(format!("existing-{n}.png")),
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = false;
+        demo.pending_images = (0..4).map(make_img).collect();
+        demo
+    });
+
+    let item = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))],
+    };
+    window
+        .update(cx, |demo, _window, cx| {
+            assert!(demo.handle_clipboard_paste(&item, cx));
+            // 读文件在后台做：同步返回那一刻还没变成 5 张。
+            assert_eq!(demo.pending_images.len(), 4, "图片文件应在后台读，不能堵界面线程");
+        })
+        .expect("window");
+
+    cx.run_until_parked();
+    window
+        .update(cx, |demo, _, _| {
+            assert_eq!(demo.pending_images.len(), MAX_CHAT_IMAGES);
+            assert_eq!(
+                demo.pending_images.last().and_then(|img| img.name.as_deref()),
+                Some("ok-0.png")
+            );
+            assert!(
+                demo.footer_error.is_some(),
+                "超出的 9 张未添加，底部应给出上限提示"
+            );
+        })
+        .expect("window");
+}

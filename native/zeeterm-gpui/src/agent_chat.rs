@@ -243,6 +243,10 @@ pub struct AgentChatDemo {
     unsent_images: Vec<crate::clipboard_image::PastedImage>,
     /// 输入框里当前已粘贴、等待随下一条消息发送的图片附件。
     pending_images: Vec<crate::clipboard_image::PastedImage>,
+    /// 后台正在读取的粘贴图片名额（避免连贴时超限）。
+    loading_image_slots: usize,
+    /// 对话代次：新对话或续接另一条历史后递增，用于丢弃切对话前尚未读完的粘贴图片。
+    conversation_gen: u64,
     /// 失败后等着放回输入框（放回需要窗口，节拍里做）。
     restore_input: Option<String>,
     /// 「已打开历史会话…」的底部提示。
@@ -351,6 +355,8 @@ impl AgentChatDemo {
             unsent_text: None,
             unsent_images: Vec::new(),
             pending_images: Vec::new(),
+            loading_image_slots: 0,
+            conversation_gen: 0,
             restore_input: None,
             resume_notice: None,
             history_id: None,

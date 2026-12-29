@@ -68,36 +68,84 @@ impl AgentChatDemo {
     }
 
     /// 拦截 `Textarea` 的粘贴载荷（快捷键 `Ctrl+V`/`Cmd+V`/`Shift+Insert` 及右键菜单「粘贴」均走这里）：
-    /// 若剪贴板是图片（或复制的图片文件）则收进待发附件列表并消费本次粘贴；普通文本或空内容返回 `false` 交给输入框照常插入。
+    /// 若剪贴板是图片（或复制的图片文件）则先按剩余名额截断再收进待发附件列表（文件放后台读），
+    /// 并消费本次粘贴；普通文本或空内容返回 `false` 交给输入框照常插入。
     pub(super) fn handle_clipboard_paste(
         &mut self,
         item: &::gpui::ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
-        match crate::clipboard_image::extract_clipboard(item) {
-            crate::clipboard_image::ClipboardPayload::Images(images) => {
-                let overflow = self.append_pending_images(images);
-                if overflow > 0 {
-                    self.footer_error = Some(format!(
-                        "{}{}{}",
-                        t(ChatMsg::ImageCountLimitPrefix),
-                        crate::clipboard_image::MAX_CHAT_IMAGES,
-                        t(ChatMsg::ImageCountLimitSuffix)
-                    ));
+        let remaining = crate::clipboard_image::MAX_CHAT_IMAGES
+            .saturating_sub(self.pending_images.len() + self.loading_image_slots);
+        match crate::clipboard_image::inspect_clipboard_for_chat(item, remaining) {
+            crate::clipboard_image::ClipboardInspect::Images { images, overflow } => {
+                let extra_overflow = self.append_pending_images(images);
+                if overflow + extra_overflow > 0 {
+                    self.footer_error = Some(self.image_limit_message());
                 } else {
                     self.footer_error = None;
                 }
                 cx.notify();
                 true
             }
-            crate::clipboard_image::ClipboardPayload::Error(reason) => {
+            crate::clipboard_image::ClipboardInspect::ImagePaths { paths, overflow } => {
+                if paths.is_empty() {
+                    if overflow > 0 {
+                        self.footer_error = Some(self.image_limit_message());
+                        cx.notify();
+                    }
+                    return true;
+                }
+                let reserved = paths.len();
+                self.loading_image_slots += reserved;
+                let conv_gen = self.conversation_gen;
+                cx.spawn(async move |this, cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move { crate::clipboard_image::load_image_paths(&paths) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.conversation_gen != conv_gen {
+                            return;
+                        }
+                        this.loading_image_slots =
+                            this.loading_image_slots.saturating_sub(reserved);
+                        match loaded {
+                            Ok(images) => {
+                                let extra_overflow = this.append_pending_images(images);
+                                if overflow + extra_overflow > 0 {
+                                    this.footer_error = Some(this.image_limit_message());
+                                } else {
+                                    this.footer_error = None;
+                                }
+                            }
+                            Err(reason) => {
+                                this.footer_error = Some(reason);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            crate::clipboard_image::ClipboardInspect::Error(reason) => {
                 self.footer_error = Some(reason);
                 cx.notify();
                 true
             }
-            crate::clipboard_image::ClipboardPayload::Text(_)
-            | crate::clipboard_image::ClipboardPayload::Empty => false,
+            crate::clipboard_image::ClipboardInspect::Text(_)
+            | crate::clipboard_image::ClipboardInspect::Empty => false,
         }
+    }
+
+    fn image_limit_message(&self) -> String {
+        format!(
+            "{}{}{}",
+            t(ChatMsg::ImageCountLimitPrefix),
+            crate::clipboard_image::MAX_CHAT_IMAGES,
+            t(ChatMsg::ImageCountLimitSuffix)
+        )
     }
 
     /// 把一批图片放进待发附件列表，超出上限的丢弃并返回丢弃数量。
@@ -318,6 +366,8 @@ impl AgentChatDemo {
         self.queue_edit = None;
         self.pending_images.clear();
         self.unsent_images.clear();
+        self.loading_image_slots = 0;
+        self.conversation_gen = self.conversation_gen.wrapping_add(1);
         self.chat.new_conversation();
         // 新对话回到未锁定：目标栏重新跟着当前聚焦窗格，`@` 的主机清空。
         self.reset_anchor();
@@ -460,6 +510,11 @@ impl AgentChatDemo {
             cx.notify();
             return;
         }
+        self.queue_edit = None;
+        self.pending_images.clear();
+        self.unsent_images.clear();
+        self.loading_image_slots = 0;
+        self.conversation_gen = self.conversation_gen.wrapping_add(1);
         self.history_save = None;
         self.link_notice = None;
         self.shown_messages = MESSAGES_PER_PAGE;

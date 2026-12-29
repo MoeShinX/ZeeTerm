@@ -82,6 +82,101 @@ pub enum ClipboardPayload {
     Empty,
 }
 
+/// AI 对话输入框的剪贴板检查结果：界面线程上不做文件 I/O，只先按剩余名额截断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardInspect {
+    Text(String),
+    /// 剪贴板里直接带的位图图片（已按 `max_images` 截断，`overflow` 为因超限未处理的张数）。
+    Images {
+        images: Vec<PastedImage>,
+        overflow: usize,
+    },
+    /// 剪贴板里复制的外部图片文件路径（未读盘，交由后台线程调用 [`load_image_paths`] 读取）。
+    ImagePaths {
+        paths: Vec<std::path::PathBuf>,
+        overflow: usize,
+    },
+    Error(String),
+    Empty,
+}
+
+/// 检查剪贴板内容以供 AI 对话输入框粘贴：
+/// - 优先文本（保持普通文字粘贴行为不变）；
+/// - 位图图片按 `max_images` 先截断再解码，避免超限图片白做 BMP 转码；
+/// - 外部文件路径只检查扩展名并按 `max_images` 截断，**不在界面线程读盘**，由调用方放到后台调用 [`load_image_paths`]。
+pub fn inspect_clipboard_for_chat(item: &ClipboardItem, max_images: usize) -> ClipboardInspect {
+    for entry in item.entries() {
+        if let ClipboardEntry::String(string) = entry
+            && !string.text().is_empty()
+        {
+            return ClipboardInspect::Text(string.text().to_owned());
+        }
+    }
+
+    let mut total_bitmaps = 0usize;
+    let mut images = Vec::new();
+    let mut last_error: Option<String> = None;
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(img) = entry {
+            if img.bytes().is_empty() {
+                continue;
+            }
+            total_bitmaps += 1;
+            if images.len() >= max_images {
+                continue;
+            }
+            match normalize_gpui_image(img.format(), img.bytes()) {
+                Ok(Some(pasted)) => images.push(pasted),
+                Ok(None) => {}
+                Err(err) => last_error = Some(err),
+            }
+        }
+    }
+    if total_bitmaps > 0 {
+        let overflow = total_bitmaps.saturating_sub(max_images);
+        if !images.is_empty() || max_images == 0 {
+            return ClipboardInspect::Images { images, overflow };
+        }
+        if let Some(err) = last_error {
+            return ClipboardInspect::Error(err);
+        }
+    }
+
+    for entry in item.entries() {
+        if let ClipboardEntry::ExternalPaths(ext) = entry {
+            let paths = ext.paths();
+            if !paths.is_empty() && paths.iter().all(|path| image_ext_kind(path).is_some()) {
+                let take_n = paths.len().min(max_images);
+                let overflow = paths.len().saturating_sub(max_images);
+                return ClipboardInspect::ImagePaths {
+                    paths: paths[..take_n].to_vec(),
+                    overflow,
+                };
+            }
+        }
+    }
+
+    if let Some(text) = item.text()
+        && !text.is_empty()
+    {
+        return ClipboardInspect::Text(text);
+    }
+
+    ClipboardInspect::Empty
+}
+
+/// 在后台线程读取一组已截断的图片文件路径。
+pub fn load_image_paths(paths: &[std::path::PathBuf]) -> Result<Vec<PastedImage>, String> {
+    let mut file_images = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.is_file() {
+            return Err(t(ClipImgMsg::ReadFailed).to_owned());
+        }
+        file_images.push(load_image_file(path)?);
+    }
+    Ok(file_images)
+}
+
 /// 解析剪贴板内容：
 /// 1. 优先文本（`ClipboardEntry::String`），保持普通文字粘贴行为不变；
 /// 2. 否则看位图图片（`ClipboardEntry::Image`，Windows 截图的 BMP 自动转 PNG）；
@@ -406,5 +501,38 @@ mod tests {
         assert!(b.starts_with("/tmp/zeeterm-paste-") && b.ends_with(".jpg"));
         assert!(!a.contains(' '));
         assert!(remote_paste_path("../evil").ends_with(".png"));
+    }
+
+    #[test]
+    fn inspect_clipboard_for_chat_caps_paths_and_bitmaps_without_reading_disk() {
+        let png = sample_png_bytes();
+        let bitmap_item = ClipboardItem {
+            entries: (0..4)
+                .map(|_| ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png.clone())))
+                .collect(),
+        };
+        match inspect_clipboard_for_chat(&bitmap_item, 1) {
+            ClipboardInspect::Images { images, overflow } => {
+                assert_eq!(images.len(), 1);
+                assert_eq!(overflow, 3);
+            }
+            other => panic!("expected capped Images, got {other:?}"),
+        }
+
+        // 不存在的文件路径：inspect 阶段不读盘，只按扩展名和上限截断。
+        let paths: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("nonexistent-shot-{i}.png")))
+            .collect();
+        let path_item = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))],
+        };
+        match inspect_clipboard_for_chat(&path_item, 1) {
+            ClipboardInspect::ImagePaths { paths, overflow } => {
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths[0], PathBuf::from("nonexistent-shot-0.png"));
+                assert_eq!(overflow, 9);
+            }
+            other => panic!("expected capped ImagePaths, got {other:?}"),
+        }
     }
 }
