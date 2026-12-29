@@ -260,6 +260,7 @@ pub struct TreeState {
 
 /// 「关闭标签」的几种范围（定义在 `close_confirm`，范围怎么算、要不要先问都在那里）。
 pub use crate::close_confirm::CloseScope;
+pub(crate) use docks::is_system_shutting_down;
 
 use crate::i18n::{Msg, t};
 
@@ -477,6 +478,8 @@ pub struct MainWindow {
     backdrop: crate::translucency::BackdropState,
     /// 组件库 `Root` 的底色现在是不是被改成了透明（半透明时才改，见 `translucency::set_root_fill`）。
     root_fill_clear: bool,
+    /// 退出前已经刷过编辑器草稿（或用户选了「仍然退出」）：`shutdown_editors` 不再重等一次。
+    pub(super) skip_shutdown_draft_flush: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -771,6 +774,7 @@ impl MainWindow {
                 &crate::settings_store::snapshot(cx),
             )),
             root_fill_clear: false,
+            skip_shutdown_draft_flush: false,
             _subs: subs,
         };
         // 滑块松手写库；保活间隔、状态栏间隔这两个全局行为也在这里套上。

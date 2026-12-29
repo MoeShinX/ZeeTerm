@@ -215,6 +215,7 @@ pub(super) fn modal_name(this: &MainWindow) -> &'static str {
         Some(Modal::GenerateKey(_)) => "generate",
         Some(Modal::InstallKey(_)) => "install",
         Some(Modal::Unsaved(_)) => "unsaved",
+        Some(Modal::DraftFlushFailed(_)) => "draft_flush_failed",
         Some(Modal::Recovery(_)) => "recovery",
         Some(Modal::CrashReport(_)) => "crash_report",
         Some(Modal::X11Needed(_)) => "x11",

@@ -48,6 +48,8 @@ enum DraftsMsg {
     MinutesAgoSuffix,
     HoursAgoSuffix,
     DaysAgoSuffix,
+    KeepFailedNotOverwritten,
+    TooManyKept,
 }
 
 impl crate::i18n::Msg for DraftsMsg {
@@ -67,6 +69,8 @@ impl crate::i18n::Msg for DraftsMsg {
             Self::HoursAgoSuffix => " 小时前",
             Self::DaysAgoSuffix => " 天前",
             Self::ExportPlaintextNote => "这是明文文件，没有加密，用完请自行删除",
+            Self::KeepFailedNotOverwritten => "旧草稿没能另存，暂不覆盖它",
+            Self::TooManyKept => "同一个文件保留的旧草稿太多",
         }
     }
 
@@ -88,6 +92,10 @@ impl crate::i18n::Msg for DraftsMsg {
             Self::ExportPlaintextNote => {
                 "This file is plain text and is not encrypted; delete it when you no longer need it"
             }
+            Self::KeepFailedNotOverwritten => {
+                "The earlier draft could not be kept, so it was not overwritten"
+            }
+            Self::TooManyKept => "Too many earlier drafts are kept for this file",
         }
     }
 }
@@ -247,6 +255,7 @@ pub(super) fn draft_notice(
 
 /// 写草稿：序列化后整份加密，再同目录临时文件 + `sync_all` + 改名，崩溃时不会留下半截文件。
 /// 加密失败就不写（不退回明文）：宁可这一轮没有草稿，也不把正文落到磁盘上。
+#[cfg(test)]
 pub(super) fn write_draft(path: &Path, draft: &EditDraft) -> std::io::Result<()> {
     write_draft_with(&Dpapi, path, draft)
 }
@@ -500,37 +509,92 @@ pub(super) fn remove_draft(path: &Path) {
 /// 线程不用再猜主机和路径对应哪个文件。
 pub(super) enum DraftJob {
     Save(PathBuf, EditDraft),
+    /// 同 `Save`，但只有这个路径上一次 [`DraftJob::Preserve`] 成功了才写（退出 / 关标签时一并发出，
+    /// 旧草稿没能另存就不覆盖它）。
+    SaveAfterPreserve(PathBuf, EditDraft),
+    /// 把提示条里那份旧草稿加密另存到主草稿旁边（见 [`write_kept_with`]）：主草稿文件之后会被新草稿覆盖。
+    Preserve(PathBuf, EditDraft),
     /// 无条件删（用户主动丢弃、明确选了「不保存」）。
     Delete(PathBuf),
     /// 保存成功之后删：只删修订号不晚于 `revision` 的草稿。保存期间继续输入产生的更新草稿
     /// （修订号更大）留着，下次还能恢复出来。
     DeleteUpTo(PathBuf, u64),
-    /// 排在前面的任务都处理完再回一条。退出前用它等草稿落盘；测试也靠它，免得用 sleep 猜磁盘进度。
-    Flush(Sender<()>),
+    /// 排在前面的任务都处理完再回一条，带上还没写成的草稿（退出前用它确认草稿真的落盘了）。
+    Flush(Sender<FlushReport>),
+}
+
+/// 写线程按文件和修订号回报的真实结果（U79 D3）。
+#[derive(Debug)]
+pub(super) enum DraftOutcome {
+    Saved {
+        path: PathBuf,
+        revision: u64,
+        result: Result<(), String>,
+    },
+    /// 旧草稿加密另存的结果（成功是另存文件的路径）。
+    Preserved { result: Result<PathBuf, String> },
+}
+
+/// `Flush` 的回复：到这一刻为止，还有哪些草稿最后一次写失败了（空 = 都落盘了）。
+#[derive(Debug, Default)]
+pub(crate) struct FlushReport {
+    pub(crate) failures: Vec<String>,
+}
+
+/// 等一次 `Flush` 的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FlushResult {
+    /// 前面的任务都处理完了，而且都写成了。
+    Done,
+    /// 处理完了，但有草稿写失败（原因）。
+    Failed(String),
+    /// 到截止时间还没处理完，或者写线程已经不在了。
+    TimedOut,
+}
+
+/// 等 `rx` 的回复，最多等到 `deadline`（多个标签共用同一个截止时间）。
+pub(crate) fn wait_flush(rx: &Receiver<FlushReport>, deadline: std::time::Instant) -> FlushResult {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    match rx.recv_timeout(left) {
+        Ok(report) if report.failures.is_empty() => FlushResult::Done,
+        Ok(report) => FlushResult::Failed(report.failures.join("; ")),
+        Err(_) => FlushResult::TimedOut,
+    }
 }
 
 /// 草稿写线程：界面只发任务，`serde_json`、临时文件、`sync_all` 和改名都在后台做。
 ///
 /// 同一个路径在队列里只留最后一条任务：磁盘慢的时候积压的是「最新状态」，不是历史；
-/// 先 Save 后 Delete 也一定按入队顺序落到磁盘。
+/// 先 Save 后 Delete 也一定按入队顺序落到磁盘。写的结果按文件和修订号从 `results` 回报。
 pub(super) struct DraftWriter {
     sender: Option<Sender<DraftJob>>,
+    results: Option<Receiver<DraftOutcome>>,
 }
 
 impl DraftWriter {
     pub(super) fn spawn() -> Self {
+        Self::spawn_with(std::sync::Arc::new(Dpapi))
+    }
+
+    /// 同 [`Self::spawn`]，加解密换成 `cipher`（测试模拟加密失败用）。
+    pub(super) fn spawn_with(cipher: std::sync::Arc<dyn DraftCipher + Send + Sync>) -> Self {
         let (sender, jobs) = std::sync::mpsc::channel();
+        let (report, results) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zeeterm-draft-writer".to_owned())
-            .spawn(move || run_draft_writer(jobs));
+            .spawn(move || run_draft_writer_with(jobs, report, cipher.as_ref()));
         match spawned {
             Ok(_) => Self {
                 sender: Some(sender),
+                results: Some(results),
             },
             Err(err) => {
                 // 线程起不来时宁可不写草稿，也不能退回界面线程同步写。
                 tracing::warn!(%err, "启动草稿写线程失败，这次编辑不会保存草稿");
-                Self { sender: None }
+                Self {
+                    sender: None,
+                    results: None,
+                }
             }
         }
     }
@@ -542,33 +606,58 @@ impl DraftWriter {
         }
     }
 
+    /// 取走写线程到目前为止回报的结果（界面节拍里调用，不阻塞）。
+    pub(super) fn take_outcomes(&self) -> Vec<DraftOutcome> {
+        self.results
+            .as_ref()
+            .map(|results| results.try_iter().collect())
+            .unwrap_or_default()
+    }
+
     /// 关标签：只丢发送端。线程会先把已经排队的任务处理完再退出，界面不等它。
     pub(super) fn close(&mut self) {
         self.sender = None;
     }
 
-    /// 等前面排队的任务全部落盘，最多等 `wait`；返回是否真的处理完了（线程不在了算没完成）。
-    pub(super) fn flush(&self, wait: Duration) -> bool {
+    /// 发一个 `Flush`，返回等回复用的接收端；线程不在了返回 `None`。
+    pub(super) fn begin_flush(&self) -> Option<Receiver<FlushReport>> {
         let (ack_sender, ack) = std::sync::mpsc::channel();
-        let Some(sender) = self.sender.as_ref() else {
-            return false;
-        };
-        if sender.send(DraftJob::Flush(ack_sender)).is_err() {
-            return false;
+        let sender = self.sender.as_ref()?;
+        sender.send(DraftJob::Flush(ack_sender)).ok()?;
+        Some(ack)
+    }
+
+    /// 等前面排队的任务全部落盘，最多等 `wait`，带上写失败的原因。
+    pub(super) fn flush_report(&self, wait: Duration) -> FlushResult {
+        match self.begin_flush() {
+            Some(ack) => wait_flush(&ack, std::time::Instant::now() + wait),
+            None => FlushResult::TimedOut,
         }
-        ack.recv_timeout(wait).is_ok()
+    }
+
+    /// 前面排队的任务是不是都处理完了、而且都写成了（写失败或超时都是 `false`）。
+    #[cfg(test)]
+    pub(super) fn flush(&self, wait: Duration) -> bool {
+        self.flush_report(wait) == FlushResult::Done
     }
 }
 
 /// 同一路径的待办任务合并：只留最新的，但「保存成功之后删」不能盖掉修订号更大的待写草稿。
+/// 另存旧草稿（`Preserve`）不和同一路径的保存合并：用一个单独的键排进来，写线程先处理它。
 pub(super) fn queue_draft_job(
     pending: &mut HashMap<PathBuf, DraftJob>,
-    flushes: &mut Vec<Sender<()>>,
+    flushes: &mut Vec<Sender<FlushReport>>,
     job: DraftJob,
 ) {
     match job {
         DraftJob::Save(path, draft) => {
             pending.insert(path.clone(), DraftJob::Save(path, draft));
+        }
+        DraftJob::SaveAfterPreserve(path, draft) => {
+            pending.insert(path.clone(), DraftJob::SaveAfterPreserve(path, draft));
+        }
+        DraftJob::Preserve(path, draft) => {
+            pending.insert(preserve_key(&path), DraftJob::Preserve(path, draft));
         }
         DraftJob::Delete(path) => {
             pending.insert(path.clone(), DraftJob::Delete(path));
@@ -577,7 +666,8 @@ pub(super) fn queue_draft_job(
             // 队列里已经有一份更新的草稿等着写：这次删除只针对旧的，不能把它顶掉。
             let newer_pending = matches!(
                 pending.get(&path),
-                Some(DraftJob::Save(_, draft)) if draft.revision > revision
+                Some(DraftJob::Save(_, draft) | DraftJob::SaveAfterPreserve(_, draft))
+                    if draft.revision > revision
             );
             if !newer_pending {
                 pending.insert(path.clone(), DraftJob::DeleteUpTo(path, revision));
@@ -587,10 +677,24 @@ pub(super) fn queue_draft_job(
     }
 }
 
-/// 写线程主循环：每次醒来把通道里已经排队的任务全取走、按路径合并，再统一落盘。
+/// `Preserve` 在待办表里的键：不能和同一路径的保存撑在一个键上。
+fn preserve_key(path: &Path) -> PathBuf {
+    let mut key = path.as_os_str().to_owned();
+    key.push("\u{0}preserve");
+    PathBuf::from(key)
+}
+
+/// 写线程主循环：每次醒来把通道里已经排队的任务全取走、按路径合并，再统一落盘（另存旧草稿先做）。
+/// 每次写的结果从 `report` 回报；还没写成的草稿记在 `failed` 里，`Flush` 的回复带上它们。
 ///
 /// 发送端全丢掉之后再 `recv` 会返回 `Err`，这时队列已经处理完，线程自己退出。
-pub(super) fn run_draft_writer(jobs: Receiver<DraftJob>) {
+pub(super) fn run_draft_writer_with(
+    jobs: Receiver<DraftJob>,
+    report: Sender<DraftOutcome>,
+    cipher: &dyn DraftCipher,
+) {
+    let mut failed: HashMap<PathBuf, String> = HashMap::new();
+    let mut preserved_ok: HashMap<PathBuf, bool> = HashMap::new();
     while let Ok(first) = jobs.recv() {
         let mut pending = HashMap::new();
         let mut flushes = Vec::new();
@@ -598,36 +702,204 @@ pub(super) fn run_draft_writer(jobs: Receiver<DraftJob>) {
         while let Ok(job) = jobs.try_recv() {
             queue_draft_job(&mut pending, &mut flushes, job);
         }
-        for (path, job) in pending {
+        let (preserves, others): (Vec<_>, Vec<_>) = pending
+            .into_values()
+            .partition(|job| matches!(job, DraftJob::Preserve(..)));
+        for job in preserves.into_iter().chain(others) {
             match job {
-                DraftJob::Save(_, draft) => {
-                    if let Err(err) = write_draft(&path, &draft) {
-                        tracing::warn!(%err, path = %path.display(), "写编辑器草稿失败");
+                DraftJob::Preserve(main, draft) => {
+                    let result =
+                        write_kept_with(cipher, &main, &draft).map_err(|err| err.to_string());
+                    if let Err(err) = &result {
+                        tracing::warn!(%err, path = %main.display(), "另存旧草稿失败");
                     }
+                    preserved_ok.insert(main, result.is_ok());
+                    let _ = report.send(DraftOutcome::Preserved { result });
+                }
+                DraftJob::Save(path, draft) => {
+                    let result =
+                        write_draft_with(cipher, &path, &draft).map_err(|err| err.to_string());
+                    finish_save(&report, &mut failed, path, draft.revision, result);
+                }
+                DraftJob::SaveAfterPreserve(path, draft) => {
+                    let result = if preserved_ok.get(&path) == Some(&true) {
+                        write_draft_with(cipher, &path, &draft).map_err(|err| err.to_string())
+                    } else {
+                        Err(crate::i18n::t(DraftsMsg::KeepFailedNotOverwritten).to_owned())
+                    };
+                    finish_save(&report, &mut failed, path, draft.revision, result);
                 }
                 // 用任务里带的路径删，和入队时界面算的是同一个文件。
-                DraftJob::Delete(path) => remove_draft(&path),
-                DraftJob::DeleteUpTo(path, revision) => remove_draft_up_to(&path, revision),
+                DraftJob::Delete(path) => {
+                    remove_draft(&path);
+                    failed.remove(&path);
+                }
+                DraftJob::DeleteUpTo(path, revision) => {
+                    remove_draft_up_to_with(cipher, &path, revision);
+                    failed.remove(&path);
+                }
                 DraftJob::Flush(_) => {}
             }
         }
         for flush in flushes {
-            let _ = flush.send(());
+            let _ = flush.send(FlushReport {
+                failures: failed.values().cloned().collect(),
+            });
         }
     }
 }
 
+fn finish_save(
+    report: &Sender<DraftOutcome>,
+    failed: &mut HashMap<PathBuf, String>,
+    path: PathBuf,
+    revision: u64,
+    result: Result<(), String>,
+) {
+    match &result {
+        Ok(()) => {
+            failed.remove(&path);
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "写编辑器草稿失败");
+            failed.insert(path.clone(), err.clone());
+        }
+    }
+    let _ = report.send(DraftOutcome::Saved {
+        path,
+        revision,
+        result,
+    });
+}
+
 /// 磁盘上的草稿修订号不晚于 `revision` 才删；读不出来（文件坏了 / 不在）按「没有可保护的新草稿」处理。
+#[cfg(test)]
 pub(super) fn remove_draft_up_to(path: &Path, revision: u64) {
+    remove_draft_up_to_with(&Dpapi, path, revision);
+}
+
+fn remove_draft_up_to_with(cipher: &dyn DraftCipher, path: &Path, revision: u64) {
     let opts = LoadOpts {
         delete_broken: false,
         migrate: false,
     };
-    match load_draft_file(&Dpapi, path, opts) {
+    match load_draft_file(cipher, path, opts) {
         Loaded::Draft(draft) if draft.revision > revision => {}
         // 解不开的不知道修订号，也不是我们刚保存的那一份：不删。
         Loaded::Locked(_) => {}
         _ => remove_draft(path),
+    }
+}
+
+/// 一个文件最多加密保留几份旧草稿（再旧的删掉）。
+pub(super) const KEPT_LIMIT: usize = 3;
+/// 加密保留的旧草稿：和主草稿同目录，`<草稿键>.kept-<另存时间>-<序号>.draft`。
+/// 不是 `.json`，启动扫描不会把它当成主草稿列出来；打开同一个文件时由编辑器自己找。
+const KEPT_MARK: &str = ".kept-";
+const KEPT_EXT: &str = ".draft";
+
+fn kept_prefix(main: &Path) -> Option<String> {
+    main.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| format!("{stem}{KEPT_MARK}"))
+}
+
+/// 这个主草稿旁边加密保留的旧草稿，最近另存的在前。
+pub(super) fn list_kept(main: &Path) -> Vec<PathBuf> {
+    let (Some(prefix), Some(dir)) = (kept_prefix(main), main.parent()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut kept: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(KEPT_EXT))
+        })
+        .collect();
+    kept.sort();
+    kept.reverse();
+    kept
+}
+
+/// 把一份旧草稿**加密**另存到主草稿旁边（只增不覆盖），再把超出 [`KEPT_LIMIT`] 的最旧的删掉。
+/// 加密失败就不写（不退回明文）。
+pub(super) fn write_kept_with(
+    cipher: &dyn DraftCipher,
+    main: &Path,
+    draft: &EditDraft,
+) -> std::io::Result<PathBuf> {
+    let prefix = kept_prefix(main).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::i18n::t(DraftsMsg::TooManyKept),
+        )
+    })?;
+    let dir = main
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stamp = now_unix();
+    let stamp_prefix = format!("{prefix}{stamp:020}-");
+    // 同一秒里连续另存并且清理掉旧的之后，序号仍单调递增，避免复用刚被删掉的较小编号导致排序倒挂。
+    let next_seq = list_kept(main)
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let rest = name.strip_prefix(&stamp_prefix)?.strip_suffix(KEPT_EXT)?;
+            rest.parse::<u32>().ok()
+        })
+        .max()
+        .map_or(0, |max| max.saturating_add(1));
+    for offset in 0..1000u32 {
+        let Some(seq) = next_seq.checked_add(offset) else {
+            break;
+        };
+        let path = dir.join(format!("{stamp_prefix}{seq:06}{KEPT_EXT}"));
+        if path.exists() {
+            continue;
+        }
+        write_draft_with(cipher, &path, draft)?;
+        // 永远保留刚写的这一份，其余最多再留 KEPT_LIMIT - 1 份最新的。
+        for old in list_kept(main)
+            .into_iter()
+            .filter(|existing| existing != &path)
+            .skip(KEPT_LIMIT.saturating_sub(1))
+        {
+            remove_draft(&old);
+        }
+        return Ok(path);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        crate::i18n::t(DraftsMsg::TooManyKept),
+    ))
+}
+
+/// 读一份加密保留的旧草稿（主机和路径都要对上）。解不开的当没有（文件留着）。
+pub(super) fn read_kept(path: &Path, host_id: i64, remote_path: &str) -> Option<EditDraft> {
+    read_kept_with(&Dpapi, path, host_id, remote_path)
+}
+
+pub(super) fn read_kept_with(
+    cipher: &dyn DraftCipher,
+    path: &Path,
+    host_id: i64,
+    remote_path: &str,
+) -> Option<EditDraft> {
+    let opts = LoadOpts {
+        delete_broken: true,
+        migrate: false,
+    };
+    match load_draft_file(cipher, path, opts) {
+        Loaded::Draft(draft) => (draft.host_id == Some(host_id)
+            && normalize(&draft.path) == normalize(remote_path))
+        .then_some(draft),
+        Loaded::Unusable | Loaded::Locked(_) => None,
     }
 }
 
@@ -1035,6 +1307,22 @@ mod tests {
         assert_eq!(read_draft(&path, HOST, "/srv/app/main.rs"), Some(newer));
     }
 
+    /// U79 D3：写失败时 flush 不能报「处理完了、没问题」。
+    #[test]
+    fn flush_reports_a_failed_write_instead_of_success() {
+        let (_dir_base, base) = temp_dir("writer-flush-failure");
+        // 父目录位置是个普通文件：建目录失败，草稿写不进去。
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"x").expect("占位文件");
+        let path = blocker.join("draft.json");
+        let writer = DraftWriter::spawn();
+        writer.send(DraftJob::Save(path, sample_draft("写不进去的内容")));
+        assert!(
+            !writer.flush(Duration::from_secs(3)),
+            "写失败时 flush 不能报成功"
+        );
+    }
+
     #[test]
     fn draft_age_label_is_relative() {
         let now = 1_700_000_000;
@@ -1402,5 +1690,107 @@ mod tests {
         let draft = sample_draft(&"\n".repeat(MAX_BYTES));
         write_draft(&path, &draft).expect("写草稿");
         assert_eq!(read_draft(&path, HOST, "/srv/app/main.rs"), Some(draft));
+    }
+
+    /// U79 D3：加密保留的旧草稿不留明文，同一个文件最多保留最近 3 份，再旧的删掉。
+    #[test]
+    fn kept_drafts_are_encrypted_and_capped_at_three() {
+        let (_dir_guard, dir) = temp_dir("kept-cap");
+        let main = draft_file_in(&dir, HOST, "/srv/app/main.rs");
+        for i in 1..=5 {
+            let body = format!("kept-secret-body-{i}");
+            write_kept_with(&Dpapi, &main, &sample_draft(&body)).expect("加密另存旧草稿");
+        }
+        let kept = list_kept(&main);
+        assert_eq!(kept.len(), KEPT_LIMIT, "最多保留 {KEPT_LIMIT} 份：{kept:?}");
+        let mut texts = Vec::new();
+        for path in &kept {
+            let raw = std::fs::read(path).expect("读原始字节");
+            assert!(raw.starts_with(SEALED_MAGIC), "保留文件必须加密");
+            assert!(!contains(&raw, "kept-secret-body-"), "不能有明文");
+            let draft = read_kept(path, HOST, "/srv/app/main.rs").expect("读回旧草稿");
+            texts.push(draft.text);
+        }
+        assert_eq!(
+            texts,
+            vec![
+                "kept-secret-body-5",
+                "kept-secret-body-4",
+                "kept-secret-body-3"
+            ],
+            "应只保留最近 3 份，按最近优先排序"
+        );
+    }
+
+    /// U79 D3：旧草稿另存失败时，`SaveAfterPreserve` 绝不能覆盖原主草稿，且 flush 报失败。
+    #[test]
+    fn save_after_preserve_refuses_to_overwrite_when_preserve_fails() {
+        let (_dir_guard, dir) = temp_dir("preserve-fail-guard");
+        let main = draft_file_in(&dir, HOST, "/srv/app/main.rs");
+        write_draft(&main, &sample_draft("original-old-draft")).expect("预置旧草稿");
+        let before = std::fs::read(&main).expect("原始字节");
+
+        let writer = DraftWriter::spawn_with(std::sync::Arc::new(SealFails));
+        writer.send(DraftJob::Preserve(
+            main.clone(),
+            sample_draft("original-old-draft"),
+        ));
+        writer.send(DraftJob::SaveAfterPreserve(
+            main.clone(),
+            at_revision("new-typed-text", 2),
+        ));
+        let result = writer.flush_report(Duration::from_secs(3));
+        assert!(
+            matches!(result, FlushResult::Failed(_)),
+            "另存失败时 flush 必须报错：{result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&main).expect("读主草稿"),
+            before,
+            "旧草稿没另存成，绝不能覆盖原文件"
+        );
+    }
+
+    /// 模拟很慢的磁盘 / 加密，用来验超时与多标签共用截止时间。
+    struct SlowCipher(Duration);
+
+    impl DraftCipher for SlowCipher {
+        fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+            std::thread::sleep(self.0);
+            Dpapi.seal(plain)
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+            Dpapi.open(sealed)
+        }
+    }
+
+    /// U79 D3：多个写线程并行刷盘、共用同一个截止时间，超时总时长是一份而不是 N 份之和。
+    #[test]
+    fn wait_flush_times_out_and_shares_one_deadline_across_multiple_writers() {
+        let (_dir_guard, dir) = temp_dir("shared-deadline");
+        let p1 = draft_file_in(&dir, HOST, "/srv/a.txt");
+        let p2 = draft_file_in(&dir, HOST, "/srv/b.txt");
+        let w1 =
+            DraftWriter::spawn_with(std::sync::Arc::new(SlowCipher(Duration::from_millis(700))));
+        let w2 =
+            DraftWriter::spawn_with(std::sync::Arc::new(SlowCipher(Duration::from_millis(700))));
+        w1.send(DraftJob::Save(p1, sample_draft("a")));
+        w2.send(DraftJob::Save(p2, sample_draft("b")));
+        let rx1 = w1.begin_flush().expect("flush 1");
+        let rx2 = w2.begin_flush().expect("flush 2");
+
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(220);
+        let r1 = wait_flush(&rx1, deadline);
+        let r2 = wait_flush(&rx2, deadline);
+        let elapsed = started.elapsed();
+
+        assert_eq!(r1, FlushResult::TimedOut);
+        assert_eq!(r2, FlushResult::TimedOut);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "两个写线程应共用同一个截止时间，不应串行等两份：{elapsed:?}"
+        );
     }
 }

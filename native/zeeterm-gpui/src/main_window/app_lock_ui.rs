@@ -805,6 +805,7 @@ pub fn modal_visible_while_locked(modal: &Modal) -> bool {
     match modal {
         Modal::Confirm(confirm) => confirm.action == ConfirmAction::QuitApp,
         Modal::Unsaved(ask) => ask.purpose == UnsavedPurpose::Quit,
+        Modal::DraftFlushFailed(_) => true,
         Modal::AppLock(dialog) => dialog.over_lock && dialog.kind == LockDialogKind::Reset,
         _ => false,
     }
