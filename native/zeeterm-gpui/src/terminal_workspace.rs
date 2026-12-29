@@ -94,6 +94,9 @@ enum TermMsg {
     Reconnected,
     PasteImageUploading,
     PasteImageUploadedPrefix,
+    PasteImageNotPastedPrefix,
+    PasteImageCopyPath,
+    PasteImagePathCopied,
     PasteImageFailedPrefix,
     PasteImageNeedSsh,
 }
@@ -142,6 +145,9 @@ impl crate::i18n::Msg for TermMsg {
             Self::Reconnected => "已重新连接",
             Self::PasteImageUploading => "正在上传剪贴板图片到服务器…",
             Self::PasteImageUploadedPrefix => "已上传图片并粘贴路径：",
+            Self::PasteImageNotPastedPrefix => "图片已上传，但没有粘贴：",
+            Self::PasteImageCopyPath => "复制路径",
+            Self::PasteImagePathCopied => "已复制远端图片路径",
             Self::PasteImageFailedPrefix => "上传剪贴板图片失败：",
             Self::PasteImageNeedSsh => "仅已连接的 SSH 终端支持粘贴图片",
         }
@@ -194,6 +200,9 @@ impl crate::i18n::Msg for TermMsg {
             Self::Reconnected => "Reconnected",
             Self::PasteImageUploading => "Uploading clipboard image to remote host…",
             Self::PasteImageUploadedPrefix => "Uploaded image and pasted path: ",
+            Self::PasteImageNotPastedPrefix => "Image uploaded, but not pasted: ",
+            Self::PasteImageCopyPath => "Copy path",
+            Self::PasteImagePathCopied => "Copied remote image path",
             Self::PasteImageFailedPrefix => "Failed to upload clipboard image: ",
             Self::PasteImageNeedSsh => {
                 "Pasting images is only supported in a connected SSH terminal"
@@ -2097,6 +2106,8 @@ pub struct TerminalWorkspace {
     settings_error_seen: u64,
     /// 一行状态文字（日志路径、「正在重新连接…」、不能执行的原因）；需要用户看见的由外壳取走弹通知。
     status: StatusLine,
+    /// 图片已上传到远端但未贴进终端（锁屏、rz/sz 占用、期间重连、窗格已关）：保留路径并提供「复制路径」按钮。
+    uploaded_unpasted: Option<String>,
     /// 高亮规则与最近一次扫描结果。
     highlight: HighlightUi,
     /// 定时取后台结果的轻量任务。
@@ -2361,6 +2372,7 @@ impl TerminalWorkspace {
             settings_rev,
             settings_error_seen: 0,
             status: StatusLine::new(),
+            uploaded_unpasted: None,
             dragging_split: None,
             pane_geom: Vec::new(),
             layout: Layout::default(),
@@ -5413,6 +5425,7 @@ impl TerminalWorkspace {
             return;
         };
         let pane_id = pane.id;
+        let pane_gen = pane.generation;
         let connection = factory.connection();
         let runtime = match crate::ssh_backend::runtime() {
             Ok(rt) => rt,
@@ -5444,41 +5457,7 @@ impl TerminalWorkspace {
             let _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(paths) if !paths.is_empty() => {
-                        let joined = paths.join(" ");
-                        let mode = this.settings.bracketed_paste;
-                        let mut delivered = false;
-                        for tab in this.tabs.items_mut() {
-                            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
-                                if pane.state == PaneState::Live {
-                                    if pane.pump().display_offset() != 0 {
-                                        pane.pump_mut().scroll_to_bottom();
-                                        pane.refresh();
-                                    }
-                                    let wrapped = mode.wraps(pane.pump().bracketed_paste());
-                                    let _ = pane.write_as(
-                                        &zeeterm_session::encode_paste(&joined, wrapped),
-                                        WriteOrigin::Foreign(WriteSource::Paste),
-                                    );
-                                    this.selection = None;
-                                    delivered = true;
-                                }
-                                break;
-                            }
-                        }
-                        if delivered {
-                            this.status.announce(
-                                StatusLevel::Info,
-                                format!(
-                                    "{}{joined}",
-                                    crate::i18n::t(TermMsg::PasteImageUploadedPrefix)
-                                ),
-                            );
-                        } else {
-                            this.status.announce(
-                                StatusLevel::Info,
-                                crate::i18n::t(TermMsg::PasteCancelled),
-                            );
-                        }
+                        this.apply_uploaded_image_paths(pane_id, pane_gen, &paths);
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -5492,6 +5471,128 @@ impl TerminalWorkspace {
             });
         })
         .detach();
+    }
+
+    fn apply_uploaded_image_paths(&mut self, pane_id: PaneId, expected_gen: u64, paths: &[String]) {
+        let joined = paths.join(" ");
+        let mode = self.settings.bracketed_paste;
+        let mut delivered = false;
+        for tab in self.tabs.items_mut() {
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                if pane.state == PaneState::Live && pane.generation == expected_gen {
+                    let wrapped = mode.wraps(pane.pump().bracketed_paste());
+                    let outcome = pane.write_as(
+                        &zeeterm_session::encode_paste(&joined, wrapped),
+                        WriteOrigin::Foreign(WriteSource::Paste),
+                    );
+                    if outcome == WriteOutcome::Queued {
+                        if pane.pump().display_offset() != 0 {
+                            pane.pump_mut().scroll_to_bottom();
+                            pane.refresh();
+                        }
+                        self.selection = None;
+                        delivered = true;
+                    }
+                }
+                break;
+            }
+        }
+        if delivered {
+            self.uploaded_unpasted = None;
+            self.status.announce(
+                StatusLevel::Info,
+                format!(
+                    "{}{joined}",
+                    crate::i18n::t(TermMsg::PasteImageUploadedPrefix)
+                ),
+            );
+        } else {
+            self.uploaded_unpasted = Some(joined.clone());
+            self.status.announce(
+                StatusLevel::Info,
+                format!(
+                    "{}{joined}",
+                    crate::i18n::t(TermMsg::PasteImageNotPastedPrefix)
+                ),
+            );
+        }
+    }
+
+    fn copy_uploaded_unpasted_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.uploaded_unpasted.take() {
+            crate::chat_copy::write(path, cx);
+            self.status.announce(
+                StatusLevel::Info,
+                crate::i18n::t(TermMsg::PasteImagePathCopied),
+            );
+            cx.notify();
+        }
+    }
+
+    fn uploaded_unpasted_banner(
+        &self,
+        tokens: &crate::app_theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use gpui_kit::component::button::ButtonVariants as _;
+        let path = self.uploaded_unpasted.as_ref()?;
+        let copy_entity = cx.entity();
+        let close_entity = cx.entity();
+        Some(
+            h_flex()
+                .id("terminal-uploaded-unpasted")
+                .absolute()
+                .bottom(::gpui::px(8.0))
+                .right(::gpui::px(14.0))
+                .max_w(::gpui::px(480.0))
+                .gap_2()
+                .items_center()
+                .px_2p5()
+                .py_1p5()
+                .rounded(::gpui::px(crate::app_theme::CONTROL_RADIUS))
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.surface)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs_ui()
+                        .text_color(tokens.text)
+                        .child(format!(
+                            "{}{path}",
+                            crate::i18n::t(TermMsg::PasteImageNotPastedPrefix)
+                        )),
+                )
+                .child(
+                    gpui_kit::component::button::Button::new("terminal-copy-uploaded-path")
+                        .label(crate::i18n::t(TermMsg::PasteImageCopyPath))
+                        .compact()
+                        .on_click(move |_, _, cx| {
+                            copy_entity.update(cx, |this, cx| {
+                                this.copy_uploaded_unpasted_path(cx);
+                            });
+                        }),
+                )
+                .child(
+                    gpui_kit::component::button::Button::new("terminal-close-uploaded-banner")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Close)
+                        .on_click(move |_, _, cx| {
+                            close_entity.update(cx, |this, cx| {
+                                this.uploaded_unpasted = None;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 粘贴一段文字（剪贴板读出来之后的那一步，调试钩子也走这里）：多行先弹确认框，目标在这一刻
@@ -6487,6 +6588,7 @@ impl TerminalWorkspace {
                             .children(children),
                     )
                     .children(link_chip)
+                    .children(self.uploaded_unpasted_banner(&tokens, cx))
                     // 广播开着时在窗格右上角常驻提示：同一段输入会进到这个标签的每个窗格。
                     .when(broadcast, |d| {
                         d.child(
@@ -9112,10 +9214,18 @@ mod protocol_session_tests {
         Pane::with_parts(pump, Box::new(WriteCounter(counter)), events, Some(1), None)
     }
 
+    fn app_lock_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 锁屏（V2-U26）：窗格是用户输入进会话的唯一出口，锁着时键入、粘贴、快捷命令、广播全被丢掉，
     /// 解锁后恢复；锁定本身不动会话（状态仍是 Live）。
     #[test]
     fn user_input_is_dropped_while_the_app_is_locked_and_flows_again_after() {
+        let _lock = app_lock_test_guard();
         let counter = Arc::new(AtomicUsize::new(0));
         let mut pane = pane_counting_writes(Arc::clone(&counter));
         pane.write(b"ls\r");
@@ -9139,6 +9249,7 @@ mod protocol_session_tests {
     /// 广播输入（和快捷命令 / 撰写栏发给“整个标签”）走的是同一个出口：锁着时每个窗格都收不到。
     #[test]
     fn a_broadcast_reaches_no_pane_while_the_app_is_locked() {
+        let _lock = app_lock_test_guard();
         let counters: Vec<Arc<AtomicUsize>> =
             (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         let mut panes: Vec<Pane> = counters
@@ -9159,6 +9270,130 @@ mod protocol_session_tests {
         }
         assert_eq!(total(&counters), 3, "锁着时三个窗格一个都没收到");
         crate::app_lock::set_locked(false);
+    }
+
+    #[gpui::test]
+    fn uploaded_image_paste_reports_actual_write_outcome_and_guards_generation_scroll_and_selection(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use super::{Selection, Tab, TerminalWorkspace};
+        struct UnlockGuard;
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                crate::app_lock::set_locked(false);
+            }
+        }
+
+        let _lock = app_lock_test_guard();
+        let counter = Arc::new(AtomicUsize::new(0));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            let mut ws = TerminalWorkspace::new(window, cx, "t2-test".to_owned());
+            let pane = pane_counting_writes(Arc::clone(&counter));
+            ws.tabs.push(Tab::new("t2".to_owned(), pane));
+            ws
+        });
+
+        let sample_sel = Selection {
+            alt_screen: false,
+            anchor: (0, 0),
+            head: (0, 4),
+        };
+        let path = vec!["/tmp/zeeterm-paste-test.png".to_owned()];
+
+        window
+            .update(cx, |ws, _, _| {
+                {
+                    let pane = &mut ws.tabs.items_mut()[0].panes[0];
+                    for i in 0..80 {
+                        pane.pump_mut()
+                            .on_data(1, format!("line {i}\r\n").as_bytes());
+                    }
+                    pane.refresh();
+                    pane.pump_mut().scroll(5);
+                    pane.refresh();
+                    assert!(pane.pump().display_offset() > 0, "测试准备：先滚入回滚区");
+                }
+                let pane_id = ws.tabs.items()[0].panes[0].id;
+                let pane_gen = ws.tabs.items()[0].panes[0].generation;
+
+                // 1. 锁屏：write_as 被拒，不能提示成功，不能滚到底部，不能清选区。
+                {
+                    let _unlock = UnlockGuard;
+                    crate::app_lock::set_locked(true);
+                    ws.selection = Some(sample_sel);
+                    ws.apply_uploaded_image_paths(pane_id, pane_gen, &path);
+                    assert_eq!(counter.load(Ordering::SeqCst), 0, "锁屏不能写入终端");
+                    let notice = ws.take_status_notice().expect("应有状态提示");
+                    assert!(
+                        notice.text.contains("没有粘贴") && notice.text.contains(&path[0]),
+                        "锁屏被拒应提示「图片已上传，但没有粘贴」加路径，实际 = {:?}",
+                        notice.text
+                    );
+                    assert!(
+                        ws.tabs.items()[0].panes[0].pump().display_offset() > 0,
+                        "没贴进去时不能滚到底部"
+                    );
+                    assert_eq!(ws.selection, Some(sample_sel), "没贴进去时不能清掉选区");
+                }
+
+                // 2. rz / sz 占用：同样拒绝粘贴，不滚底、不清选区。
+                ws.tabs.items_mut()[0].panes[0].zmodem_phase = Some(
+                    super::zmodem_ops::PaneZmodem::Picking(zeeterm_core::zmodem::ZmodemDirection::Send),
+                );
+                ws.apply_uploaded_image_paths(pane_id, pane_gen, &path);
+                assert_eq!(counter.load(Ordering::SeqCst), 0, "rz/sz 占用不能写入终端");
+                let notice = ws.take_status_notice().expect("应有状态提示");
+                assert!(
+                    notice.text.contains("没有粘贴") && notice.text.contains(&path[0]),
+                    "rz/sz 占用应提示未粘贴加路径，实际 = {:?}",
+                    notice.text
+                );
+                assert!(ws.tabs.items()[0].panes[0].pump().display_offset() > 0);
+                assert_eq!(ws.selection, Some(sample_sel));
+                ws.tabs.items_mut()[0].panes[0].zmodem_phase = None;
+
+                // 3. 上传期间重连（代次变了）：不能自动贴进新连接。
+                ws.tabs.items_mut()[0].panes[0].generation = pane_gen + 1;
+                ws.apply_uploaded_image_paths(pane_id, pane_gen, &path);
+                assert_eq!(counter.load(Ordering::SeqCst), 0, "重连换代后不能贴进新连接");
+                let notice = ws.take_status_notice().expect("应有状态提示");
+                assert!(
+                    notice.text.contains("没有粘贴") && notice.text.contains(&path[0]),
+                    "重连换代应提示未粘贴加路径，实际 = {:?}",
+                    notice.text
+                );
+                assert!(ws.tabs.items()[0].panes[0].pump().display_offset() > 0);
+                assert_eq!(ws.selection, Some(sample_sel));
+
+                // 4. 窗格已关（id 不存在）：提示已上传但未粘贴，含路径，并可复制路径。
+                ws.apply_uploaded_image_paths(pane_id + 999, pane_gen, &path);
+                let notice = ws.take_status_notice().expect("应有状态提示");
+                assert!(
+                    notice.text.contains("没有粘贴") && notice.text.contains(&path[0]),
+                    "窗格已关应提示未粘贴加路径，实际 = {:?}",
+                    notice.text
+                );
+                assert_eq!(ws.uploaded_unpasted.as_deref(), Some(path[0].as_str()));
+
+                // 5. 正常情况：代次一致且未锁未占用 → 写入终端、滚到底部、清空选区、收起未粘贴条并提示成功。
+                let cur_gen = ws.tabs.items()[0].panes[0].generation;
+                ws.apply_uploaded_image_paths(pane_id, cur_gen, &path);
+                assert_eq!(counter.load(Ordering::SeqCst), 1, "正常情况应写入一次");
+                let notice = ws.take_status_notice().expect("应有成功提示");
+                assert!(
+                    notice.text.contains("已上传图片并粘贴路径") && notice.text.contains(&path[0]),
+                    "正常应提示已上传并粘贴路径，实际 = {:?}",
+                    notice.text
+                );
+                assert_eq!(ws.uploaded_unpasted, None);
+                assert_eq!(ws.tabs.items()[0].panes[0].pump().display_offset(), 0);
+                assert_eq!(ws.selection, None);
+            })
+            .expect("window");
     }
 
     fn pane_with(counter: Arc<AtomicUsize>) -> Pane {
