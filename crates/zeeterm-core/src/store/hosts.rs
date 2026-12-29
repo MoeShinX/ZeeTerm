@@ -13,6 +13,26 @@ use crate::store::db::Database;
 /// 拨号链最多几跳（含目标那一跳）。设计文档 4.2 定的是 5 级跳板机。
 pub const MAX_CHAIN_HOPS: usize = 5;
 
+/// 保存主机时对它的密码凭据要做的事（见 [`Database::host_save_with_credential`]）。
+/// 不实现 `Debug`：里面的凭据草稿可能带明文密码。
+pub enum HostCredentialChange {
+    /// 不动凭据。
+    None,
+    /// 新建一条凭据并关联到主机。
+    Create(crate::model::IdentityDraft),
+    /// 修改已有凭据（覆盖密码，或 `secret: None` 只改名）。
+    Update(crate::model::IdentityDraft),
+}
+
+/// [`Database::host_save_with_credential`] 失败在哪一步（两步都在同一个事务里，失败都不落库）。
+#[derive(Debug)]
+pub enum HostCredentialSaveError {
+    /// 处理凭据时失败。
+    Credential(ZeetermError),
+    /// 存主机时失败。
+    Host(ZeetermError),
+}
+
 /// 连接一台主机需要的全部信息。
 ///
 /// **不要把这个结构体交给前端**：`auth` 里可能有明文密码或私钥内容。
@@ -73,6 +93,42 @@ impl Database {
         requested: Option<&ProtocolSettings>,
     ) -> Result<(Host, ProtocolSettings), ZeetermError> {
         self.with_conn_write(|conn| Self::host_save_in(conn, draft, requested))
+    }
+
+    /// 在**一个事务**里先处理主机的密码凭据（新建 / 覆盖 / 改名），再存主机（U79 D2）。
+    /// 任何一步失败，全部不生效：主机没存成时密码不会已经被改掉。规则和校验与
+    /// [`Database::identity_save`]、[`Database::host_save`] 是同一份（`*_in`）。
+    ///
+    /// 新建的凭据自动关联到主机（覆盖 `draft.identity_id`）。错误带着失败在哪一步，
+    /// 界面据此把错误放在对应的字段上。错误里不含密码。
+    pub fn host_save_with_credential(
+        &self,
+        change: &HostCredentialChange,
+        draft: &HostDraft,
+    ) -> Result<Host, HostCredentialSaveError> {
+        let host_step = std::cell::Cell::new(false);
+        self.with_conn_write(|conn| {
+            let mut draft = draft.clone();
+            match change {
+                HostCredentialChange::None => {}
+                HostCredentialChange::Create(identity) => {
+                    let made = Self::identity_save_in(conn, identity)?;
+                    draft.identity_id = Some(made.id);
+                }
+                HostCredentialChange::Update(identity) => {
+                    Self::identity_save_in(conn, identity)?;
+                }
+            }
+            host_step.set(true);
+            Self::host_save_in(conn, &draft, draft.protocol.as_ref()).map(|(host, _)| host)
+        })
+        .map_err(|err| {
+            if host_step.get() {
+                HostCredentialSaveError::Host(err)
+            } else {
+                HostCredentialSaveError::Credential(err)
+            }
+        })
     }
 
     /// 在**已经开着的事务**里新建 / 修改一台主机（校验和 [`Database::host_save`] 完全一样）。
