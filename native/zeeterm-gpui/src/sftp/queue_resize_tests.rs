@@ -796,3 +796,182 @@ fn history_header_content_never_overlaps_clear_button_across_widths(cx: &mut Tes
     }
     cx.update(|cx| crate::i18n::set(prev_lang, cx));
 }
+
+/// U78 返工 R2：停靠 180/320/360/420 与独立窗口 640、中英文下，活跃行（失败/进行中/大小未知/
+/// 等待重连/排队）和展开后的历史行（普通/目录+跳过/已取消）的文件名宽度至少 40px，且按钮不溢出所在行。
+#[gpui::test]
+fn queue_row_names_stay_readable_across_widths_and_languages(cx: &mut TestAppContext) {
+    use zeeterm_core::sftp::transfer::TransferState;
+
+    let Some((_guard, h)) = Harness::open(cx) else {
+        return;
+    };
+    h.with(cx, |view, cx| {
+        // 放高队列区，确保所有行都画出来，能拿到实际 bounds。
+        view.queue_height = Some(620.0);
+        view.queue_history_open = true;
+
+        // 失败
+        view.transfers.push(sample_transfer(
+            701,
+            "db-snapshot.sql.gz",
+            TransferState::Failed("Permission denied".into()),
+            12_400_000,
+            84_000_000,
+        ));
+        // 进行中（带总字节）
+        view.transfers.push(sample_transfer(
+            702,
+            "server-pkg-2.4.tar.gz",
+            TransferState::Running,
+            994_000_000,
+            1_460_000_000,
+        ));
+        // 进行中（大小未知：total_bytes = 0）
+        view.transfers.push(sample_transfer(
+            703,
+            "stream-export.log",
+            TransferState::Running,
+            5_120_000,
+            0,
+        ));
+        // 等待重连
+        view.transfers.push(sample_transfer(
+            704,
+            "reconnecting-backup.tar",
+            TransferState::WaitingReconnect,
+            120_000_000,
+            500_000_000,
+        ));
+        // 排队中
+        view.transfers.push(sample_transfer(
+            705,
+            "worker-image.tar",
+            TransferState::Queued,
+            0,
+            412_000_000,
+        ));
+        // 历史：普通下载完成
+        view.transfers.push(sample_transfer(
+            706,
+            "app-bundle-1.1.8.tar.gz",
+            TransferState::Done,
+            362_000_000,
+            362_000_000,
+        ));
+        // 历史：目录完成且带跳过标记
+        let mut skipped_dir = sample_transfer(
+            707,
+            "config-bundle",
+            TransferState::Done,
+            48_000_000,
+            60_000_000,
+        );
+        skipped_dir.total_files = 14;
+        skipped_dir.done_files = 14;
+        skipped_dir.skipped_files = 1;
+        skipped_dir.skipped_bytes = 12_000_000;
+        skipped_dir.skipped_notes = 1;
+        view.transfers.push(skipped_dir);
+        // 历史：已取消
+        view.transfers.push(sample_transfer(
+            708,
+            "old-log.tar.gz",
+            TransferState::Cancelled,
+            4_000_000,
+            90_000_000,
+        ));
+        cx.notify();
+    });
+
+    let prev_lang = crate::i18n::current();
+    for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+        cx.update(|cx| crate::i18n::set(lang, cx));
+        for (dock, width) in [
+            (true, 180.0_f32),
+            (true, 320.0),
+            (true, 360.0),
+            (true, 420.0),
+            (false, 640.0),
+        ] {
+            cx.simulate_window_resize(h.window.into(), size(px(width), px(900.0)));
+            h.with(cx, |view, cx| {
+                view.dock = dock;
+                cx.notify();
+            });
+            for _ in 0..4 {
+                h.draw(cx);
+            }
+            let mut vcx = h.vcx(cx);
+            let rows: &[(u64, &'static str, &'static str, &[&'static str])] = &[
+                (
+                    701,
+                    "sftp-xfer-701",
+                    "xfer-name-701",
+                    &["xfer-retry-701", "xfer-remove-701"],
+                ),
+                (
+                    702,
+                    "sftp-xfer-702",
+                    "xfer-name-702",
+                    &["xfer-pause-702", "xfer-cancel-702"],
+                ),
+                (
+                    703,
+                    "sftp-xfer-703",
+                    "xfer-name-703",
+                    &["xfer-pause-703", "xfer-cancel-703"],
+                ),
+                (704, "sftp-xfer-704", "xfer-name-704", &["xfer-cancel-704"]),
+                (
+                    705,
+                    "sftp-xfer-705",
+                    "xfer-name-705",
+                    &["xfer-pause-705", "xfer-cancel-705"],
+                ),
+                (
+                    706,
+                    "sftp-xfer-706",
+                    "xfer-name-706",
+                    &["xfer-open-folder-706", "xfer-detail-toggle-706"],
+                ),
+                (
+                    707,
+                    "sftp-xfer-707",
+                    "xfer-name-707",
+                    &["xfer-open-folder-707", "xfer-detail-toggle-707"],
+                ),
+                (
+                    708,
+                    "sftp-xfer-708",
+                    "xfer-name-708",
+                    &["xfer-retry-708", "xfer-detail-toggle-708"],
+                ),
+            ];
+            for &(id, row_sel, name_sel, btns) in rows {
+                let row_bounds = vcx
+                    .debug_bounds(row_sel)
+                    .unwrap_or_else(|| panic!("{lang:?} dock={dock} width={width}: 找不到行 {id}"));
+                let name_bounds = vcx.debug_bounds(name_sel).unwrap_or_else(|| {
+                    panic!("{lang:?} dock={dock} width={width}: 找不到文件名 {id}")
+                });
+                assert!(
+                    f32::from(name_bounds.size.width) >= 40.0,
+                    "{lang:?} dock={dock} width={width} id={id}: 文件名宽度仅 {}px (< 40px)",
+                    f32::from(name_bounds.size.width)
+                );
+                for &btn_sel in btns {
+                    if let Some(btn) = vcx.debug_bounds(btn_sel) {
+                        assert!(
+                            f32::from(btn.right()) <= f32::from(row_bounds.right()) + 1.0,
+                            "{lang:?} dock={dock} width={width} id={id} btn={btn_sel}: 右沿 {} 超出行右沿 {}",
+                            f32::from(btn.right()),
+                            f32::from(row_bounds.right())
+                        );
+                    }
+                }
+            }
+        }
+    }
+    cx.update(|cx| crate::i18n::set(prev_lang, cx));
+}
