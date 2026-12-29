@@ -743,59 +743,58 @@ fn history_header_content_never_overlaps_clear_button_across_widths(cx: &mut Tes
         cx.notify();
     });
 
-    let prev_lang = crate::i18n::current();
     for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
-        cx.update(|cx| crate::i18n::set(lang, cx));
-        for (dock, width) in [
-            (true, 180.0_f32),
-            (true, 320.0),
-            (true, 360.0),
-            (true, 420.0),
-            (false, 640.0),
-        ] {
-            cx.simulate_window_resize(h.window.into(), size(px(width), px(700.0)));
-            h.with(cx, |view, cx| {
-                view.dock = dock;
-                cx.notify();
-            });
-            for _ in 0..4 {
-                h.draw(cx);
-            }
-            let mut vcx = h.vcx(cx);
-            let clear = vcx
-                .debug_bounds("sftp-clear-finished")
-                .expect("清除历史按钮");
-            let clear_left = f32::from(clear.left());
-            let clear_right = f32::from(clear.right());
-            assert!(
-                clear_right <= width + 1.0,
-                "{lang:?} dock={dock} width={width}: 清除按钮右沿 {clear_right} 超出窗口"
-            );
-            let summary = vcx
-                .debug_bounds("sftp-history-summary")
-                .expect("历史摘要文字");
-            assert!(
-                f32::from(summary.right()) <= clear_left + 1.0,
-                "{lang:?} dock={dock} width={width}: 历史摘要右沿 {} 超过清除按钮左沿 {clear_left}",
-                f32::from(summary.right())
-            );
-            if let Some(skipped) = vcx.debug_bounds("sftp-history-skipped") {
+        crate::i18n::with_test_lang(lang, || {
+            for (dock, width) in [
+                (true, 180.0_f32),
+                (true, 320.0),
+                (true, 360.0),
+                (true, 420.0),
+                (false, 640.0),
+            ] {
+                cx.simulate_window_resize(h.window.into(), size(px(width), px(700.0)));
+                h.with(cx, |view, cx| {
+                    view.dock = dock;
+                    cx.notify();
+                });
+                for _ in 0..4 {
+                    h.draw(cx);
+                }
+                let mut vcx = h.vcx(cx);
+                let clear = vcx
+                    .debug_bounds("sftp-clear-finished")
+                    .expect("清除历史按钮");
+                let clear_left = f32::from(clear.left());
+                let clear_right = f32::from(clear.right());
                 assert!(
-                    f32::from(skipped.right()) <= clear_left + 1.0,
-                    "{lang:?} dock={dock} width={width}: 跳过提示右沿 {} 超过清除按钮左沿 {clear_left}",
-                    f32::from(skipped.right())
+                    clear_right <= width + 1.0,
+                    "{lang:?} dock={dock} width={width}: 清除按钮右沿 {clear_right} 超出窗口"
                 );
-            }
-            if let Some(recent) = vcx.debug_bounds("sftp-history-recent") {
+                let summary = vcx
+                    .debug_bounds("sftp-history-summary")
+                    .expect("历史摘要文字");
                 assert!(
-                    f32::from(recent.right()) <= clear_left + 1.0,
-                    "{lang:?} dock={dock} width={width}: 最近文件名右沿 {} 超过清除按钮左沿 {clear_left}",
-                    f32::from(recent.right())
+                    f32::from(summary.right()) <= clear_left + 1.0,
+                    "{lang:?} dock={dock} width={width}: 历史摘要右沿 {} 超过清除按钮左沿 {clear_left}",
+                    f32::from(summary.right())
                 );
+                if let Some(skipped) = vcx.debug_bounds("sftp-history-skipped") {
+                    assert!(
+                        f32::from(skipped.right()) <= clear_left + 1.0,
+                        "{lang:?} dock={dock} width={width}: 跳过提示右沿 {} 超过清除按钮左沿 {clear_left}",
+                        f32::from(skipped.right())
+                    );
+                }
+                if let Some(recent) = vcx.debug_bounds("sftp-history-recent") {
+                    assert!(
+                        f32::from(recent.right()) <= clear_left + 1.0,
+                        "{lang:?} dock={dock} width={width}: 最近文件名右沿 {} 超过清除按钮左沿 {clear_left}",
+                        f32::from(recent.right())
+                    );
+                }
             }
-        }
+        });
     }
-    cx.update(|cx| crate::i18n::set(prev_lang, cx));
 }
 
 /// U78 返工 R2：停靠 180/320/360/420 与独立窗口 640、中英文下，活跃行（失败/进行中/大小未知/
@@ -885,94 +884,93 @@ fn queue_row_names_stay_readable_across_widths_and_languages(cx: &mut TestAppCon
         cx.notify();
     });
 
-    let prev_lang = crate::i18n::current();
     for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
-        cx.update(|cx| crate::i18n::set(lang, cx));
-        for (dock, width) in [
-            (true, 180.0_f32),
-            (true, 320.0),
-            (true, 360.0),
-            (true, 420.0),
-            (false, 640.0),
-        ] {
-            cx.simulate_window_resize(h.window.into(), size(px(width), px(900.0)));
-            h.with(cx, |view, cx| {
-                view.dock = dock;
-                cx.notify();
-            });
-            for _ in 0..4 {
-                h.draw(cx);
-            }
-            let mut vcx = h.vcx(cx);
-            let rows: &[(u64, &'static str, &'static str, &[&'static str])] = &[
-                (
-                    701,
-                    "sftp-xfer-701",
-                    "xfer-name-701",
-                    &["xfer-retry-701", "xfer-remove-701"],
-                ),
-                (
-                    702,
-                    "sftp-xfer-702",
-                    "xfer-name-702",
-                    &["xfer-pause-702", "xfer-cancel-702"],
-                ),
-                (
-                    703,
-                    "sftp-xfer-703",
-                    "xfer-name-703",
-                    &["xfer-pause-703", "xfer-cancel-703"],
-                ),
-                (704, "sftp-xfer-704", "xfer-name-704", &["xfer-cancel-704"]),
-                (
-                    705,
-                    "sftp-xfer-705",
-                    "xfer-name-705",
-                    &["xfer-pause-705", "xfer-cancel-705"],
-                ),
-                (
-                    706,
-                    "sftp-xfer-706",
-                    "xfer-name-706",
-                    &["xfer-open-folder-706", "xfer-detail-toggle-706"],
-                ),
-                (
-                    707,
-                    "sftp-xfer-707",
-                    "xfer-name-707",
-                    &["xfer-open-folder-707", "xfer-detail-toggle-707"],
-                ),
-                (
-                    708,
-                    "sftp-xfer-708",
-                    "xfer-name-708",
-                    &["xfer-retry-708", "xfer-detail-toggle-708"],
-                ),
-            ];
-            for &(id, row_sel, name_sel, btns) in rows {
-                let row_bounds = vcx
-                    .debug_bounds(row_sel)
-                    .unwrap_or_else(|| panic!("{lang:?} dock={dock} width={width}: 找不到行 {id}"));
-                let name_bounds = vcx.debug_bounds(name_sel).unwrap_or_else(|| {
-                    panic!("{lang:?} dock={dock} width={width}: 找不到文件名 {id}")
+        crate::i18n::with_test_lang(lang, || {
+            for (dock, width) in [
+                (true, 180.0_f32),
+                (true, 320.0),
+                (true, 360.0),
+                (true, 420.0),
+                (false, 640.0),
+            ] {
+                cx.simulate_window_resize(h.window.into(), size(px(width), px(900.0)));
+                h.with(cx, |view, cx| {
+                    view.dock = dock;
+                    cx.notify();
                 });
-                assert!(
-                    f32::from(name_bounds.size.width) >= 40.0,
-                    "{lang:?} dock={dock} width={width} id={id}: 文件名宽度仅 {}px (< 40px)",
-                    f32::from(name_bounds.size.width)
-                );
-                for &btn_sel in btns {
-                    if let Some(btn) = vcx.debug_bounds(btn_sel) {
-                        assert!(
-                            f32::from(btn.right()) <= f32::from(row_bounds.right()) + 1.0,
-                            "{lang:?} dock={dock} width={width} id={id} btn={btn_sel}: 右沿 {} 超出行右沿 {}",
-                            f32::from(btn.right()),
-                            f32::from(row_bounds.right())
-                        );
+                for _ in 0..4 {
+                    h.draw(cx);
+                }
+                let mut vcx = h.vcx(cx);
+                let rows: &[(u64, &'static str, &'static str, &[&'static str])] = &[
+                    (
+                        701,
+                        "sftp-xfer-701",
+                        "xfer-name-701",
+                        &["xfer-retry-701", "xfer-remove-701"],
+                    ),
+                    (
+                        702,
+                        "sftp-xfer-702",
+                        "xfer-name-702",
+                        &["xfer-pause-702", "xfer-cancel-702"],
+                    ),
+                    (
+                        703,
+                        "sftp-xfer-703",
+                        "xfer-name-703",
+                        &["xfer-pause-703", "xfer-cancel-703"],
+                    ),
+                    (704, "sftp-xfer-704", "xfer-name-704", &["xfer-cancel-704"]),
+                    (
+                        705,
+                        "sftp-xfer-705",
+                        "xfer-name-705",
+                        &["xfer-pause-705", "xfer-cancel-705"],
+                    ),
+                    (
+                        706,
+                        "sftp-xfer-706",
+                        "xfer-name-706",
+                        &["xfer-open-folder-706", "xfer-detail-toggle-706"],
+                    ),
+                    (
+                        707,
+                        "sftp-xfer-707",
+                        "xfer-name-707",
+                        &["xfer-open-folder-707", "xfer-detail-toggle-707"],
+                    ),
+                    (
+                        708,
+                        "sftp-xfer-708",
+                        "xfer-name-708",
+                        &["xfer-retry-708", "xfer-detail-toggle-708"],
+                    ),
+                ];
+                for &(id, row_sel, name_sel, btns) in rows {
+                    let row_bounds = vcx.debug_bounds(row_sel).unwrap_or_else(|| {
+                        panic!("{lang:?} dock={dock} width={width}: 找不到行 {id}")
+                    });
+                    let name_bounds = vcx.debug_bounds(name_sel).unwrap_or_else(|| {
+                        panic!("{lang:?} dock={dock} width={width}: 找不到文件名 {id}")
+                    });
+                    assert!(
+                        f32::from(name_bounds.size.width) >= 40.0,
+                        "{lang:?} dock={dock} width={width} id={id}: 文件名宽度仅 {}px (< 40px)",
+                        f32::from(name_bounds.size.width)
+                    );
+                    for &btn_sel in btns {
+                        if let Some(btn) = vcx.debug_bounds(btn_sel) {
+                            assert!(
+                                f32::from(btn.right()) <= f32::from(row_bounds.right()) + 1.0,
+                                "{lang:?} dock={dock} width={width} id={id} btn={btn_sel}: 右沿 {} 超出行右沿 {}",
+                                f32::from(btn.right()),
+                                f32::from(row_bounds.right())
+                            );
+                        }
                     }
                 }
             }
-        }
+        });
     }
-    cx.update(|cx| crate::i18n::set(prev_lang, cx));
 }

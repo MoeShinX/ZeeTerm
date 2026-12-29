@@ -2195,9 +2195,6 @@ pub struct SftpDemo {
     /// 传输 / 操作完成后两栏各自的「待刷新」（合并刷新、用户切换优先，见 `auto_refresh`）。
     remote_auto: auto_refresh::AutoRefresh,
     local_auto: auto_refresh::AutoRefresh,
-    /// 测试用：两栏实际发出的自动刷新次数（远端、本地）。
-    #[cfg(test)]
-    auto_refresh_issued: [u32; 2],
     /// 「下载到…」确认目录的请求序号。
     probe_gate: SeqGate,
     /// 冲突面板里「重命名」用的名字。
@@ -2405,8 +2402,6 @@ impl SftpDemo {
             local_gate: SeqGate::default(),
             remote_auto: auto_refresh::AutoRefresh::default(),
             local_auto: auto_refresh::AutoRefresh::default(),
-            #[cfg(test)]
-            auto_refresh_issued: [0; 2],
             probe_gate: SeqGate::default(),
             conflict_name_input,
             engine: None,

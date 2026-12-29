@@ -87,8 +87,32 @@ pub(crate) struct I18n;
 
 impl Global for I18n {}
 
+// 测试线程隔离的语言覆盖：并行跑测试时切英文不会影响别的线程上的中文断言。
+#[cfg(test)]
+thread_local! {
+    static TEST_LANG: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
+}
+
+/// 在当前测试线程内临时切换语言，离开作用域（含 panic）自动还原。
+#[cfg(test)]
+pub(crate) fn with_test_lang<R>(lang: Lang, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Lang>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_LANG.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_LANG.with(|cell| cell.replace(Some(lang)));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// 现在生效的语言。
 pub(crate) fn current() -> Lang {
+    #[cfg(test)]
+    if let Some(lang) = TEST_LANG.with(std::cell::Cell::get) {
+        return lang;
+    }
     Lang::from_u8(CURRENT.load(Relaxed))
 }
 
