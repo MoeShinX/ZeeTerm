@@ -746,6 +746,33 @@ impl SftpDemo {
                     self.queue_height = Some(px_val);
                 }
             }
+            // left_remote_demo:<host_id>:<label>：仅调试截图用，把左栏切到指定服务器（夹具模式下离线就绪）。
+            "left_remote_demo" => {
+                let id: i64 = arg(0).parse().map_err(|_| "host_id 不是数字")?;
+                let label = if arg(1).is_empty() {
+                    format!("server-{id}")
+                } else {
+                    arg(1).to_owned()
+                };
+                self.local_hidden = false;
+                self.request_left_target(
+                    super::left_remote::LeftTarget::Host { id, label },
+                    window,
+                    cx,
+                );
+            }
+            // left_picker_open / left_picker_close：仅调试截图用，打开/关闭左栏来源选择器。
+            "left_picker_open" => {
+                self.local_hidden = false;
+                self.open_left_picker(window, cx);
+            }
+            "left_picker_close" => {
+                self.close_left_picker(window, cx);
+            }
+            // seed_dual_queue：仅调试截图用，在左右两个视图里塞跨服务器传输行，验证合并队列与主机路径。
+            "seed_dual_queue" => {
+                self.seed_dual_queue_demo(cx);
+            }
             other => return Err(format!("sftp_ui 不认识 {other:?}")),
         }
         cx.notify();
@@ -987,6 +1014,137 @@ impl SftpDemo {
                 }
             }
         }
+    }
+
+    /// 双服务器合并队列离线演示数据（仅 debug 构建，用于 N1 截图验证）。
+    #[cfg(debug_assertions)]
+    fn seed_dual_queue_demo(&mut self, cx: &mut Context<Self>) {
+        use std::time::{Duration, Instant};
+        use zeeterm_core::sftp::transfer::{Direction, TransferState};
+
+        let now = Instant::now();
+        let right_host = self.host_label.clone();
+        let left_host = self
+            .left_remote
+            .as_ref()
+            .map_or_else(|| "web-1".to_owned(), |l| l.host_label.clone());
+
+        let make = |id: u64,
+                    name: &str,
+                    src_host: &str,
+                    dst_host: &str,
+                    src: &str,
+                    dst: &str,
+                    state: TransferState,
+                    done: u64,
+                    total: u64,
+                    speed: u64,
+                    eta: Option<u64>,
+                    elapsed_secs: Option<u64>,
+                    finished_ago_secs: Option<u64>| {
+            let mut row = super::TransferRow::new(
+                id,
+                name.to_owned(),
+                Direction::RemoteCopy,
+                None,
+                src.to_owned(),
+                dst.to_owned(),
+            );
+            row.source_host = Some(src_host.to_owned());
+            row.target_host = Some(dst_host.to_owned());
+            row.state = state;
+            row.total_files = 1;
+            row.done_files = u64::from(matches!(row.state, TransferState::Done));
+            row.done_bytes = done;
+            row.total_bytes = total;
+            row.speed_bps = speed;
+            row.eta_secs = eta;
+            if let Some(ago) = finished_ago_secs {
+                let fin = now.checked_sub(Duration::from_secs(ago)).unwrap_or(now);
+                row.finished = Some(fin);
+                if let Some(el) = elapsed_secs {
+                    row.started = fin.checked_sub(Duration::from_secs(el)).unwrap_or(fin);
+                }
+            }
+            row
+        };
+
+        self.transfers.clear();
+        self.queue_expanded_history.clear();
+        self.queue_open = true;
+        self.queue_history_open = true;
+
+        // 左 → 右（存放在右视图引擎里）
+        self.transfers.push(make(
+            9301,
+            "release-2026.tar.gz",
+            &left_host,
+            &right_host,
+            "/srv/www/release-2026.tar.gz",
+            "/srv/data/release-2026.tar.gz",
+            TransferState::Running,
+            84_000_000,
+            128_000_000,
+            14_500_000,
+            Some(3),
+            None,
+            None,
+        ));
+        self.transfers.push(make(
+            9302,
+            "nginx.conf",
+            &left_host,
+            &right_host,
+            "/srv/www/nginx.conf",
+            "/srv/data/nginx.conf",
+            TransferState::Done,
+            4_096,
+            4_096,
+            0,
+            None,
+            Some(1),
+            Some(12),
+        ));
+        self.queue_expanded_history.insert(9302);
+
+        // 右 → 左（存放在左视图引擎里）
+        if let Some(left) = self.left_remote_entity() {
+            left.update(cx, |child, _| {
+                child.transfers.clear();
+                child.transfers.push(make(
+                    9303,
+                    "db-backup.sql.gz",
+                    &right_host,
+                    &left_host,
+                    "/srv/data/db-backup.sql.gz",
+                    "/srv/www/db-backup.sql.gz",
+                    TransferState::Paused,
+                    32_000_000,
+                    96_000_000,
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+                child.transfers.push(make(
+                    9304,
+                    "schema-v4.sql",
+                    &right_host,
+                    &left_host,
+                    "/srv/data/schema-v4.sql",
+                    "/srv/www/schema-v4.sql",
+                    TransferState::Done,
+                    28_672,
+                    28_672,
+                    0,
+                    None,
+                    Some(2),
+                    Some(30),
+                ));
+                child.sync_install_state();
+            });
+        }
+        self.sync_install_state();
     }
 }
 
