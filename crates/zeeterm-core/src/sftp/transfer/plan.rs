@@ -118,9 +118,14 @@ pub(crate) fn plan_upload_with(
     // 目标根本身也要建（"拖目录 a 到 /remote" 的落点是 /remote/a，它可能不存在；
     // M3-1 的测试传进的都是已存在的临时目录，没踩到这条）。create_target_dir
     // 对"已存在"是成功的，所以多建一次没有代价。
-    plan.dirs.push(remote_target.to_owned());
+    let mut seen_dirs = std::collections::HashSet::new();
+    if seen_dirs.insert(remote_target.to_owned()) {
+        plan.dirs.push(remote_target.to_owned());
+    }
     for dir in &tree.empty_dirs {
-        plan.dirs.push(remote_path::join(remote_target, dir));
+        push_dir_with_ancestors(&mut plan.dirs, &mut seen_dirs, dir, |rel| {
+            remote_path::join(remote_target, rel)
+        });
         plan.notes.push(
             Reason::new(
                 reason_keys::XFER_NOTE_EMPTY_DIR,
@@ -129,13 +134,12 @@ pub(crate) fn plan_upload_with(
             .with("dir", dir),
         );
     }
-    // 所有文件的父目录都要建。
+    // 所有文件的父目录及其全部中间祖先都要按父先子后建出来。
     for file in &tree.files {
         if let Some(parent) = parent_of_relative(&file.relative) {
-            let dir = remote_path::join(remote_target, &parent);
-            if !plan.dirs.contains(&dir) {
-                plan.dirs.push(dir);
-            }
+            push_dir_with_ancestors(&mut plan.dirs, &mut seen_dirs, &parent, |rel| {
+                remote_path::join(remote_target, rel)
+            });
         }
     }
     for skipped in &tree.skipped_links {
@@ -480,7 +484,11 @@ pub(crate) fn plan_local_copy_with(
         return Err(dir_needs_recursive());
     }
     let tree = local::walk_local_tree_with(source, max_depth, cancelled)?;
-    plan.dirs.push(target.display().to_string());
+    let mut seen_dirs = std::collections::HashSet::new();
+    let root_dir = target.display().to_string();
+    if seen_dirs.insert(root_dir.clone()) {
+        plan.dirs.push(root_dir);
+    }
     let join = |relative: &str| -> PathBuf {
         let mut path = target.to_path_buf();
         for part in relative.split('/').filter(|part| !part.is_empty()) {
@@ -489,14 +497,15 @@ pub(crate) fn plan_local_copy_with(
         path
     };
     for dir in &tree.empty_dirs {
-        plan.dirs.push(join(dir).display().to_string());
+        push_dir_with_ancestors(&mut plan.dirs, &mut seen_dirs, dir, |rel| {
+            join(rel).display().to_string()
+        });
     }
     for file in &tree.files {
         if let Some(parent) = parent_of_relative(&file.relative) {
-            let dir = join(&parent).display().to_string();
-            if !plan.dirs.contains(&dir) {
-                plan.dirs.push(dir);
-            }
+            push_dir_with_ancestors(&mut plan.dirs, &mut seen_dirs, &parent, |rel| {
+                join(rel).display().to_string()
+            });
         }
     }
     for skipped in &tree.skipped_links {
@@ -530,6 +539,27 @@ fn local_dir_entries(dir: &Path) -> Vec<(String, bool)> {
             })
             .collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+/// 把相对目录路径（如 `src/main/java`）从浅到深的每一层祖先拼成目标路径并去重加入 `dirs`。
+/// 用集合去重避免大目录树下 `Vec::contains` 退化，且天然保证父目录排在子目录前面。
+fn push_dir_with_ancestors(
+    dirs: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    relative: &str,
+    mut join_target: impl FnMut(&str) -> String,
+) {
+    let mut prefix = String::new();
+    for part in relative.split('/').filter(|part| !part.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let dir = join_target(&prefix);
+        if seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
     }
 }
 
@@ -1096,5 +1126,145 @@ mod tests {
             .await
             .expect_err("太深要报错");
         assert!(tree_too_deep_key(&err), "{err:?}");
+    }
+
+    #[test]
+    fn upload_and_local_copy_plans_include_all_ancestor_dirs_in_parent_first_order() {
+        let root = crate::test_util::TestDir::new("plan-ancestors");
+        std::fs::create_dir_all(root.join("top").join("leaf")).unwrap();
+        std::fs::write(root.join("top").join("leaf").join("data.bin"), b"123").unwrap();
+        std::fs::create_dir_all(root.join("src").join("main").join("java")).unwrap();
+        std::fs::write(
+            root.join("src").join("main").join("java").join("App.java"),
+            b"class App {}",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src")
+                .join("main")
+                .join("java")
+                .join("Helper.java"),
+            b"class Helper {}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src").join("main").join("resources")).unwrap();
+        std::fs::write(
+            root.join("src")
+                .join("main")
+                .join("resources")
+                .join("app.conf"),
+            b"k=v",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("empty_outer").join("empty_inner").join("deep")).unwrap();
+
+        let upload = plan_upload(&root, "/remote/fresh", true).expect("上传计划");
+        let expected_upload = [
+            "/remote/fresh",
+            "/remote/fresh/top",
+            "/remote/fresh/top/leaf",
+            "/remote/fresh/src",
+            "/remote/fresh/src/main",
+            "/remote/fresh/src/main/java",
+            "/remote/fresh/src/main/resources",
+            "/remote/fresh/empty_outer",
+            "/remote/fresh/empty_outer/empty_inner",
+            "/remote/fresh/empty_outer/empty_inner/deep",
+        ];
+        // 去重：每个目录只出现一次
+        let unique: std::collections::HashSet<&String> = upload.dirs.iter().collect();
+        assert_eq!(
+            unique.len(),
+            upload.dirs.len(),
+            "目录列表有重复：{:?}",
+            upload.dirs
+        );
+        for dir in expected_upload {
+            assert!(
+                upload.dirs.iter().any(|d| d == dir),
+                "上传计划漏了祖先目录 {dir}；实际 dirs = {:?}",
+                upload.dirs
+            );
+        }
+        // 父目录一定排在子目录前面
+        let pos = |p: &str| upload.dirs.iter().position(|d| d == p).unwrap();
+        assert!(pos("/remote/fresh") < pos("/remote/fresh/top"));
+        assert!(pos("/remote/fresh/top") < pos("/remote/fresh/top/leaf"));
+        assert!(pos("/remote/fresh/src") < pos("/remote/fresh/src/main"));
+        assert!(pos("/remote/fresh/src/main") < pos("/remote/fresh/src/main/java"));
+        assert!(pos("/remote/fresh/empty_outer") < pos("/remote/fresh/empty_outer/empty_inner"));
+        assert!(
+            pos("/remote/fresh/empty_outer/empty_inner")
+                < pos("/remote/fresh/empty_outer/empty_inner/deep")
+        );
+
+        let out = crate::test_util::TestDir::new("plan-ancestors-local");
+        let local_target = out.join("fresh");
+        let local = plan_local_copy(&root, &local_target, true).expect("本地复制计划");
+        let local_unique: std::collections::HashSet<&String> = local.dirs.iter().collect();
+        assert_eq!(local_unique.len(), local.dirs.len(), "本地复制 dirs 有重复");
+        let expected_local = [
+            local_target.display().to_string(),
+            local_target.join("top").display().to_string(),
+            local_target.join("top").join("leaf").display().to_string(),
+            local_target.join("src").display().to_string(),
+            local_target.join("src").join("main").display().to_string(),
+            local_target
+                .join("empty_outer")
+                .join("empty_inner")
+                .display()
+                .to_string(),
+            local_target
+                .join("empty_outer")
+                .join("empty_inner")
+                .join("deep")
+                .display()
+                .to_string(),
+        ];
+        for dir in expected_local {
+            assert!(
+                local.dirs.iter().any(|d| d == &dir),
+                "本地复制计划漏了祖先目录 {dir}；实际 dirs = {:?}",
+                local.dirs
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_and_remote_copy_plans_include_all_ancestor_dirs_in_parent_first_order() {
+        let root = crate::test_util::TestDir::new("plan-chain-ancestors");
+        let out = root.join("out");
+        let chain = Chain { levels: 4 };
+
+        let download = plan_download(&chain, "/r", &out, true)
+            .await
+            .expect("下载计划");
+        let expected_dl = [
+            out.display().to_string(),
+            out.join("d1").display().to_string(),
+            out.join("d1").join("d2").display().to_string(),
+            out.join("d1").join("d2").join("d3").display().to_string(),
+            out.join("d1")
+                .join("d2")
+                .join("d3")
+                .join("d4")
+                .display()
+                .to_string(),
+        ];
+        assert_eq!(download.dirs, expected_dl);
+
+        let remote_copy = plan_remote_copy(&chain, "/r", "/dst", true)
+            .await
+            .expect("远端复制计划");
+        assert_eq!(
+            remote_copy.dirs,
+            vec![
+                "/dst",
+                "/dst/d1",
+                "/dst/d1/d2",
+                "/dst/d1/d2/d3",
+                "/dst/d1/d2/d3/d4",
+            ]
+        );
     }
 }

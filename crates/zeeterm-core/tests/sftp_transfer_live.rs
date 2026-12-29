@@ -837,3 +837,53 @@ async fn a_remote_file_created_during_upload_is_not_overwritten_without_asking()
 
     teardown(harness, &remote).await;
 }
+
+/// S1：上传包含仅有子目录的中间层（如 `top/leaf/data.bin`、`src/main/java/App.java`）以及嵌套空目录，
+/// 真服务器（OpenSSH sftp-server 的 `mkdir` 不会自动建父目录）必须全部建出并校验内容一致。
+#[tokio::test]
+async fn uploading_a_sparse_multi_level_directory_creates_intermediate_dirs() {
+    let _serial = serial().await;
+    let Some((harness, remote, local)) = harness("transfer-sparse-dirs").await else {
+        return;
+    };
+
+    let src = local.join("sparse");
+    write_random(&src.join("top").join("leaf").join("data.bin"), 4096);
+    write_random(
+        &src.join("src").join("main").join("java").join("App.java"),
+        2048,
+    );
+    std::fs::create_dir_all(src.join("empty_outer").join("empty_inner").join("deep")).unwrap();
+
+    let hash_data = local_sha256(&src.join("top").join("leaf").join("data.bin"));
+    let hash_app = local_sha256(&src.join("src").join("main").join("java").join("App.java"));
+
+    let target = format!("{}/sparse", remote.path());
+    let (engine, mut events) = engine_for(&harness, Arc::new(OverwriteEverything));
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: src.display().to_string(),
+        target: target.clone(),
+        recursive: true,
+        peer: None,
+    });
+    let (report, _) = wait_finished(&mut events, id, Duration::from_secs(120)).await;
+    assert_eq!(report.state, TransferState::Done, "{report:?}");
+    assert_eq!(report.done_files, 2);
+    assert_eq!(
+        remote_sha256(&harness, &format!("{target}/top/leaf/data.bin")).await,
+        hash_data
+    );
+    assert_eq!(
+        remote_sha256(&harness, &format!("{target}/src/main/java/App.java")).await,
+        hash_app
+    );
+    let empty_meta = harness
+        .browse
+        .stat(&format!("{target}/empty_outer/empty_inner/deep"))
+        .await
+        .expect("嵌套空目录也要建出来");
+    assert!(empty_meta.is_dir());
+
+    teardown(harness, &remote).await;
+}
