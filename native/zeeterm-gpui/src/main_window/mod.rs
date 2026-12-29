@@ -248,6 +248,8 @@ pub enum GroupSel {
 pub struct TreeState {
     pub width: f32,
     pub collapsed: bool,
+    /// 因右侧停靠面板过窄而临时收起的状态（只记内存，不写设置）。
+    pub auto_collapse: dock_layout::TreeAutoState,
     pub expanded: BTreeSet<String>,
     pub selected_group: GroupSel,
     /// 单击选中的主机（高亮）。
@@ -686,6 +688,7 @@ impl MainWindow {
             tree: TreeState {
                 width: window_state::clamp_tree_width(layout.tree_width, width_now),
                 collapsed: layout.tree_collapsed,
+                auto_collapse: dock_layout::TreeAutoState::Normal,
                 expanded: host_tree::parse_expanded(&layout.tree_expanded),
                 selected_group: GroupSel::All,
                 selected_host: None,
@@ -1436,8 +1439,23 @@ impl MainWindow {
 
     // ---- 主机树 ----
 
+    /// 当前界面上主机树是否处于收起状态（包含终端页因窗口过窄而临时收起的情况）。
+    pub(super) fn tree_collapsed_now(&self) -> bool {
+        if self.nav.view == MainView::Terminal {
+            self.tree.auto_collapse.is_collapsed(self.tree.collapsed)
+        } else {
+            self.tree.collapsed
+        }
+    }
+
     pub(crate) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
-        self.tree.collapsed = !self.tree.collapsed;
+        let was_collapsed = self.tree_collapsed_now();
+        self.tree.collapsed = !was_collapsed;
+        if self.has_right_dock_open(cx) {
+            self.tree.auto_collapse = dock_layout::TreeAutoState::ManualOverride;
+        } else {
+            self.tree.auto_collapse = dock_layout::TreeAutoState::Normal;
+        }
         self.save_layout();
         cx.notify();
     }
@@ -2087,9 +2105,11 @@ impl MainWindow {
             crate::translucency::set_root_fill(window, cx, translucent);
         }
         self.apply_pending_compose_text(window, cx);
+        self.sync_tree_auto(cx);
         let view = self.nav.view;
         let tree_on_page = view.has_sidebar();
-        let tree_visible = !self.tree.collapsed && tree_on_page;
+        let tree_collapsed = self.tree_collapsed_now();
+        let tree_visible = !tree_collapsed && tree_on_page;
         let panel_host = sidebar::info_target(self.prefs.host_info_panel, self.info_host)
             .filter(|_| tree_visible);
         self.sync_info_secret(panel_host, window, cx);
@@ -2103,7 +2123,7 @@ impl MainWindow {
         };
         let page_width = self.window_width
             - if tree_visible { tree_width } else { 0.0 }
-            - if tree_on_page && self.tree.collapsed && view == MainView::Vault {
+            - if tree_on_page && tree_collapsed && view == MainView::Vault {
                 44.0
             } else {
                 0.0
@@ -2168,7 +2188,7 @@ impl MainWindow {
                             self.render_tree(&tokens, tree_width, window, cx),
                         ))
                     })
-                    .when(self.tree.collapsed && view == MainView::Vault, |d| {
+                    .when(tree_collapsed && view == MainView::Vault, |d| {
                         d.child(self.render_tree_collapsed(&tokens, cx))
                     })
                     .child(

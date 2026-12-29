@@ -189,6 +189,103 @@ pub fn resolve(frame: Frame) -> Resolved {
     }
 }
 
+/// 主机树因停靠面板放不下而自动收起与自动展开之间的迟滞余量（防边界来回抖动）。
+pub const TREE_AUTO_HYSTERESIS: f32 = 24.0;
+
+/// 主机树的临时自动收起状态（只存在内存里，绝不改写用户保存的 `tree_collapsed`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeAutoState {
+    /// 正常：按用户保存的 `tree.collapsed` 显示。
+    #[default]
+    Normal,
+    /// 当前因 AI / 文件面板分到的宽度不足 `PANEL_MIN` 而临时收起主机树。
+    AutoCollapsed,
+    /// 本次停靠期间用户手动展开或收起过主机树，以用户的选择为准，不再自动动它。
+    ManualOverride,
+}
+
+impl TreeAutoState {
+    pub fn is_collapsed(self, user_collapsed: bool) -> bool {
+        match self {
+            Self::AutoCollapsed => true,
+            Self::Normal | Self::ManualOverride => user_collapsed,
+        }
+    }
+}
+
+/// 更新 [`TreeAutoState`] 的输入。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeAutoInput {
+    pub window_width: f32,
+    pub tree_width: f32,
+    pub aside_reserved: f32,
+    pub user_collapsed: bool,
+    pub tree_on_page: bool,
+    pub ai_open: bool,
+    pub sftp_open: bool,
+    pub ai_desired: f32,
+    pub sftp_desired: f32,
+    pub overview_open: bool,
+    pub overview_pref: f32,
+}
+
+fn docks_fit_with_tree(input: TreeAutoInput, window_width: f32) -> bool {
+    let resolved = resolve(Frame {
+        window_width: window_width.max(0.0),
+        outer_reserved: input.tree_width.max(0.0) + input.aside_reserved.max(0.0),
+        ai_open: input.ai_open,
+        sftp_open: input.sftp_open,
+        ai_desired: input.ai_desired,
+        sftp_desired: input.sftp_desired,
+        overview_open: input.overview_open,
+        overview_pref: input.overview_pref,
+    });
+    if resolved.docks.collapse_ai {
+        return false;
+    }
+    if input.ai_open && resolved.docks.ai_width < PANEL_MIN {
+        return false;
+    }
+    if input.sftp_open && resolved.docks.sftp_width < PANEL_MIN {
+        return false;
+    }
+    true
+}
+
+/// 根据当前窗口宽度与停靠状态推进主机树的临时收起状态机：
+/// - 停靠面板全部关闭时回到 `Normal`（之前自动收起的树自动展开回来，手动覆盖也随本次停靠结束而复位）；
+/// - `ManualOverride` 期间绝不再自动展开或收起；
+/// - 打开 AI / 文件面板后，带着主机树时若面板宽度不足 `PANEL_MIN`（或会被迫收起 AI），临时收起主机树；
+/// - 窗口变宽到扣掉 `TREE_AUTO_HYSTERESIS`（24px）仍放得下时才自动展开回来，防边界抖动。
+pub fn update_tree_auto(state: TreeAutoState, input: TreeAutoInput) -> TreeAutoState {
+    if !input.ai_open && !input.sftp_open {
+        return TreeAutoState::Normal;
+    }
+    if state == TreeAutoState::ManualOverride {
+        return TreeAutoState::ManualOverride;
+    }
+    if input.user_collapsed || !input.tree_on_page {
+        return TreeAutoState::Normal;
+    }
+    match state {
+        TreeAutoState::Normal => {
+            if docks_fit_with_tree(input, input.window_width) {
+                TreeAutoState::Normal
+            } else {
+                TreeAutoState::AutoCollapsed
+            }
+        }
+        TreeAutoState::AutoCollapsed => {
+            if docks_fit_with_tree(input, input.window_width - TREE_AUTO_HYSTERESIS) {
+                TreeAutoState::Normal
+            } else {
+                TreeAutoState::AutoCollapsed
+            }
+        }
+        TreeAutoState::ManualOverride => TreeAutoState::ManualOverride,
+    }
+}
+
 fn clamp_overview(desired: f32, window_width: f32, reserved: f32) -> f32 {
     super::panel_width::clamp(PanelKind::Overview, desired, window_width, reserved)
 }
@@ -403,5 +500,103 @@ mod tests {
         let r = resolve(f);
         assert_eq!(r.terminal_width, TERMINAL_MIN);
         assert!(r.overview_width >= 0.0);
+    }
+
+    fn auto_input(window_width: f32, ai_open: bool, sftp_open: bool, overview: Option<f32>) -> TreeAutoInput {
+        TreeAutoInput {
+            window_width,
+            tree_width: 220.0,
+            aside_reserved: 0.0,
+            user_collapsed: false,
+            tree_on_page: true,
+            ai_open,
+            sftp_open,
+            ai_desired: 360.0,
+            sftp_desired: 360.0,
+            overview_open: overview.is_some(),
+            overview_pref: overview.unwrap_or(280.0),
+        }
+    }
+
+    #[test]
+    fn tree_auto_collapse_across_widths_with_hysteresis_and_restore() {
+        // 720、800：带树时 AI 不足 320，临时收起主机树；收起后 AI 拿到 >= 320。
+        for w in [720.0_f32, 800.0] {
+            let state = update_tree_auto(TreeAutoState::Normal, auto_input(w, true, false, None));
+            assert_eq!(state, TreeAutoState::AutoCollapsed, "width={w}");
+            let r = resolve(Frame {
+                window_width: w,
+                outer_reserved: 0.0,
+                ai_open: true,
+                sftp_open: false,
+                ai_desired: 360.0,
+                sftp_desired: 360.0,
+                overview_open: false,
+                overview_pref: 280.0,
+            });
+            assert!(r.docks.ai_width >= PANEL_MIN, "width={w} ai={}", r.docks.ai_width);
+        }
+
+        // 900（360+320+220）：原本展开时恰好放得下，不收起；但从 AutoCollapsed 放宽到 900 或 904
+        // 时因为 24px 迟滞余量（需 >= 924），不能来回抖动，保持收起；到 960 和 1280 自动恢复。
+        assert_eq!(
+            update_tree_auto(TreeAutoState::Normal, auto_input(900.0, true, false, None)),
+            TreeAutoState::Normal
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(900.0, true, false, None)),
+            TreeAutoState::AutoCollapsed,
+            "900 处迟滞期内不能抖动恢复"
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(904.0, true, false, None)),
+            TreeAutoState::AutoCollapsed,
+            "904 仍在 24px 迟滞带内，不能抖动恢复"
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(960.0, true, false, None)),
+            TreeAutoState::Normal,
+            "960 足够宽，自动恢复主机树"
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(1280.0, true, false, None)),
+            TreeAutoState::Normal
+        );
+
+        // 关掉所有停靠面板后立即恢复。
+        assert_eq!(
+            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(720.0, false, false, None)),
+            TreeAutoState::Normal
+        );
+    }
+
+    #[test]
+    fn manual_tree_toggle_takes_priority_and_overview_is_accounted_for() {
+        // 手动操作优先：窗口在 720 和 1280 之间变化都不再自动动它，直到停靠面板全部关闭。
+        assert_eq!(
+            update_tree_auto(TreeAutoState::ManualOverride, auto_input(720.0, true, false, None)),
+            TreeAutoState::ManualOverride
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::ManualOverride, auto_input(1280.0, true, false, None)),
+            TreeAutoState::ManualOverride
+        );
+        assert_eq!(
+            update_tree_auto(TreeAutoState::ManualOverride, auto_input(1280.0, false, false, None)),
+            TreeAutoState::Normal
+        );
+
+        // 同时开服务器概览（280）：960 原本够放树+AI，但加上概览后不够，触发临时收起主机树；1280 够放则恢复。
+        assert_eq!(
+            update_tree_auto(TreeAutoState::Normal, auto_input(960.0, true, false, Some(280.0))),
+            TreeAutoState::AutoCollapsed
+        );
+        assert_eq!(
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(1280.0, true, false, Some(280.0))
+            ),
+            TreeAutoState::Normal
+        );
     }
 }
