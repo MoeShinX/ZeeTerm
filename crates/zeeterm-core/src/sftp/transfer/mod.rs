@@ -114,6 +114,10 @@ pub struct ProgressReport {
     /// 队列里的文件总数（展开之后才知道；展开前是 0）。
     pub total_files: u64,
     pub done_files: u64,
+    /// 本轮因目标已存在且选了「跳过」而跳过的文件数（重试时清零）。
+    pub skipped_files: u64,
+    /// 上述被跳过文件的计划字节数之和（大小未知的按 0 计；重试时清零）。
+    pub skipped_bytes: u64,
     pub total_bytes: u64,
     pub done_bytes: u64,
     /// 瞬时速度（字节/秒）。
@@ -527,6 +531,8 @@ fn resume_point(actual_len: u64, confirmed: Option<u64>) -> u64 {
 struct JobProgress {
     total_files: u64,
     done_files: u64,
+    skipped_files: u64,
+    skipped_bytes: u64,
     total_bytes: u64,
     done_bytes: u64,
     current: Option<String>,
@@ -558,6 +564,8 @@ impl JobProgress {
         Self {
             total_files: 0,
             done_files: 0,
+            skipped_files: 0,
+            skipped_bytes: 0,
             total_bytes: 0,
             done_bytes: 0,
             current: None,
@@ -700,9 +708,12 @@ impl TransferEngine {
             let mut progress = self.lock_progress(&state);
             progress.total_files = 0;
             progress.done_files = 0;
+            progress.skipped_files = 0;
+            progress.skipped_bytes = 0;
             progress.total_bytes = 0;
             progress.done_bytes = 0;
             progress.current = None;
+            progress.notes.clear();
             progress.sample = None;
             progress.speed_bps = 0;
             progress.last_emit = None;
@@ -807,6 +818,8 @@ impl TransferEngine {
             state: self.state_of(state),
             total_files: progress.total_files,
             done_files: progress.done_files,
+            skipped_files: progress.skipped_files,
+            skipped_bytes: progress.skipped_bytes,
             total_bytes: progress.total_bytes,
             done_bytes: progress.done_bytes,
             speed_bps: progress.speed_bps,
@@ -888,8 +901,8 @@ impl TransferEngine {
                 .await
                 == file::ControlState::Cancelled
             {
-                // 暂停中被取消：临时文件还留在目标端，也要清掉。
-                self.discard_partial(&state, &planned).await;
+                // 只按实际写过的记录清临时文件（没写过则完全不碰共享通道）。
+                self.reap_all_parts(&state).await;
                 self.set_state(&state, TransferState::Cancelled);
                 self.emit(&state, true);
                 return;
@@ -922,7 +935,8 @@ impl TransferEngine {
                         ctrl = state.wait_for_control_interrupt() => {
                             match ctrl {
                                 file::ControlState::Cancelled => {
-                                    self.discard_partial(&state, &planned).await;
+                                    // 等名额时取消：不主动取通道，历史留下的临时文件由 reap_all_parts 按记录清。
+                                    self.reap_all_parts(&state).await;
                                     self.set_state(&state, TransferState::Cancelled);
                                     self.emit(&state, true);
                                     return;
@@ -938,7 +952,7 @@ impl TransferEngine {
                             Ok(permit) => match state.control.state() {
                                 file::ControlState::Cancelled => {
                                     drop(permit);
-                                    self.discard_partial(&state, &planned).await;
+                                    self.reap_all_parts(&state).await;
                                     self.set_state(&state, TransferState::Cancelled);
                                     self.emit(&state, true);
                                     return;
@@ -974,7 +988,12 @@ impl TransferEngine {
                 }
                 Ok(FileOutcome::Skipped) => {
                     skipped_files += 1;
-                    self.lock_progress(&state).done_files += 1;
+                    let mut progress = self.lock_progress(&state);
+                    progress.done_files += 1;
+                    progress.skipped_files += 1;
+                    progress.skipped_bytes = progress
+                        .skipped_bytes
+                        .saturating_add(planned.size.unwrap_or(0));
                 }
                 Ok(FileOutcome::Paused) => {
                     // 暂停：已传的字节保留在临时文件里，**同一个文件下次接着传**。
@@ -1553,24 +1572,6 @@ impl TransferEngine {
         }
     }
 
-    /// 取消时把这个文件在目标端的临时文件删掉（尽力而为：连不上就算了，不报错）。
-    ///
-    /// 清的是**实际目标**（冲突里改过名就是新名字）的临时文件；原目标不碰。
-    async fn discard_partial(&self, state: &Arc<JobState>, planned: &plan::PlannedFile) {
-        let target = state
-            .actual_target(&planned.target)
-            .unwrap_or_else(|| planned.target.clone());
-        if self
-            .remove_part_at(state, &planned.target, &planned.source, &target)
-            .await
-        {
-            self.endpoints.reset().await;
-            return;
-        }
-        // 前几次尝试用别的名字留下的也一并清（取消之后它们不会再有人续传）。
-        self.reap_parts(state, planned, None).await;
-    }
-
     /// 删掉这个文件记着的、不在 `keep` 位置的临时文件（`keep = None` 就是全删）。
     ///
     /// 删的永远是 `part_name(<目标>, <本任务标识>)`，也就是本任务自己的临时文件；用户自己的
@@ -2057,6 +2058,8 @@ impl TransferEngine {
                 state: current.clone(),
                 total_files: progress.total_files,
                 done_files: progress.done_files,
+                skipped_files: progress.skipped_files,
+                skipped_bytes: progress.skipped_bytes,
                 total_bytes: progress.total_bytes,
                 done_bytes: progress.done_bytes,
                 speed_bps: progress.speed_bps,
@@ -2076,24 +2079,32 @@ impl TransferEngine {
     // ---------- 对外操作 ----------
 
     /// 暂停一个任务（当前文件传完这一批就停，临时文件留着；等名额时立刻停下）。
+    /// 只有从运行成功切到暂停才返回 `true`；已暂停、已取消或终态返回 `false`。
     pub fn pause(&self, id: TransferId) -> bool {
         let Some(state) = self.job(id) else {
             return false;
         };
-        if self.state_of(&state).is_terminal() || state.is_cancelled() {
+        if self.state_of(&state).is_terminal() {
             return false;
         }
-        state.control.pause();
+        if !state.control.pause() {
+            return false;
+        }
         state.resume_signal.notify_waiters();
         true
     }
 
-    /// 继续（暂停或等待重连之后）。
+    /// 继续（从暂停恢复；已取消或未暂停返回 `false`，取消后只有重试才能重跑）。
     pub fn resume(&self, id: TransferId) -> bool {
         let Some(state) = self.job(id) else {
             return false;
         };
-        state.control.resume();
+        if self.state_of(&state).is_terminal() {
+            return false;
+        }
+        if !state.control.resume() {
+            return false;
+        }
         state.resume_signal.notify_waiters();
         true
     }
