@@ -63,14 +63,28 @@ impl ControlFlag {
         ControlState::from_u8(self.state.load(Ordering::SeqCst))
     }
 
-    pub fn pause(&self) {
+    /// 只允许 Running → Paused；已暂停或已取消返回 `false`（取消之后不能被改回暂停）。
+    pub fn pause(&self) -> bool {
         self.state
-            .store(ControlState::Paused.as_u8(), Ordering::SeqCst);
+            .compare_exchange(
+                ControlState::Running.as_u8(),
+                ControlState::Paused.as_u8(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
     }
 
-    pub fn resume(&self) {
+    /// 只允许 Paused → Running；正在运行或已取消返回 `false`（取消之后只能靠重试的 `reset()` 改回运行）。
+    pub fn resume(&self) -> bool {
         self.state
-            .store(ControlState::Running.as_u8(), Ordering::SeqCst);
+            .compare_exchange(
+                ControlState::Paused.as_u8(),
+                ControlState::Running.as_u8(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
     }
 
     pub fn cancel(&self) {

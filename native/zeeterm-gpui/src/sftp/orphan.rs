@@ -105,6 +105,8 @@ mod tests {
             state,
             total_files: 1,
             done_files: 0,
+            skipped_files: 0,
+            skipped_bytes: 0,
             total_bytes: 100,
             done_bytes,
             speed_bps: 0,

@@ -164,12 +164,19 @@ fn renamed_path_keeps_the_extension() {
 fn control_flag_transitions() {
     let flag = ControlFlag::new();
     assert_eq!(flag.state(), file::ControlState::Running);
-    flag.pause();
+    assert!(!flag.resume(), "运行中不能 resume");
+    assert!(flag.pause());
+    assert!(!flag.pause(), "已暂停不能重复 pause");
     assert_eq!(flag.state(), file::ControlState::Paused);
-    flag.resume();
+    assert!(flag.resume());
     assert_eq!(flag.state(), file::ControlState::Running);
     flag.cancel();
     assert_eq!(flag.state(), file::ControlState::Cancelled);
+    assert!(!flag.pause(), "取消后不能改回暂停");
+    assert!(!flag.resume(), "取消后不能改回运行");
+    assert_eq!(flag.state(), file::ControlState::Cancelled);
+    flag.reset();
+    assert_eq!(flag.state(), file::ControlState::Running);
 }
 
 /// 队列：两个任务都排进去，都能跑到终态；并发上限生效（同时传的文件数不超过设置）。
@@ -998,13 +1005,21 @@ async fn pause_after_conflict_resume_does_not_ask_again() {
 async fn cancel_while_paused_removes_the_part_file() {
     let root = temp_root("cancel-paused");
     let source = root.join("big.bin");
-    std::fs::write(&source, vec![5u8; 64 * 1024]).unwrap();
+    std::fs::write(&source, vec![5u8; 2 * 1024 * 1024]).unwrap();
     let endpoints = Arc::new(MemoryEndpoints::new("/remote"));
     // 服务器上已经有一个旧写法的 `big.bin.zeeterm-part`：不是这个任务的，不能当缓存、也不能删。
     endpoints.put_remote("/remote/big.bin.zeeterm-part", vec![1u8; 100]);
 
-    let (engine, mut events) =
-        TransferEngine::new(endpoints.clone(), Arc::new(OverwriteAll), local_options());
+    let (engine, mut events) = TransferEngine::new(
+        endpoints.clone(),
+        Arc::new(OverwriteAll),
+        TransferOptions {
+            concurrency: 1,
+            in_flight: 1,
+            chunk_len: Some(1024),
+            ..local_options()
+        },
+    );
     let id = engine.submit(TransferJob {
         direction: Direction::Upload,
         source: source.display().to_string(),
@@ -1012,18 +1027,17 @@ async fn cancel_while_paused_removes_the_part_file() {
         recursive: false,
         peer: None,
     });
-    // 这个任务上次传到一半留下的临时文件：名字里带着它的任务标识。任务号是进程内唯一的、
-    // 不从 1 开始，所以要提交之后才知道名字；单线程运行时里任务此刻还没开始跑，来得及放。
-    endpoints.put_remote(
-        &format!("/remote/big.bin.{}{id}.zeeterm-part", engine.nonce),
-        vec![2u8; 100],
-    );
-    // 单线程运行时：任务还没开始跑，先按暂停；它在检查点停住。
+    // 等任务真正写出自己的临时文件后再按暂停（真实场景中只有写过文件才会有临时文件记录）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while endpoints.remote_part_files("/remote/big.bin").len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "临时文件一直没写");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     assert!(engine.pause(id));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while engine.state(id) != Some(TransferState::Paused) {
         assert!(tokio::time::Instant::now() < deadline, "没停在暂停");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let paused_parts = endpoints.remote_part_files("/remote/big.bin");
     assert_eq!(
@@ -5576,4 +5590,244 @@ async fn forget_removes_only_terminal_jobs_and_returns_unfinished_ids() {
     assert_eq!(report.state, TransferState::Done);
     assert!(engine.forget(&[busy_id]).is_empty());
     assert!(engine.reports().is_empty());
+}
+
+/// U78 补充 1 A.1：没有临时文件时取消排队中的任务，不触发 reset、不去取端点，
+/// 另一条正在传的任务不受影响。
+#[tokio::test]
+async fn cancelling_a_queued_job_without_partials_never_touches_endpoints_or_resets() {
+    let root = temp_root("u78-a1-cancel-no-reset");
+    let active_src = root.join("active.bin");
+    let queued_src = root.join("queued.bin");
+    std::fs::write(&active_src, vec![1u8; 4096]).unwrap();
+    std::fs::write(&queued_src, b"123").unwrap();
+
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let pair_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    struct CountingGatedEndpoints {
+        inner: Arc<GatedTargetEndpoints>,
+        mem: Arc<MemoryEndpoints>,
+        queued_pair_hits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl backend::RemoteLister for CountingGatedEndpoints {
+        fn list_dir<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<crate::sftp::DirEntry>, SftpError>> {
+            self.inner.list_dir(path)
+        }
+        fn stat_remote<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<russh_sftp::protocol::FileAttributes, SftpError>> {
+            self.inner.stat_remote(path)
+        }
+    }
+    impl TransferEndpoints for CountingGatedEndpoints {
+        fn pair<'a>(
+            &'a self,
+            direction: Direction,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<backend::FilePair, SftpError>> {
+            if target == "/remote/queued.bin" {
+                self.queued_pair_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.pair(direction, peer, source, target, owner)
+        }
+        fn plan_remote_copy<'a>(
+            &'a self,
+            peer: Option<&'a str>,
+            source: &'a str,
+            target: &'a str,
+            recursive: bool,
+        ) -> BoxFuture<'a, Result<plan::TransferPlan, SftpError>> {
+            self.inner.plan_remote_copy(peer, source, target, recursive)
+        }
+        fn create_target_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+            self.inner.create_target_dir(path)
+        }
+        fn reset<'a>(&'a self) -> BoxFuture<'a, ()> {
+            self.mem.reset()
+        }
+        fn server_identity<'a>(&'a self) -> BoxFuture<'a, Result<String, SftpError>> {
+            self.inner.server_identity()
+        }
+    }
+
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&mem)));
+    let (enter_active, release_active) = gated.gate("/remote/active.bin");
+    // 即使为 queued.bin 设了阻塞门控，取消时也不该调到 pair()。
+    let (_never_enter, _never_release) = gated.gate("/remote/queued.bin");
+    let endpoints = Arc::new(CountingGatedEndpoints {
+        inner: Arc::clone(&gated),
+        mem: Arc::clone(&mem),
+        queued_pair_hits: Arc::clone(&pair_hits),
+    });
+
+    let (engine, mut events) = TransferEngine::new(
+        endpoints,
+        Arc::new(OverwriteAll),
+        TransferOptions {
+            concurrency: 1,
+            ..local_options()
+        },
+    );
+
+    let active_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: active_src.display().to_string(),
+        target: "/remote/active.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter_active.notified())
+        .await
+        .expect("active 任务应占住名额");
+
+    let queued_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: queued_src.display().to_string(),
+        target: "/remote/queued.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    let mut history = Vec::new();
+    wait_event_for(&mut events, queued_id, &mut history, |r| {
+        r.state == TransferState::Queued && r.total_files == 1
+    })
+    .await;
+
+    let started = tokio::time::Instant::now();
+    assert!(engine.cancel(queued_id));
+    let cancelled = wait_event_for(&mut events, queued_id, &mut history, |r| {
+        r.state == TransferState::Cancelled
+    })
+    .await;
+    assert_eq!(cancelled.state, TransferState::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "取消未开传任务不该等待 1 秒通道超时：{:?}",
+        started.elapsed()
+    );
+    assert_eq!(mem.reset_count(), 0, "取消排队任务不能 reset 共享通道");
+    assert_eq!(
+        pair_hits.load(Ordering::SeqCst),
+        0,
+        "没有临时文件时取消不该去取端点"
+    );
+
+    // 另一条正在传的任务不受任何影响，放行后正常完成。
+    release_active.notify_one();
+    let active_done = wait_event_for(&mut events, active_id, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    assert_eq!(active_done.state, TransferState::Done);
+    assert_eq!(mem.remote_contents("/remote/active.bin"), vec![1u8; 4096]);
+    assert_eq!(mem.reset_count(), 0);
+}
+
+/// U78 补充 1 A.2：暂停 → 取消 → 继续，不能把已取消改回运行，目标文件不能被创建或改动。
+#[tokio::test]
+async fn resume_and_pause_after_cancel_cannot_revive_the_job() {
+    let root = temp_root("u78-a2-cancel-then-resume");
+    let path = root.join("item.bin");
+    std::fs::write(&path, b"123").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let (engine, mut events) =
+        TransferEngine::new(mem.clone(), Arc::new(OverwriteAll), local_options());
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: path.display().to_string(),
+        target: "/remote/item.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    assert!(engine.pause(id));
+    let mut history = Vec::new();
+    wait_event_for(&mut events, id, &mut history, |r| {
+        r.state == TransferState::Paused
+    })
+    .await;
+    assert!(engine.cancel(id));
+    assert!(!engine.resume(id), "取消后继续必须返回 false");
+    assert!(!engine.pause(id), "取消后暂停必须返回 false");
+
+    let finished = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(finished.state, TransferState::Cancelled);
+    assert!(
+        !mem.remote_exists("/remote/item.bin"),
+        "取消后目标文件不能被写入"
+    );
+}
+
+/// U78 补充 1 A.3：重试必须清掉上一轮的说明和跳过计数，避免重试成功后残留「有跳过的内容」。
+#[tokio::test]
+async fn retrying_a_job_clears_previous_notes_and_skipped_counters() {
+    let root = temp_root("u78-a3-retry-clears-notes");
+    let path = root.join("item.bin");
+    std::fs::write(&path, b"123").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    mem.put_remote("/remote/item.bin", b"456".to_vec());
+    let (engine, mut events) = TransferEngine::new(mem.clone(), Arc::new(SkipAll), local_options());
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: path.display().to_string(),
+        target: "/remote/item.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    let first = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(first.state, TransferState::Skipped);
+    assert_eq!(first.skipped_files, 1);
+    assert_eq!(first.skipped_bytes, 3);
+    assert!(first
+        .notes
+        .iter()
+        .any(|n| n.key() == reason_keys::XFER_NOTE_SKIP_EXISTING));
+
+    mem.remove_remote("/remote/item.bin");
+    assert!(engine.retry(id));
+    let second = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(second.state, TransferState::Done);
+    assert_eq!(second.skipped_files, 0);
+    assert_eq!(second.skipped_bytes, 0);
+    assert!(
+        second.notes.is_empty(),
+        "重试成功后不能残留上一轮的说明：{:?}",
+        second.notes
+    );
+    assert_eq!(mem.remote_contents("/remote/item.bin"), b"123");
+}
+
+/// U78 补充 1 A.4：目录里部分文件因同名被跳过时，报告准确带上跳过的文件数和计划字节数。
+#[tokio::test]
+async fn partial_skip_reports_skipped_files_and_planned_bytes() {
+    let root = temp_root("u78-a4-partial-skip");
+    std::fs::write(root.join("a.bin"), b"123").unwrap();
+    std::fs::write(root.join("b.bin"), b"4567").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    mem.put_remote("/remote/bundle/a.bin", b"old".to_vec());
+    let (engine, mut events) = TransferEngine::new(mem.clone(), Arc::new(SkipAll), local_options());
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: root.display().to_string(),
+        target: "/remote/bundle".into(),
+        peer: None,
+        recursive: true,
+    });
+    let report = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(report.state, TransferState::Done);
+    assert_eq!(report.done_files, 2);
+    assert_eq!(report.total_files, 2);
+    assert_eq!(report.done_bytes, 4);
+    assert_eq!(report.total_bytes, 7);
+    assert_eq!(report.skipped_files, 1);
+    assert_eq!(report.skipped_bytes, 3);
+    assert_eq!(mem.remote_contents("/remote/bundle/a.bin"), b"old");
+    assert_eq!(mem.remote_contents("/remote/bundle/b.bin"), b"4567");
 }
