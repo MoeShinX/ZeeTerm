@@ -1963,6 +1963,10 @@ struct TransferRow {
     state: TransferState,
     total_files: u64,
     done_files: u64,
+    /// 本轮因目标已存在而跳过的文件数（来自引擎 `ProgressReport`）。
+    skipped_files: u64,
+    /// 上述被跳过文件的计划字节数之和（大小未知按 0 计）。
+    skipped_bytes: u64,
     total_bytes: u64,
     done_bytes: u64,
     speed_bps: u64,
@@ -1996,6 +2000,8 @@ impl TransferRow {
             state: TransferState::Queued,
             total_files: 0,
             done_files: 0,
+            skipped_files: 0,
+            skipped_bytes: 0,
             total_bytes: 0,
             done_bytes: 0,
             speed_bps: 0,
@@ -2012,6 +2018,8 @@ impl TransferRow {
         self.state = report.state.clone();
         self.total_files = report.total_files;
         self.done_files = report.done_files;
+        self.skipped_files = report.skipped_files;
+        self.skipped_bytes = report.skipped_bytes;
         self.total_bytes = report.total_bytes;
         self.done_bytes = report.done_bytes;
         self.speed_bps = report.speed_bps;
@@ -2026,7 +2034,10 @@ impl TransferRow {
         if report.state.is_terminal() {
             self.finished.get_or_insert_with(Instant::now);
         } else {
-            // 重试把任务改回排队：重新计时。
+            // 重试把终态任务改回排队/运行：这一轮重新计时。
+            if self.finished.is_some() {
+                self.started = Instant::now();
+            }
             self.finished = None;
         }
     }
@@ -2036,6 +2047,8 @@ impl TransferRow {
             state: &self.state,
             total_files: self.total_files,
             done_files: self.done_files,
+            skipped_files: self.skipped_files,
+            skipped_bytes: self.skipped_bytes,
             total_bytes: self.total_bytes,
             done_bytes: self.done_bytes,
             speed_bps: self.speed_bps,
