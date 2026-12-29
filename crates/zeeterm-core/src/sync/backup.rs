@@ -146,12 +146,23 @@ impl<'a> BackupStore<'a> {
         keep: usize,
         app_version: Option<&str>,
     ) -> Result<BackupInfo, SyncError> {
-        self.create_protecting(snapshot, local, accounts, now, keep, app_version, &[])
+        self.create_with_hook(
+            snapshot,
+            local,
+            accounts,
+            now,
+            keep,
+            app_version,
+            &[],
+            false,
+            None,
+        )
     }
 
-    /// 同 [`Self::create`]，另外 `protect` 里的文件（比如正在恢复的那份）也不会被这次清理删掉。
+    /// 恢复 / 导入离线备份前的安全备份：写入 → 查大小 → 重读解密确认 → 清理旧备份。
+    /// 前面任意一步失败都不清理旧备份，也不留下这份坏的新备份（U79 F5）。
     #[allow(clippy::too_many_arguments)]
-    fn create_protecting(
+    pub(crate) fn create_safety_backup(
         &self,
         snapshot: &SyncSnapshot,
         local: &LocalExtras,
@@ -160,6 +171,34 @@ impl<'a> BackupStore<'a> {
         keep: usize,
         app_version: Option<&str>,
         protect: &[&Path],
+    ) -> Result<BackupInfo, SyncError> {
+        self.create_with_hook(
+            snapshot,
+            local,
+            accounts,
+            now,
+            keep,
+            app_version,
+            protect,
+            true,
+            None,
+        )
+    }
+
+    /// 写入备份核心流程：写盘 → 检查大小 →（按需）重读解密校验 → 清理旧备份。
+    /// 任一校验失败都会删掉这份坏的新备份，且不动已有旧备份（U79 F5）。
+    #[allow(clippy::too_many_arguments)]
+    fn create_with_hook(
+        &self,
+        snapshot: &SyncSnapshot,
+        local: &LocalExtras,
+        accounts: Option<&SyncAccounts>,
+        now: i64,
+        keep: usize,
+        app_version: Option<&str>,
+        protect: &[&Path],
+        verify_readable: bool,
+        after_write: Option<&dyn Fn(&Path)>,
     ) -> Result<BackupInfo, SyncError> {
         std::fs::create_dir_all(&self.dir)?;
         let envelope = BackupEnvelope {
@@ -213,6 +252,24 @@ impl<'a> BackupStore<'a> {
         }
         // 改名之后再刷目录（Unix）；Windows 的改名自带 write-through。
         crate::sftp::local::sync_parent_dir(&path);
+        if let Some(hook) = after_write {
+            hook(&path);
+        }
+        // 先确认新备份非空、（恢复 / 导入时）能重读解密，确认无误之后再清理旧备份；
+        // 任何一步失败都不删旧备份，也不留下这份坏的新备份（U79 F5）。
+        let size = match Self::written_size(&path) {
+            Ok(size) => size,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        };
+        if verify_readable {
+            if let Err(err) = self.verify_safety_backup_path(&path) {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        }
         // 清理旧备份只是收尾：Windows 上某份旧备份被杀软 / 备份软件占着就删不掉，这不能让
         // "新备份已经写好"变成整次同步 / 恢复失败（上传前就中止，重试还会再多写一份）。
         // 只记日志，下次创建备份时会再清一次。
@@ -221,7 +278,6 @@ impl<'a> BackupStore<'a> {
         if let Err(err) = self.prune_with(keep, &protected, &|path| std::fs::remove_file(path)) {
             tracing::warn!(error = %err, "清理旧备份失败，已保留；新备份照常有效");
         }
-        let size = Self::written_size(&path)?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -248,9 +304,9 @@ impl<'a> BackupStore<'a> {
         Ok(size)
     }
 
-    /// 确认刚做的安全备份能读回来、能解开；读不出来就中止，现有数据一点不动（U79 D1）。
-    pub(crate) fn verify_safety_backup(&self, info: &BackupInfo) -> Result<(), SyncError> {
-        self.load(Path::new(&info.path)).map(|_| ()).map_err(|err| {
+    /// 确认刚做的安全备份能读回来、能解开；读不出来就中止，现有数据一点不动（U79 D1 / F5）。
+    fn verify_safety_backup_path(&self, path: &Path) -> Result<(), SyncError> {
+        self.load(path).map(|_| ()).map_err(|err| {
             SyncError::Internal(
                 Reason::new(
                     reason_keys::BK_SAFETY_UNREADABLE,
@@ -437,8 +493,9 @@ impl<'a> BackupStore<'a> {
         let envelope = self.load(backup_path)?;
         let current = snapshot_local(db, self.sealer, device_id, known_hosts_path, now)?;
         let keep = db.sync_backup_keep()?;
-        // 正在恢复的那份不能被这次清理删掉（保留数小、它又是最旧的时候会发生）。
-        let safety_backup = self.create_protecting(
+        // 正在恢复的那份不能被这次清理删掉（保留数小、它又是最旧的时候会发生）；
+        // 先写盘、查大小并重读解密确认，确认无误才清理旧备份（U79 D1 / F5）。
+        let safety_backup = self.create_safety_backup(
             &current,
             &LocalExtras::read(db)?,
             SyncAccounts::read(db, self.sealer)?.as_ref(),
@@ -447,8 +504,6 @@ impl<'a> BackupStore<'a> {
             envelope.app_version.as_deref(),
             &[backup_path],
         )?;
-        // 写入数据之前把安全备份重新读一遍：读不出来就没有可以撤回的那份，中止。
-        self.verify_safety_backup(&safety_backup)?;
         // 安全备份和写入之间用户又改了本地的话，备份就不是“恢复前的状态”了，
         // 所以带上同样的检查。
         // 备份里的记录如果在备份之后被删过（本机有它的有效墓碑），原样写回会在下一次同步
