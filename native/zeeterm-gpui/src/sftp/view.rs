@@ -2095,7 +2095,7 @@ impl SftpDemo {
             .into_any_element()
     }
 
-    /// 历史组收起/展开行：左边点开/收起，右边是「清除已完成」（互不嵌套，点清除绝不触发展开）。
+    /// 历史组收起/展开行：左边点开/收起，右边是「清除历史」（互不嵌套，点清除绝不触发展开）。
     fn render_history_header(
         &self,
         counts: &queue::QueueCounts,
@@ -2113,9 +2113,24 @@ impl SftpDemo {
         } else {
             IconName::ChevronRight
         };
-        let summary = counts.history_summary_text(narrow);
-        let skipped_warn = (!narrow).then(|| counts.history_skipped_text()).flatten();
-        let recent = (!narrow)
+        let summary_full = counts.history_summary_text(false);
+        let skipped_warn = counts.history_skipped_text();
+        let clear_label = t(SftpViewMsg::ClearFinished);
+        let plan = plan_history_header(
+            self.view_width.get(),
+            narrow,
+            &summary_full,
+            skipped_warn.as_deref(),
+            latest_done_name.is_some(),
+            clear_label,
+        );
+        let summary = if plan.short_summary {
+            counts.history_summary_text(true)
+        } else {
+            summary_full
+        };
+        let recent = plan
+            .show_recent
             .then_some(latest_done_name)
             .flatten()
             .map(queue::recent_done_text);
@@ -2125,8 +2140,8 @@ impl SftpDemo {
             .ghost()
             .compact()
             .icon(Icon::new(Ico::ListRestart))
-            .when(!narrow, |b| b.label(t(SftpViewMsg::ClearFinished)))
-            .tooltip(t(SftpViewMsg::ClearFinished))
+            .when(plan.show_clear_label, |b| b.label(clear_label))
+            .tooltip(clear_label)
             .on_click(move |_, _, cx| {
                 clear_entity.update(cx, |this, cx| this.clear_finished(cx));
             });
@@ -2145,6 +2160,7 @@ impl SftpDemo {
                     .debug_selector(|| "sftp-queue-history-toggle".to_owned())
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .py_0p5()
                     .px_1()
                     .gap_1p5()
@@ -2160,22 +2176,46 @@ impl SftpDemo {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .debug_selector(|| "sftp-history-summary".to_owned())
+                            .min_w_0()
+                            .truncate()
                             .typo(Role::Caption, tokens)
                             .text_color(tokens.text)
                             .child(summary),
                     )
                     .children(skipped_warn.map(|warn| {
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .items_center()
-                            .typo(Role::Caption, tokens)
-                            .child(div().text_color(tokens.text_muted).child("·"))
-                            .child(div().text_color(tokens.caution).child(warn))
+                        if plan.show_skipped_text {
+                            h_flex()
+                                .debug_selector(|| "sftp-history-skipped".to_owned())
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .typo(Role::Caption, tokens)
+                                .child(div().text_color(tokens.text_muted).child("·"))
+                                .child(div().text_color(tokens.caution).child(warn))
+                                .into_any_element()
+                        } else {
+                            let tip: SharedString = warn.into();
+                            div()
+                                .id("sftp-history-skipped-icon")
+                                .debug_selector(|| "sftp-history-skipped".to_owned())
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(
+                                    Icon::new(Ico::ShieldAlert)
+                                        .size_3p5()
+                                        .text_color(tokens.caution),
+                                )
+                                .into_any_element()
+                        }
                     }))
                     .children(recent.map(|text| {
                         h_flex()
+                            .debug_selector(|| "sftp-history-recent".to_owned())
                             .flex_1()
                             .min_w_0()
                             .gap_1()
@@ -2793,6 +2833,78 @@ impl SftpDemo {
     }
 }
 
+/// 历史行按可用宽度依次舍弃元素：最近文件名 → 清除按钮文字 → 跳过提示文字（换图标）→ 摘要缩成「已完成 N」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryHeaderPlan {
+    show_recent: bool,
+    show_clear_label: bool,
+    show_skipped_text: bool,
+    short_summary: bool,
+}
+
+fn approx_caption_width(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 7.6 } else { 13.0 })
+        .sum()
+}
+
+fn plan_history_header(
+    view_width: f32,
+    narrow: bool,
+    summary_full: &str,
+    skipped_text: Option<&str>,
+    has_recent: bool,
+    clear_label: &str,
+) -> HistoryHeaderPlan {
+    if narrow {
+        return HistoryHeaderPlan {
+            show_recent: false,
+            show_clear_label: false,
+            show_skipped_text: false,
+            short_summary: true,
+        };
+    }
+    if view_width <= 0.0 {
+        return HistoryHeaderPlan {
+            show_recent: has_recent,
+            show_clear_label: true,
+            show_skipped_text: skipped_text.is_some(),
+            short_summary: false,
+        };
+    }
+    let avail = (view_width - 66.0).max(0.0);
+    let clear_icon_w = 28.0_f32;
+    let clear_full_w = clear_icon_w + 10.0 + approx_caption_width(clear_label);
+    let summary_w = approx_caption_width(summary_full);
+    let skipped_text_w = skipped_text.map_or(0.0, |s| 14.0 + approx_caption_width(s));
+    let skipped_icon_w = if skipped_text.is_some() { 26.0 } else { 0.0 };
+    let recent_min_w = if has_recent { 110.0 } else { 0.0 };
+
+    let show_recent =
+        has_recent && (summary_w + skipped_text_w + recent_min_w + clear_full_w <= avail);
+    let show_clear_label = show_recent || (summary_w + skipped_text_w + clear_full_w <= avail);
+    let clear_w = if show_clear_label {
+        clear_full_w
+    } else {
+        clear_icon_w
+    };
+    let show_skipped_text =
+        skipped_text.is_some() && (summary_w + skipped_text_w + clear_w <= avail);
+    let skipped_w = if show_skipped_text {
+        skipped_text_w
+    } else {
+        skipped_icon_w
+    };
+    let short_summary = summary_w + skipped_w + clear_w > avail;
+
+    HistoryHeaderPlan {
+        show_recent,
+        show_clear_label,
+        show_skipped_text,
+        short_summary,
+    }
+}
+
 fn transfer_display_name(row: &super::TransferRow) -> String {
     let is_dir = row.total_files > 1;
     let name_source = if is_dir {
@@ -2834,6 +2946,57 @@ mod list_size_tests {
     use super::super::menu::Side;
     use super::super::model::{Entry, EntryKind, TargetKind};
     use crate::typography::Role;
+
+    #[test]
+    fn history_header_drops_items_in_priority_order_as_width_shrinks() {
+        let summary = "Done 2 · Cancelled 1 · Skipped 1";
+        let skipped = Some("1 item has skipped entries");
+        let clear = "Clear History";
+
+        let wide = super::plan_history_header(900.0, false, summary, skipped, true, clear);
+        assert!(
+            wide.show_recent
+                && wide.show_clear_label
+                && wide.show_skipped_text
+                && !wide.short_summary
+        );
+
+        // 先去掉「最近：文件名」
+        let no_recent = super::plan_history_header(670.0, false, summary, skipped, true, clear);
+        assert!(
+            !no_recent.show_recent
+                && no_recent.show_clear_label
+                && no_recent.show_skipped_text
+                && !no_recent.short_summary
+        );
+
+        // 再去掉清除按钮文字（仅留图标）
+        let icon_clear = super::plan_history_header(580.0, false, summary, skipped, true, clear);
+        assert!(
+            !icon_clear.show_recent
+                && !icon_clear.show_clear_label
+                && icon_clear.show_skipped_text
+                && !icon_clear.short_summary
+        );
+
+        // 再把跳过提示文字换成警示色图标
+        let icon_skip = super::plan_history_header(420.0, false, summary, skipped, true, clear);
+        assert!(
+            !icon_skip.show_recent
+                && !icon_skip.show_clear_label
+                && !icon_skip.show_skipped_text
+                && !icon_skip.short_summary
+        );
+
+        // 最后摘要缩成「Done 2」
+        let short = super::plan_history_header(320.0, false, summary, skipped, true, clear);
+        assert!(
+            !short.show_recent
+                && !short.show_clear_label
+                && !short.show_skipped_text
+                && short.short_summary
+        );
+    }
 
     #[test]
     fn row_columns_hide_progressively_down_to_640px() {
