@@ -5889,6 +5889,107 @@ async fn uploading_a_sparse_multi_level_directory_creates_every_ancestor_dir() {
     }
 }
 
+/// U79 S3：单文件任务的报告带上实际落地的路径：改名下载、改名上传是新名字，没改名就是原目标，
+/// 目录任务没有（仍以目录本身为目标）；重试时清掉，重试仍写原目标。
+#[tokio::test]
+async fn single_file_reports_carry_the_landed_path_and_retry_keeps_the_original_target() {
+    // 改名下载。
+    let root = temp_root("u79-s3-landed-download");
+    let path = root.join("item.bin");
+    std::fs::write(&path, b"123").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    mem.put_remote("/remote/item.bin", b"456".to_vec());
+    let (engine, mut events) = TransferEngine::new(
+        mem.clone(),
+        Arc::new(RenameTo("other.bin")),
+        local_options(),
+    );
+    let id = engine.submit(TransferJob {
+        direction: Direction::Download,
+        source: "/remote/item.bin".into(),
+        target: path.display().to_string(),
+        peer: None,
+        recursive: false,
+    });
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(std::fs::read(&path).unwrap(), b"123", "原文件不动");
+    assert_eq!(std::fs::read(root.join("other.bin")).unwrap(), b"456");
+    assert_eq!(
+        r.landed_target.as_deref(),
+        Some(root.join("other.bin").display().to_string().as_str())
+    );
+
+    // 改名上传。
+    let up_root = temp_root("u79-s3-landed-upload");
+    let up = up_root.join("item.bin");
+    std::fs::write(&up, b"abc").unwrap();
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    mem.put_remote("/remote/item.bin", b"old".to_vec());
+    let (engine, mut events) = TransferEngine::new(
+        mem.clone(),
+        Arc::new(RenameTo("other.bin")),
+        local_options(),
+    );
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: up.display().to_string(),
+        target: "/remote/item.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(mem.remote_contents("/remote/item.bin"), b"old");
+    assert_eq!(mem.remote_contents("/remote/other.bin"), b"abc");
+    assert_eq!(r.landed_target.as_deref(), Some("/remote/other.bin"));
+
+    // 没改名：就是原目标；重试时清掉，重跑仍落在原目标。
+    let mem = Arc::new(MemoryEndpoints::new("/remote"));
+    let (engine, mut events) =
+        TransferEngine::new(mem.clone(), Arc::new(OverwriteAll), local_options());
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: up.display().to_string(),
+        target: "/remote/plain.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(r.landed_target.as_deref(), Some("/remote/plain.bin"));
+    // 取消后的任务可以重试：取消时没有落地路径，重试仍落在原目标。
+    let id2 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: up.display().to_string(),
+        target: "/remote/retry.bin".into(),
+        peer: None,
+        recursive: false,
+    });
+    assert!(engine.cancel(id2));
+    let r = drain_until_finished(&mut events, id2, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Cancelled);
+    assert_eq!(r.landed_target, None);
+    assert!(engine.retry(id2));
+    let r = drain_until_finished(&mut events, id2, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(r.landed_target.as_deref(), Some("/remote/retry.bin"));
+    assert_eq!(mem.remote_contents("/remote/retry.bin"), b"abc");
+
+    // 目录任务：没有单文件落地路径。
+    let dir_root = temp_root("u79-s3-landed-dir");
+    std::fs::write(dir_root.join("a.bin"), b"1").unwrap();
+    let id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: dir_root.display().to_string(),
+        target: "/remote/bundle".into(),
+        peer: None,
+        recursive: true,
+    });
+    let r = drain_until_finished(&mut events, id, Duration::from_secs(4)).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(r.landed_target, None);
+}
+
 /// U78 返工 R3：有临时文件记录、取消时通道卡住，`reap_all_parts` 只能跑一遍、共享通道只能重置一次，
 /// 且 `Cancelled` 必须在清理结束后才报给界面。
 #[tokio::test]

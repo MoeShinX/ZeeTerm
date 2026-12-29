@@ -518,8 +518,12 @@ impl SftpDemo {
         self.transfers
             .iter()
             .any(|row| {
+                // 原目标和冲突改名后的实际目标都要拦（U79 S3）。
                 !row.state.is_terminal()
-                    && transfer_blocks(side, &entry.path, row.direction, &row.source, &row.target)
+                    && (transfer_blocks(side, &entry.path, row.direction, &row.source, &row.target)
+                        || row.landed.as_deref().is_some_and(|landed| {
+                            transfer_blocks(side, &entry.path, row.direction, &row.source, landed)
+                        }))
             })
             .then(|| format!("{}{}", entry.name, t(SftpMsg::MoveTransferringSuffix)))
     }

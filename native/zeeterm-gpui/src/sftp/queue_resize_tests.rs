@@ -637,6 +637,7 @@ fn cancelling_row_locks_pause_resume_and_cancel_until_terminal(cx: &mut TestAppC
             speed_bps: 0,
             eta_secs: None,
             current: None,
+            landed_target: None,
             notes: Vec::new(),
         });
         cx.notify();
