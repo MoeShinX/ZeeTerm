@@ -145,6 +145,10 @@ impl SftpDemo {
             self.remote.scroll_to(0);
         }
         let items = items_text(self.remote.rows.len(), count);
+        // 自动刷新不改状态栏：留着「上传完成 / 失败」的提示。
+        if mode == NavMode::Auto {
+            return;
+        }
         let text = match notice {
             Some(notice) => format!("{notice} · {items}"),
             None => items,
@@ -186,8 +190,11 @@ impl SftpDemo {
             return;
         }
         let Some(channel) = self.channel.clone() else {
-            self.warn(t(SftpMsg::NotConnectedYet));
-            cx.notify();
+            // 自动刷新时没有连接（断开 / 重连中）：安静放弃，不盖掉状态栏。
+            if mode != NavMode::Auto {
+                self.warn(t(SftpMsg::NotConnectedYet));
+                cx.notify();
+            }
             return;
         };
         let trimmed = path.trim();
@@ -197,7 +204,9 @@ impl SftpDemo {
             return;
         }
         let target = normalize(&join(&self.remote.path, trimmed));
-        self.say(format!("{}{target}", t(SftpMsg::NavReadingPrefix)));
+        if mode != NavMode::Auto {
+            self.say(format!("{}{target}", t(SftpMsg::NavReadingPrefix)));
+        }
         self.remote.loading = true;
         self.remote.pending_path = (target != self.remote.path).then(|| target.clone());
         // 每次读取取一个新序号：之前还没回来的读取从这一刻起作废。
@@ -262,9 +271,12 @@ impl SftpDemo {
             format!("{}{target}", t(SftpMsg::NavReadingPrefix))
         });
         self.local.loading = true;
+        // 记住「正在切到别的目录」：读回来之前自动刷新不请求新序号（U79 S2）。
+        self.local.pending_path = (target != self.local.path).then(|| target.clone());
         let request = LocalRequest::Dir(target);
         if let Err(message) = self.submit_local(request, path.to_owned(), mode, notice, false) {
             self.local.loading = false;
+            self.local.pending_path = None;
             self.warn(message);
         }
         cx.notify();
@@ -337,11 +349,13 @@ impl SftpDemo {
                     self.local.scroll_to(0);
                 }
                 let items = items_text(self.local.rows.len(), count);
-                match notice {
-                    Some(notice) => self.say(format!("{notice} · {items}")),
-                    None => self.say(format!("{}{items}", t(SftpMsg::NavLocalCountPrefix))),
+                match (mode, notice) {
+                    // 自动刷新不改状态栏：留着「下载完成 / 失败」的提示。
+                    (NavMode::Auto, _) => {}
+                    (_, Some(notice)) => self.say(format!("{notice} · {items}")),
+                    (_, None) => self.say(format!("{}{items}", t(SftpMsg::NavLocalCountPrefix))),
                 }
-                if self.remember_last && mode != NavMode::Refresh {
+                if self.remember_last && !matches!(mode, NavMode::Refresh | NavMode::Auto) {
                     remember_last_local(self.host_id, target.clone());
                 }
                 // 设置里选的「自定义」目录用不了、已经退回下载文件夹：在状态栏说一次。
@@ -354,6 +368,11 @@ impl SftpDemo {
             }
             Err(error) => {
                 self.local.loading = false;
+                self.local.pending_path = None;
+                // 自动刷新读不出来：不报（状态栏留着完成提示），用户自己刷新时会看到原因。
+                if mode == NavMode::Auto {
+                    return;
+                }
                 if mode == NavMode::History {
                     self.local.history.forget(&requested);
                 }
@@ -390,12 +409,23 @@ impl SftpDemo {
     }
 
     /// 刷新并把这句话留在刷新后的状态栏里（"N 项"会顶掉普通提示）。
+    ///
+    /// 有用户发起的切换正在读取时（U79 S2）：只显示提示，不刷新旧目录（否则会取新序号、
+    /// 把用户那次切换的结果当成过期丢掉）；旧目录记成待刷新，切换失败留在原地时再补一次。
     pub(super) fn refresh_with_notice(
         &mut self,
         side: Side,
         notice: String,
         cx: &mut Context<Self>,
     ) {
+        if self.pane(side).is_switching_dir() {
+            if self.status != notice {
+                self.say(notice);
+            }
+            self.mark_current_dirty(side);
+            cx.notify();
+            return;
+        }
         let path = self.pane(side).path.clone();
         match side {
             Side::Remote => {

@@ -169,12 +169,14 @@ impl LinkInfo {
 }
 
 /// 换目录的方式：`Visit` 用户主动去（记进历史）；`History` 后退 / 前进（不改历史）；
-/// `Refresh` 刷新当前目录（保留选择）。
+/// `Refresh` 刷新当前目录（保留选择）；`Auto` 传输 / 操作完成后的自动刷新（同 `Refresh`，
+/// 但不改状态栏、读不出来也不报，见 `auto_refresh`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NavMode {
     Visit,
     History,
     Refresh,
+    Auto,
 }
 
 // ---------------------------------------------------------------------------

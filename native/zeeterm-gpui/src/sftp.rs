@@ -59,6 +59,7 @@ use crate::settings::data_dir;
 use crate::ssh_backend::{SshSessionFactory, factory_for_host, runtime};
 
 mod archive_ui;
+mod auto_refresh;
 mod chmod;
 mod clip;
 mod copy;
@@ -2169,6 +2170,12 @@ pub struct SftpDemo {
     local_lister: LocalLister,
     /// 本地栏的请求序号：新请求发出后，更早的读取结果作废。
     local_gate: SeqGate,
+    /// 传输 / 操作完成后两栏各自的「待刷新」（合并刷新、用户切换优先，见 `auto_refresh`）。
+    remote_auto: auto_refresh::AutoRefresh,
+    local_auto: auto_refresh::AutoRefresh,
+    /// 测试用：两栏实际发出的自动刷新次数（远端、本地）。
+    #[cfg(test)]
+    auto_refresh_issued: [u32; 2],
     /// 「下载到…」确认目录的请求序号。
     probe_gate: SeqGate,
     /// 冲突面板里「重命名」用的名字。
@@ -2374,6 +2381,10 @@ impl SftpDemo {
             listing: ListingGate::default(),
             local_lister: LocalLister::real(plan),
             local_gate: SeqGate::default(),
+            remote_auto: auto_refresh::AutoRefresh::default(),
+            local_auto: auto_refresh::AutoRefresh::default(),
+            #[cfg(test)]
+            auto_refresh_issued: [0; 2],
             probe_gate: SeqGate::default(),
             conflict_name_input,
             engine: None,
@@ -2667,6 +2678,10 @@ impl SftpDemo {
         if self.tick_pause_hook(cx) {
             changed = true;
         }
+        // 传完后合并的自动刷新：停下来以后在这里补上最后一次（U79 S2）。
+        if self.tick_auto_refresh(cx) {
+            changed = true;
+        }
         // Windows 系统文件图标是后台线程查的，查好一个就要把列表重画一次（内置图标先顶着）。
         if crate::file_icons::take_refresh(&mut self.icon_refresh) {
             changed = true;
@@ -2714,6 +2729,8 @@ impl SftpDemo {
                 }
                 self.phase = Phase::Ready;
                 self.set_remote_listing(path, entries, mode, notice);
+                // 切换成功：旧目录的待刷新作废；还在原地的标记则到点刷新。
+                self.flush_auto_refresh(Side::Remote, cx);
             }
             SftpEvent::LocalListed {
                 reply,
@@ -2721,7 +2738,11 @@ impl SftpDemo {
                 mode,
                 notice,
                 initial,
-            } => self.apply_local_listed(reply, requested, mode, notice, initial),
+            } => {
+                self.apply_local_listed(reply, requested, mode, notice, initial);
+                // 本地栏同理：切换失败留在原目录时补一次刷新。
+                self.flush_auto_refresh(Side::Local, cx);
+            }
             SftpEvent::DownloadDirChecked {
                 request,
                 dir,
@@ -2740,16 +2761,23 @@ impl SftpDemo {
                 disconnected,
             } => {
                 if self.listing.is_latest(seq) {
+                    let was_switch = self.remote.pending_path.is_some();
                     self.remote.loading = false;
                     self.remote.pending_path = None;
                     // 后退 / 前进去不了的目录从历史里拿掉，免得一直撞墙。
                     if mode == NavMode::History && !disconnected {
                         self.remote.history.forget(&path);
                     }
-                    self.warn(message);
+                    // 自动刷新读不出来不报（状态栏留着完成提示）；断线仍照常转成断开状态。
+                    if mode != NavMode::Auto || disconnected {
+                        self.warn(message);
+                    }
                     // 通道 / 连接断了：转成断开状态（会先停掉旧引擎、把没完成的传输标为失败，再自动试一次）。
                     if disconnected {
                         self.mark_disconnected(cx);
+                    } else if was_switch {
+                        // 切换失败、还留在原目录：切换期间按住的自动刷新现在补上。
+                        self.flush_auto_refresh(Side::Remote, cx);
                     }
                 }
             }
@@ -2761,10 +2789,6 @@ impl SftpDemo {
                 let report = match event {
                     TransferEvent::Progress(report) | TransferEvent::Finished(report) => report,
                 };
-                // 上传完成：远端列表里要马上看到新文件（下载完成刷新本地栏，见 `apply_report`）。
-                let finished = matches!(report.state, TransferState::Done);
-                let uploaded = report.direction == Direction::Upload && finished;
-                let copied = report.direction == Direction::RemoteCopy && finished;
                 if !self.transfers.iter().any(|row| row.id == report.id) {
                     // 行还没建（粘贴的任务是后台排进引擎的）：先记着，行建好时补上。
                     // 暂存满了也不丢终态，见 `orphan`。
@@ -2772,10 +2796,9 @@ impl SftpDemo {
                     return;
                 }
                 self.apply_report(report);
-                if uploaded || copied {
-                    let notice = self.status.clone();
-                    self.refresh_with_notice(Side::Remote, notice, cx);
-                }
+                // 完成的目标在当前目录里时 `apply_report` 已经标成待刷新：第一次马上刷，
+                // 之后合并到最多每秒一次；有用户切换在读取时先按住（U79 S2）。
+                self.tick_auto_refresh(cx);
             }
             SftpEvent::Conflict { id, info } => {
                 // 自动化钩子有值时 resolver 自己回答，不会送这个事件；走到这里是等人点。
@@ -3307,6 +3330,8 @@ impl SftpDemo {
     }
 }
 
+#[cfg(test)]
+mod auto_refresh_tests;
 #[cfg(test)]
 mod local_listing_tests;
 #[cfg(test)]
