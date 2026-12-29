@@ -469,6 +469,19 @@ impl JobState {
         }
     }
 
+    /// 等到控制标志变成 `Paused` 或 `Cancelled`（先登记再读状态，不丢通知）。
+    async fn wait_for_control_interrupt(&self) -> file::ControlState {
+        loop {
+            let notified = self.resume_signal.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.control.state() {
+                file::ControlState::Running => notified.await,
+                other => return other,
+            }
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.control.state() == file::ControlState::Cancelled
     }
@@ -730,6 +743,31 @@ impl TransferEngine {
         true
     }
 
+    /// 按任务号清掉已经结束（终态）的记录，返回还在跑、没清掉的任务号。
+    /// 引擎里不存在的任务号视为已清掉（不在返回值里）。
+    pub fn forget(&self, ids: &[TransferId]) -> Vec<TransferId> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kept = Vec::new();
+        for &id in ids {
+            if let Some(state) = jobs.get(&id) {
+                let terminal = state
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_terminal();
+                if terminal {
+                    jobs.remove(&id);
+                } else if !kept.contains(&id) {
+                    kept.push(id);
+                }
+            }
+        }
+        kept
+    }
+
     /// 清掉已经结束的任务（界面上的"清除已完成"）。返回清了几个。
     pub fn clear_finished(&self) -> usize {
         let mut jobs = self
@@ -829,13 +867,12 @@ impl TransferEngine {
             return;
         }
 
-        self.set_state(&state, TransferState::Running);
-        // 状态变成传输中要马上告诉界面：不然在第一条进度到来之前（含等同名文件的回答）
-        // 界面一直停在「准备中」。
-        self.emit(&state, true);
         let mut failed: Option<SftpError> = None;
         let mut completed_files = 0u64;
         let mut skipped_files = 0u64;
+        // 已经拿过名额、开传过至少一个文件后，再等并发名额（目录任务在两个文件之间，或者暂停后恢复）
+        // 保持 `Running`，不跳回 `Queued`。
+        let mut started_any_file = false;
         // 用下标循环：**暂停之后要重跑同一个文件**（不是跳过去）。
         let mut index = 0usize;
         while index < plan.files.len() {
@@ -843,8 +880,10 @@ impl TransferEngine {
             // 暂停：等 resume；取消：收尾。
             if state
                 .wait_while_paused(|| {
-                    self.set_state(&state, TransferState::Paused);
-                    self.emit(&state, true);
+                    if self.state_of(&state) != TransferState::Paused {
+                        self.set_state(&state, TransferState::Paused);
+                        self.emit(&state, true);
+                    }
                 })
                 .await
                 == file::ControlState::Cancelled
@@ -855,21 +894,77 @@ impl TransferEngine {
                 self.emit(&state, true);
                 return;
             }
-            // 从暂停回来：状态要变回「传输中」，不然界面一直显示已暂停。
-            if self.state_of(&state) == TransferState::Paused {
+            // 已经开传过的任务从暂停回来：立刻回到「传输中」，即使等名额也不跳回「排队中」；
+            // 还没开传过的任务交给下面的抢名额决定报「传输中」还是重新报「排队中」。
+            if started_any_file && self.state_of(&state) == TransferState::Paused {
                 self.set_state(&state, TransferState::Running);
                 self.emit(&state, true);
             }
 
-            // 文件级并发许可。
-            let _permit = match Arc::clone(&self.permits).acquire_owned().await {
-                Ok(permit) => permit,
+            // 文件级并发许可：先非阻塞试一次，没拿到时没开传过的任务如实报 `Queued`，
+            // 等名额期间暂停 / 取消立刻生效且不占名额。
+            let _permit = match Arc::clone(&self.permits).try_acquire_owned() {
+                Ok(permit) => {
+                    if self.state_of(&state) != TransferState::Running {
+                        self.set_state(&state, TransferState::Running);
+                        self.emit(&state, true);
+                    }
+                    permit
+                }
                 Err(_) => {
-                    self.set_state(&state, TransferState::Cancelled);
-                    self.emit(&state, true);
-                    return;
+                    if !started_any_file && self.state_of(&state) != TransferState::Queued {
+                        self.set_state(&state, TransferState::Queued);
+                        self.emit(&state, true);
+                    }
+                    let acquire = Arc::clone(&self.permits).acquire_owned();
+                    tokio::select! {
+                        biased;
+                        ctrl = state.wait_for_control_interrupt() => {
+                            match ctrl {
+                                file::ControlState::Cancelled => {
+                                    self.discard_partial(&state, &planned).await;
+                                    self.set_state(&state, TransferState::Cancelled);
+                                    self.emit(&state, true);
+                                    return;
+                                }
+                                file::ControlState::Paused => {
+                                    // 不占名额，回到循环开头进 wait_while_paused 立刻报 Paused。
+                                    continue;
+                                }
+                                file::ControlState::Running => unreachable!(),
+                            }
+                        }
+                        res = acquire => match res {
+                            Ok(permit) => match state.control.state() {
+                                file::ControlState::Cancelled => {
+                                    drop(permit);
+                                    self.discard_partial(&state, &planned).await;
+                                    self.set_state(&state, TransferState::Cancelled);
+                                    self.emit(&state, true);
+                                    return;
+                                }
+                                file::ControlState::Paused => {
+                                    drop(permit);
+                                    continue;
+                                }
+                                file::ControlState::Running => {
+                                    if self.state_of(&state) != TransferState::Running {
+                                        self.set_state(&state, TransferState::Running);
+                                        self.emit(&state, true);
+                                    }
+                                    permit
+                                }
+                            },
+                            Err(_) => {
+                                self.set_state(&state, TransferState::Cancelled);
+                                self.emit(&state, true);
+                                return;
+                            }
+                        }
+                    }
                 }
             };
+            started_any_file = true;
 
             self.lock_progress(&state).current = Some(planned.target.clone());
             match self.run_one_file(&state, &planned, prefer_resume).await {
@@ -1980,12 +2075,16 @@ impl TransferEngine {
 
     // ---------- 对外操作 ----------
 
-    /// 暂停一个任务（当前文件传完这一批就停，临时文件留着）。
+    /// 暂停一个任务（当前文件传完这一批就停，临时文件留着；等名额时立刻停下）。
     pub fn pause(&self, id: TransferId) -> bool {
         let Some(state) = self.job(id) else {
             return false;
         };
+        if self.state_of(&state).is_terminal() || state.is_cancelled() {
+            return false;
+        }
         state.control.pause();
+        state.resume_signal.notify_waiters();
         true
     }
 

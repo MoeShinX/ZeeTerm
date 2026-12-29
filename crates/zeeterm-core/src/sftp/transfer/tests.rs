@@ -5100,3 +5100,480 @@ async fn cancelling_a_single_stalled_upload_resets_the_wedged_channel_and_unlock
     );
     assert_eq!(memory.remote_contents("/remote/all.zip").len(), 4096);
 }
+
+type GatePair = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// 门控数据面：指定目标路径进入 `pair()` 时通知并阻塞，直到测试放行。
+/// 用于在 `concurrency = 1` 下精确复现“排队等名额”的状态与暂停/取消/续传行为。
+struct GatedTargetEndpoints {
+    inner: Arc<MemoryEndpoints>,
+    gates: Mutex<HashMap<String, GatePair>>,
+}
+
+impl GatedTargetEndpoints {
+    fn new(inner: Arc<MemoryEndpoints>) -> Self {
+        Self {
+            inner,
+            gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn gate(&self, target: &str) -> GatePair {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.gates.lock().unwrap().insert(
+            target.to_owned(),
+            (Arc::clone(&entered), Arc::clone(&release)),
+        );
+        (entered, release)
+    }
+}
+
+impl backend::RemoteLister for GatedTargetEndpoints {
+    fn list_dir<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<crate::sftp::DirEntry>, SftpError>> {
+        self.inner.list_dir(path)
+    }
+    fn stat_remote<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<russh_sftp::protocol::FileAttributes, SftpError>> {
+        self.inner.stat_remote(path)
+    }
+}
+
+impl TransferEndpoints for GatedTargetEndpoints {
+    fn pair<'a>(
+        &'a self,
+        direction: Direction,
+        peer: Option<&'a str>,
+        source: &'a str,
+        target: &'a str,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<backend::FilePair, SftpError>> {
+        let gate = self.gates.lock().unwrap().remove(target);
+        let inner = Arc::clone(&self.inner);
+        let peer = peer.map(str::to_owned);
+        let (source, target, owner) = (source.to_owned(), target.to_owned(), owner.to_owned());
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            inner
+                .pair(direction, peer.as_deref(), &source, &target, &owner)
+                .await
+        })
+    }
+    fn plan_remote_copy<'a>(
+        &'a self,
+        peer: Option<&'a str>,
+        source: &'a str,
+        target: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, Result<plan::TransferPlan, SftpError>> {
+        self.inner.plan_remote_copy(peer, source, target, recursive)
+    }
+    fn create_target_dir<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        self.inner.create_target_dir(path)
+    }
+    fn reset<'a>(&'a self) -> BoxFuture<'a, ()> {
+        self.inner.reset()
+    }
+    fn server_identity<'a>(&'a self) -> BoxFuture<'a, Result<String, SftpError>> {
+        self.inner.server_identity()
+    }
+}
+
+/// 等指定任务发出满足条件的进度或终态事件；先在 `history[from..]` 里找，再继续读通道。
+async fn wait_event_since(
+    events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    id: TransferId,
+    history: &mut Vec<ProgressReport>,
+    from: usize,
+    predicate: impl Fn(&ProgressReport) -> bool,
+) -> ProgressReport {
+    if let Some(found) = history[from..]
+        .iter()
+        .find(|r| r.id == id && predicate(r))
+        .cloned()
+    {
+        return found;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.expect("事件通道提前关闭");
+            let report = match ev {
+                TransferEvent::Progress(r) | TransferEvent::Finished(r) => r,
+            };
+            history.push(report.clone());
+            if report.id == id && predicate(&report) {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("等待事件超时")
+}
+
+/// 等指定任务发出满足条件的进度或终态事件；期间记录所有事件供断言。
+async fn wait_event_for(
+    events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    id: TransferId,
+    history: &mut Vec<ProgressReport>,
+    predicate: impl Fn(&ProgressReport) -> bool,
+) -> ProgressReport {
+    wait_event_since(events, id, history, 0, predicate).await
+}
+
+/// U78 S1：并发 1、提交 3 个任务，第 2、3 个如实报 `Queued`，前一个完成后依次变 `Running` 并完成。
+#[tokio::test]
+async fn queued_jobs_report_queued_until_a_permit_opens_then_running() {
+    let root = temp_root("u78-queued-order");
+    let f1 = root.join("one.bin");
+    let f2 = root.join("two.bin");
+    let f3 = root.join("three.bin");
+    std::fs::write(&f1, vec![1u8; 2048]).unwrap();
+    std::fs::write(&f2, vec![2u8; 2048]).unwrap();
+    std::fs::write(&f3, vec![3u8; 2048]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&memory)));
+    let (enter1, release1) = gated.gate("/remote/one.bin");
+    let (enter2, release2) = gated.gate("/remote/two.bin");
+
+    let mut opts = local_options();
+    opts.concurrency = 1;
+    let (engine, mut events) = TransferEngine::new(gated, Arc::new(OverwriteAll), opts);
+
+    let id1 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f1.display().to_string(),
+        target: "/remote/one.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter1.notified())
+        .await
+        .expect("任务 1 应拿到名额并进入传输");
+    assert_eq!(engine.state(id1), Some(TransferState::Running));
+
+    let id2 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f2.display().to_string(),
+        target: "/remote/two.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let id3 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f3.display().to_string(),
+        target: "/remote/three.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+
+    let mut history = Vec::new();
+    // 规划完（total_files == 1）仍拿不到名额：必须报 Queued 而不是 Running。
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.total_files == 1 && r.state == TransferState::Queued
+    })
+    .await;
+    wait_event_for(&mut events, id3, &mut history, |r| {
+        r.total_files == 1 && r.state == TransferState::Queued
+    })
+    .await;
+    assert_eq!(engine.state(id2), Some(TransferState::Queued));
+    assert_eq!(engine.state(id3), Some(TransferState::Queued));
+
+    // 放行任务 1：完成后任务 2 拿到名额变 Running，任务 3 仍 Queued。
+    release1.notify_waiters();
+    wait_event_for(&mut events, id1, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), enter2.notified())
+        .await
+        .expect("任务 2 应拿到名额");
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.state == TransferState::Running
+    })
+    .await;
+    assert_eq!(engine.state(id3), Some(TransferState::Queued));
+
+    // 放行任务 2：任务 2、3 依次完成。
+    release2.notify_waiters();
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    wait_event_for(&mut events, id3, &mut history, |r| {
+        r.state == TransferState::Running
+    })
+    .await;
+    wait_event_for(&mut events, id3, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    assert_eq!(memory.remote_contents("/remote/three.bin"), vec![3u8; 2048]);
+}
+
+/// U78 S1：等名额时点取消，立刻变 `Cancelled`，不用等前一个任务传完。
+#[tokio::test]
+async fn cancelling_a_queued_job_finishes_immediately_without_waiting_for_running_job() {
+    let root = temp_root("u78-queued-cancel");
+    let f1 = root.join("first.bin");
+    let f2 = root.join("second.bin");
+    std::fs::write(&f1, vec![1u8; 2048]).unwrap();
+    std::fs::write(&f2, vec![2u8; 2048]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&memory)));
+    let (enter1, release1) = gated.gate("/remote/first.bin");
+
+    let mut opts = local_options();
+    opts.concurrency = 1;
+    let (engine, mut events) = TransferEngine::new(gated, Arc::new(OverwriteAll), opts);
+
+    let id1 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f1.display().to_string(),
+        target: "/remote/first.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter1.notified())
+        .await
+        .expect("任务 1 拿到名额");
+
+    let id2 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f2.display().to_string(),
+        target: "/remote/second.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let mut history = Vec::new();
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.total_files == 1 && r.state == TransferState::Queued
+    })
+    .await;
+
+    // 任务 1 仍占着名额不放行：取消任务 2 必须立刻变成 Cancelled。
+    assert!(engine.cancel(id2));
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.state == TransferState::Cancelled
+    })
+    .await;
+    assert_eq!(engine.state(id1), Some(TransferState::Running));
+
+    release1.notify_waiters();
+    wait_event_for(&mut events, id1, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+}
+
+/// U78 S1：等名额时点暂停，立刻变 `Paused` 且不占名额；继续后重新排队并传完。
+#[tokio::test]
+async fn pausing_a_queued_job_transitions_immediately_and_resumes_to_completion() {
+    let root = temp_root("u78-queued-pause");
+    let f1 = root.join("hold.bin");
+    let f2 = root.join("wait.bin");
+    std::fs::write(&f1, vec![4u8; 2048]).unwrap();
+    std::fs::write(&f2, vec![5u8; 2048]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&memory)));
+    let (enter1, release1) = gated.gate("/remote/hold.bin");
+
+    let mut opts = local_options();
+    opts.concurrency = 1;
+    let (engine, mut events) = TransferEngine::new(gated, Arc::new(OverwriteAll), opts);
+
+    let id1 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f1.display().to_string(),
+        target: "/remote/hold.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter1.notified())
+        .await
+        .expect("任务 1 拿到名额");
+
+    let id2 = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: f2.display().to_string(),
+        target: "/remote/wait.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let mut history = Vec::new();
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.total_files == 1 && r.state == TransferState::Queued
+    })
+    .await;
+
+    // 暂停排队的任务：立刻变 Paused，不用等任务 1 结束。
+    assert!(engine.pause(id2));
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.state == TransferState::Paused
+    })
+    .await;
+    assert_eq!(engine.state(id2), Some(TransferState::Paused));
+
+    // 继续后名额仍被任务 1 占着：重新报 Queued，不跳成 Running。
+    let after_pause = history.len();
+    assert!(engine.resume(id2));
+    wait_event_since(&mut events, id2, &mut history, after_pause, |r| {
+        r.state == TransferState::Queued
+    })
+    .await;
+
+    release1.notify_waiters();
+    wait_event_for(&mut events, id1, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    wait_event_for(&mut events, id2, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    assert_eq!(memory.remote_contents("/remote/wait.bin"), vec![5u8; 2048]);
+}
+
+/// U78 S1：目录任务传到一半（两个文件之间）抢不到名额时，保持 `Running`，不跳回 `Queued`。
+#[tokio::test]
+async fn directory_job_stays_running_when_waiting_for_permit_between_files() {
+    let root = temp_root("u78-dir-no-requeue");
+    let dir = root.join("bundle");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bin"), vec![1u8; 1024]).unwrap();
+    std::fs::write(dir.join("b.bin"), vec![2u8; 1024]).unwrap();
+    let other = root.join("c.bin");
+    std::fs::write(&other, vec![3u8; 1024]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&memory)));
+    let (enter_a, release_a) = gated.gate("/remote/bundle/a.bin");
+    let (enter_c, release_c) = gated.gate("/remote/c.bin");
+
+    let mut opts = local_options();
+    opts.concurrency = 1;
+    let (engine, mut events) = TransferEngine::new(gated, Arc::new(OverwriteAll), opts);
+
+    let dir_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: dir.display().to_string(),
+        target: "/remote/bundle".to_owned(),
+        recursive: true,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter_a.notified())
+        .await
+        .expect("目录任务的第一个文件拿到名额");
+
+    // 趁 a.bin 占着名额，提交任务 2 让它先排进信号量队列。
+    let other_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: other.display().to_string(),
+        target: "/remote/c.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let mut history = Vec::new();
+    wait_event_for(&mut events, other_id, &mut history, |r| {
+        r.total_files == 1 && r.state == TransferState::Queued
+    })
+    .await;
+    let marker = history.len();
+
+    // 放行 a.bin：目录任务放下名额后，任务 2 抢到名额并停在 c.bin 门控处；
+    // 目录任务等 b.bin 名额期间必须一直保持 Running，绝不跳回 Queued。
+    release_a.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), enter_c.notified())
+        .await
+        .expect("任务 2 应先抢到名额");
+    // 给目录任务一点调度时间去走到下一个文件的 acquire_owned。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.state(dir_id), Some(TransferState::Running));
+
+    release_c.notify_waiters();
+    wait_event_for(&mut events, other_id, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+    wait_event_for(&mut events, dir_id, &mut history, |r| {
+        r.state == TransferState::Done
+    })
+    .await;
+
+    let dir_queued_after_start = history[marker..]
+        .iter()
+        .any(|r| r.id == dir_id && r.state == TransferState::Queued);
+    assert!(
+        !dir_queued_after_start,
+        "目录任务传到一半等名额时不能跳回 Queued：{:?}",
+        &history[marker..]
+    );
+    assert_eq!(
+        memory.remote_contents("/remote/bundle/b.bin"),
+        vec![2u8; 1024]
+    );
+}
+
+/// U78 S1：`forget` 只清终态任务，返回还在跑的；不存在的任务号视为已清掉。
+#[tokio::test]
+async fn forget_removes_only_terminal_jobs_and_returns_unfinished_ids() {
+    let root = temp_root("u78-forget");
+    let done_file = root.join("done.bin");
+    let busy_file = root.join("busy.bin");
+    std::fs::write(&done_file, vec![8u8; 1024]).unwrap();
+    std::fs::write(&busy_file, vec![9u8; 1024]).unwrap();
+
+    let memory = Arc::new(MemoryEndpoints::new("/remote"));
+    let gated = Arc::new(GatedTargetEndpoints::new(Arc::clone(&memory)));
+    let (enter_busy, release_busy) = gated.gate("/remote/busy.bin");
+
+    let (engine, mut events) = TransferEngine::new(gated, Arc::new(OverwriteAll), local_options());
+
+    let done_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: done_file.display().to_string(),
+        target: "/remote/done.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    let report = drain_until_finished(&mut events, done_id, Duration::from_secs(5)).await;
+    assert_eq!(report.state, TransferState::Done);
+
+    let busy_id = engine.submit(TransferJob {
+        direction: Direction::Upload,
+        source: busy_file.display().to_string(),
+        target: "/remote/busy.bin".to_owned(),
+        recursive: false,
+        peer: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), enter_busy.notified())
+        .await
+        .expect("busy 正在跑");
+
+    // 传入：已结束、正在跑、不存在、以及重复的正在跑 id。
+    let kept = engine.forget(&[done_id, busy_id, 999_999, busy_id]);
+    assert_eq!(kept, vec![busy_id]);
+    assert_eq!(engine.state(done_id), None, "终态任务应已清掉");
+    assert_eq!(
+        engine.state(busy_id),
+        Some(TransferState::Running),
+        "在跑的任务必须留着"
+    );
+
+    release_busy.notify_waiters();
+    let report = drain_until_finished(&mut events, busy_id, Duration::from_secs(5)).await;
+    assert_eq!(report.state, TransferState::Done);
+    assert!(engine.forget(&[busy_id]).is_empty());
+    assert!(engine.reports().is_empty());
+}
