@@ -673,61 +673,49 @@ pub fn plan_inline_edit(
     })
 }
 
-/// 照 [`SavePlan`] 落库：先动密码身份，再存主机，最后释放不再用的独占密码。
+/// 照 [`SavePlan`] 落库：密码身份的新建 / 覆盖 / 改名和存主机在**同一个事务**里完成（U79 D2），
+/// 主机没存成功时凭据一点不动；最后释放不再用的独占密码。
 ///
-/// 主机没存成功时，刚新建的那条密码身份删掉（免得留下没人用的孤儿）；覆盖 / 改名没法回滚，
-/// 但它们都只动这台主机自己独占的身份。释放失败不算保存失败（主机已经存好了，只是留着一条没人用的
-/// 密码，用户能在凭据页看到并删除），只记日志；日志里没有密码。
+/// 释放失败不算保存失败（主机已经存好了，只是留着一条没人用的密码，用户能在凭据页看到并删除），
+/// 只记日志；日志和错误里没有密码。
 pub fn apply_save(db: &Database, plan: SavePlan) -> Result<Host, FieldError> {
+    use zeeterm_core::store::hosts::{HostCredentialChange, HostCredentialSaveError};
+
     let SavePlan {
         identity,
         release,
-        mut draft,
+        draft,
     } = plan;
-    let mut created = None;
-    match identity {
-        IdentityAction::None => {}
+    let change = match identity {
+        IdentityAction::None => HostCredentialChange::None,
         IdentityAction::Overwrite { id, draft: lite } => {
-            db.identity_save(&lite.into_draft(Some(id)))
-                .map_err(|err| {
-                    FieldError::new(FormField::General, crate::error_text::error_text(&err))
-                })?;
+            HostCredentialChange::Update(lite.into_draft(Some(id)))
         }
         IdentityAction::Create { draft: lite } => {
-            let made = db.identity_save(&lite.into_draft(None)).map_err(|err| {
-                FieldError::new(FormField::General, crate::error_text::error_text(&err))
-            })?;
-            draft.identity_id = Some(made.id);
-            created = Some(made.id);
+            HostCredentialChange::Create(lite.into_draft(None))
         }
-        IdentityAction::Rename { id, name } => {
-            // secret 为 None：只改名，密文原样保留。
-            db.identity_save(&IdentityDraft {
-                id: Some(id),
-                name,
-                kind: IdentityKind::Password,
-                key_path: None,
-                secret: None,
-                passphrase: None,
-            })
-            .map_err(|err| {
+        // secret 为 None：只改名，密文原样保留。
+        IdentityAction::Rename { id, name } => HostCredentialChange::Update(IdentityDraft {
+            id: Some(id),
+            name,
+            kind: IdentityKind::Password,
+            key_path: None,
+            secret: None,
+            passphrase: None,
+        }),
+    };
+    let saved = db
+        .host_save_with_credential(&change, &draft)
+        .map_err(|err| match err {
+            HostCredentialSaveError::Credential(err) => {
                 FieldError::new(FormField::General, crate::error_text::error_text(&err))
-            })?;
-        }
-    }
-    let saved = match db.host_save(&draft) {
-        Ok(saved) => saved,
-        Err(err) => {
-            if let Some(id) = created {
-                let _ = db.identity_delete(id);
             }
             // 字段按错误的稳定 key 找（和界面语言无关），文案按当前语言生成。
-            return Err(FieldError::new(
+            HostCredentialSaveError::Host(err) => FieldError::new(
                 super::protocol_form::locate_error(&err),
                 crate::error_text::error_text(&err),
-            ));
-        }
-    };
+            ),
+        })?;
     if let Some(id) = release {
         match db.identity_delete(id) {
             // 两步之间被别处引用了：保留，不算错误。
@@ -1804,6 +1792,68 @@ mod tests {
         let plan = super::plan_save(&form, None, &[], &[], None).expect("合法");
         assert!(apply_save(&db, plan).is_err());
         assert!(names(&db).is_empty(), "刚建的密码要撤掉");
+    }
+
+    /// U79 D2：覆盖密码、密码身份跟着改名、新建密码，主机保存失败时凭据、主机、引用都和之前一样，
+    /// 错误里不出现密码。
+    #[test]
+    fn a_failed_host_save_rolls_back_overwrite_rename_and_create() {
+        // 覆盖。
+        let db = Database::open_in_memory().expect("内存库");
+        let host = db_password_host(&db, "web", "old-secret");
+        let pw = host.identity_id.expect("有密码");
+        let mut form = input();
+        form.name = "web";
+        form.password = "brand-new-secret";
+        form.group = Some(9999);
+        let plan = super::plan_save(
+            &form,
+            Some(&host),
+            &db.identity_list().expect("凭据"),
+            &db.host_list().expect("主机"),
+            None,
+        )
+        .expect("合法");
+        assert!(matches!(plan.identity, IdentityAction::Overwrite { .. }));
+        let err = apply_save(&db, plan).expect_err("分组不存在");
+        assert!(!err.message.contains("brand-new-secret"), "{}", err.message);
+        assert_eq!(
+            db.identity_saved_password(pw).expect("取").as_str(),
+            "old-secret",
+            "主机没存成，密码不能已经改了"
+        );
+        assert_eq!(db.host_get(host.id).expect("主机").identity_id, Some(pw));
+        assert_eq!(names(&db), ["web 的密码"]);
+
+        // 改名（主机改名，独占的「<旧名> 的密码」跟着改名）。
+        let db = Database::open_in_memory().expect("内存库");
+        let host = db_password_host(&db, "api", "keep-me");
+        let mut form = input();
+        form.name = "api2";
+        form.group = Some(9999);
+        let plan = super::plan_save(
+            &form,
+            Some(&host),
+            &db.identity_list().expect("凭据"),
+            &db.host_list().expect("主机"),
+            None,
+        )
+        .expect("合法");
+        assert!(matches!(plan.identity, IdentityAction::Rename { .. }));
+        assert!(apply_save(&db, plan).is_err());
+        assert_eq!(names(&db), ["api 的密码"], "主机没存成，凭据不能已经改名");
+        assert_eq!(db.host_get(host.id).expect("主机").name, "api");
+
+        // 新建。
+        let db = Database::open_in_memory().expect("内存库");
+        let mut form = input();
+        form.password = "fresh-secret";
+        form.group = Some(9999);
+        let plan = super::plan_save(&form, None, &[], &[], None).expect("合法");
+        let err = apply_save(&db, plan).expect_err("分组不存在");
+        assert!(!err.message.contains("fresh-secret"), "{}", err.message);
+        assert!(names(&db).is_empty());
+        assert!(db.host_list().expect("主机").is_empty());
     }
 
     #[test]
