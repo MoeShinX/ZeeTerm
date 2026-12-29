@@ -962,12 +962,19 @@ impl MainWindow {
         let local_hidden = !self.workspace.read(cx).settings().sftp_show_local;
         // 左侧边栏模式下停靠实体强制只显示远端一栏（视图层的覆盖，不写设置里的「显示本地栏」；
         // 换回右侧后下一拍按设置恢复）。主视图标签里的视图仍照设置。
-        let dock_local_hidden = local_hidden || self.sidebar_mode(cx);
+        let sidebar_mode = self.sidebar_mode(cx);
+        let dock_local_hidden = local_hidden || sidebar_mode;
         for view in self.docks.sftp.values() {
-            view.update(cx, |view, cx| view.set_local_hidden(dock_local_hidden, cx));
+            view.update(cx, |view, cx| {
+                view.set_sidebar_single(sidebar_mode, cx);
+                view.set_local_hidden(dock_local_hidden, cx);
+            });
         }
         for view in self.docks.sftp_tabs.iter().map(|tab| tab.view.clone()) {
-            view.update(cx, |view, cx| view.set_local_hidden(local_hidden, cx));
+            view.update(cx, |view, cx| {
+                view.set_sidebar_single(false, cx);
+                view.set_local_hidden(local_hidden, cx);
+            });
         }
         // 同步各 SFTP 视图对应终端的可用状态，并确保都已订阅「在终端中打开」事件（U75）。
         let mut live_sftp_ids: HashSet<::gpui::EntityId> = HashSet::new();
@@ -981,7 +988,15 @@ impl MainWindow {
             live_sftp_ids.insert(view.entity_id());
             self.ensure_sftp_subscribed(&view, window, cx);
             let state = self.workspace.read(cx).terminal_cd_state(host_id, true);
-            view.update(cx, |view, cx| view.set_terminal_state(state, cx));
+            let left_host = view.read(cx).left_remote_host_id();
+            let left_state = left_host
+                .map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
+            view.update(cx, |view, cx| {
+                view.set_terminal_state(state, cx);
+                if let Some(left_state) = left_state {
+                    view.set_left_terminal_state(left_state, cx);
+                }
+            });
         }
         let tab_views: Vec<(i64, Entity<SftpDemo>)> = self
             .docks
@@ -993,7 +1008,15 @@ impl MainWindow {
             live_sftp_ids.insert(view.entity_id());
             self.ensure_sftp_subscribed(&view, window, cx);
             let state = self.workspace.read(cx).terminal_cd_state(host_id, false);
-            view.update(cx, |view, cx| view.set_terminal_state(state, cx));
+            let left_host = view.read(cx).left_remote_host_id();
+            let left_state = left_host
+                .map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
+            view.update(cx, |view, cx| {
+                view.set_terminal_state(state, cx);
+                if let Some(left_state) = left_state {
+                    view.set_left_terminal_state(left_state, cx);
+                }
+            });
         }
         self.docks
             .sftp_subs
@@ -1013,7 +1036,7 @@ impl MainWindow {
             .collect();
         for host in stale {
             if let Some(view) = self.docks.sftp.remove(&host) {
-                view.update(cx, |view, _| view.shutdown_embedded());
+                view.update(cx, |view, cx| view.shutdown_embedded(cx));
             }
         }
         // 切到一个开着文件面板的标签、窗口又窄：和手动打开时一样收起 AI 面板。
@@ -1359,7 +1382,7 @@ impl MainWindow {
             return;
         };
         let tab = self.docks.sftp_tabs.remove(index);
-        tab.view.update(cx, |view, _| view.shutdown_embedded());
+        tab.view.update(cx, |view, cx| view.shutdown_embedded(cx));
         self.after_sftp_tab_removed(id, index, window, cx);
     }
 
@@ -1470,7 +1493,7 @@ impl MainWindow {
         if let Some(old) = self.docks.sftp.remove(&host_id)
             && old.entity_id() != view.entity_id()
         {
-            old.update(cx, |old, _| old.shutdown_embedded());
+            old.update(cx, |old, cx| old.shutdown_embedded(cx));
         }
         view.update(cx, |view, cx| {
             view.set_dock_layout(true, cx);
@@ -1611,10 +1634,10 @@ impl MainWindow {
     pub(super) fn shutdown_docks(&mut self, cx: &mut Context<Self>) {
         self.docks.ai = None;
         for (_, view) in self.docks.sftp.drain() {
-            view.update(cx, |view, _| view.shutdown_embedded());
+            view.update(cx, |view, cx| view.shutdown_embedded(cx));
         }
         for tab in self.docks.sftp_tabs.drain(..) {
-            tab.view.update(cx, |view, _| view.shutdown_embedded());
+            tab.view.update(cx, |view, cx| view.shutdown_embedded(cx));
         }
     }
 

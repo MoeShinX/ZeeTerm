@@ -33,7 +33,7 @@ use std::future::Future;
 #[cfg(debug_assertions)]
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ mod engine;
 mod fixture;
 mod follow;
 mod header;
+mod left_remote;
 mod local_listing;
 mod local_ops;
 mod local_path;
@@ -2142,6 +2143,18 @@ pub struct SftpDemo {
     focused_side: Side,
     /// 当前打开的对话框（同一时间一个）。
     dialog: Option<Dialog>,
+    /// 左侧服务器子视图模式：只显示远端栏，不允许再嵌套左栏。
+    is_left_child: bool,
+    /// 左侧边栏单栏模式：不显示左栏来源切换入口。
+    sidebar_single: bool,
+    /// 左栏切到另一台服务器时挂在这里的独立 `SftpDemo` 实体；为 `None` 时左栏显示本地。
+    left_remote: Option<left_remote::LeftRemote>,
+    /// 左栏来源选择浮层。
+    left_picker: Option<left_remote::LeftPickerState>,
+    /// 切换左栏来源时存在未完成任务，等待用户确认。
+    left_switch_prompt: Option<left_remote::LeftSwitchPrompt>,
+    /// 与 [`Self::unfinished_work`] 同步的原子计数，供父视图无 `cx` 汇总未完成工作数。
+    unfinished_atomic: Arc<AtomicUsize>,
     /// 这个窗口给安装前检查登记的未结束传输数；每个窗口一条，总数是各窗口之和。
     install_transfers: install_state::Registration,
     transfers: Vec<TransferRow>,
@@ -2378,6 +2391,12 @@ impl SftpDemo {
             local,
             focused_side: Side::Remote,
             dialog: None,
+            is_left_child: false,
+            sidebar_single: false,
+            left_remote: None,
+            left_picker: None,
+            left_switch_prompt: None,
+            unfinished_atomic: Arc::new(AtomicUsize::new(0)),
             install_transfers: install_state::Registration::new(install_state::WorkKind::Transfers),
             transfers: Vec::new(),
             queue_open: true,
@@ -2561,8 +2580,12 @@ impl SftpDemo {
             self.moving = None;
         }
         self.dialog = None;
+        self.left_picker = None;
         self._subscriptions = self.build_subscriptions(window, cx);
         self._tick = self.spawn_tick(window, cx);
+        if let Some(left) = self.left_remote.as_ref().map(|l| l.view.clone()) {
+            left.update(cx, |view, cx| view.rebind_window(window, cx));
+        }
         cx.notify();
     }
 
@@ -2649,6 +2672,15 @@ impl SftpDemo {
         self.local.rows.clear();
         // 窗口关了，这个窗口的传输不再有未结束的；安装前检查不该一直拦着更新。
         self.install_transfers.set(0);
+        self.unfinished_atomic.store(0, Ordering::Relaxed);
+    }
+
+    /// 带 `cx` 的关闭入口：先关闭左栏子视图再关闭自己。
+    fn close_with_cx(&mut self, cx: &mut Context<Self>) {
+        self.left_picker = None;
+        self.left_switch_prompt = None;
+        self.shutdown_left_remote(cx);
+        self.close();
     }
 
     /// 还没结束的传输数 + 正在跑的删除 / 压缩 / 解压：关窗口会把它们都取消，要先问。
@@ -2668,15 +2700,16 @@ impl SftpDemo {
 
     /// 窗口关闭按钮：没有未完成的传输 / 删除就直接关；有就显示确认条，窗口留着。
     fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if close_decision(self.close_confirmed, self.unfinished_work()) == CloseDecision::Close {
-            self.close();
+        let total = self.unfinished();
+        if close_decision(self.close_confirmed, total) == CloseDecision::Close {
+            self.close_with_cx(cx);
             return true;
         }
         self.close_prompt = true;
         let text = format!(
             "{}{}{}",
             t(SftpMsg::CloseBusyPrefix),
-            self.unfinished_work(),
+            total,
             t(SftpMsg::CloseBusySuffix)
         );
         self.warn(text);
@@ -2866,6 +2899,7 @@ impl SftpDemo {
                 let Some(job) = self.deleting.take_if(|job| job.id == id) else {
                     return;
                 };
+                self.sync_unfinished_atomic();
                 let message = delete_outcome_text(&job.name, &outcome);
                 if matches!(outcome, DeleteOutcome::Done(_)) {
                     self.say(message.clone());
@@ -3237,6 +3271,9 @@ impl SftpDemo {
     /// 停靠面板 → 标签（或反过来）：同一个实体换个布局，连接和两栏目录原样带过去。
     pub fn set_dock_layout(&mut self, dock: bool, cx: &mut Context<Self>) {
         self.dock = dock;
+        if let Some(left) = self.left_remote.as_ref().map(|l| l.view.clone()) {
+            left.update(cx, |view, cx| view.set_dock_layout(dock, cx));
+        }
         cx.notify();
     }
 
@@ -3260,9 +3297,13 @@ impl SftpDemo {
         self.local_hidden
     }
 
-    /// 还没结束的传输数 + 正在跑的删除：关面板 / 退出前要问（和窗口关闭用同一个口径）。
+    /// 还没结束的传输数 + 正在跑的删除：关面板 / 退出前要问（和窗口关闭用同一个口径，含左栏服务器）。
     pub fn unfinished(&self) -> usize {
         self.unfinished_work()
+            + self
+                .left_remote
+                .as_ref()
+                .map_or(0, |left| left.unfinished.load(Ordering::Relaxed))
     }
 
     pub fn is_ready(&self) -> bool {
@@ -3312,8 +3353,8 @@ impl SftpDemo {
     }
 
     /// 面板 / 标签被关掉：取消没传完的任务、停掉递归删除、放掉通道（连接回到池里给终端用）。
-    pub fn shutdown_embedded(&mut self) {
-        self.close();
+    pub fn shutdown_embedded(&mut self, cx: &mut Context<Self>) {
+        self.close_with_cx(cx);
     }
 
     /// 驱动脚本用：上传一个本地文件到远端当前目录（和菜单“上传到远端”同一条 `start_upload`）。

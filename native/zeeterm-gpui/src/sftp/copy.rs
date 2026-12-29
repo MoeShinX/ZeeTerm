@@ -194,6 +194,7 @@ impl SftpDemo {
     ) {
         if self.busy.as_ref().is_some_and(|busy| busy.op == op) {
             self.busy = None;
+            self.sync_unfinished_atomic();
         }
         let side = self
             .last_paste

@@ -345,9 +345,14 @@ impl SftpDemo {
 
         let (cancel, ok) = (entity.clone(), entity.clone());
         let confirm_disabled = !check.is_ok() || d.confirming || d.creating;
+        let host = (d.side == Side::Remote).then_some(self.host_label.as_str());
         v_flex()
             .gap_3()
-            .child(title(move_title(&d.entries)))
+            .child(super::view_dialogs::dialog_header(
+                move_title(&d.entries),
+                host,
+                tokens,
+            ))
             .child(note(t(SftpMoveViewMsg::TargetFolder), tokens))
             .child(nav_bar)
             .child(Input::new(&d.input))
@@ -448,9 +453,18 @@ impl SftpDemo {
                 .into_any_element(),
             );
         }
+        let host = self
+            .moving
+            .as_ref()
+            .is_some_and(|m| m.side == Side::Remote)
+            .then_some(self.host_label.as_str());
         v_flex()
             .gap_3()
-            .child(title(t(SftpMoveViewMsg::ConflictTitle)))
+            .child(super::view_dialogs::dialog_header(
+                t(SftpMoveViewMsg::ConflictTitle),
+                host,
+                tokens,
+            ))
             .child(note(
                 format!(
                     "{}{}{}{detail}",
