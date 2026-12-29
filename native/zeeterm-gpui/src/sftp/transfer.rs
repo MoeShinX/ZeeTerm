@@ -1,6 +1,7 @@
 //! 传输：引擎的建立、上传 / 下载任务的提交（一次用户动作一个批次）、进度行、同名文件提问的回答、
 //! 暂停 / 继续 / 取消 / 重试、拖放上传、环境变量给的自动化钩子。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -53,6 +54,63 @@ pub(super) fn reveal_local_path(target: &str) -> Option<PathBuf> {
 /// 旧引擎留下的行不会和新任务撞号；这里只管按号找，不需要再区分是哪个引擎的。
 pub(super) fn find_row(rows: &mut [TransferRow], id: TransferId) -> Option<&mut TransferRow> {
     rows.iter_mut().find(|row| row.id == id)
+}
+
+/// 清除历史组（核对一致的已完成、已取消、已跳过）：失败与核对不一致的行留着；
+/// 同步调 `engine.forget` 清引擎记录，仍在跑的任务号（例如刚点了重试）留着。
+/// 清掉的行对应的详情展开状态一并清理。返回实际清掉的行数。
+pub(super) fn clear_history_rows(
+    transfers: &mut Vec<TransferRow>,
+    expanded: &mut HashSet<TransferId>,
+    engine: Option<&TransferEngine>,
+) -> usize {
+    let history_ids: Vec<TransferId> = transfers
+        .iter()
+        .filter(|row| super::queue::is_history_row(&row.facts()))
+        .map(|row| row.id)
+        .collect();
+    if history_ids.is_empty() {
+        return 0;
+    }
+    let kept: HashSet<TransferId> = engine
+        .map(|engine| engine.forget(&history_ids).into_iter().collect())
+        .unwrap_or_default();
+    let removable: HashSet<TransferId> = history_ids
+        .into_iter()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    if removable.is_empty() {
+        return 0;
+    }
+    let before = transfers.len();
+    transfers.retain(|row| !removable.contains(&row.id));
+    for id in &removable {
+        expanded.remove(id);
+    }
+    before - transfers.len()
+}
+
+/// 移除单条终态记录（不删文件）。还在跑的任务（含引擎里未结束的）不会移除。
+pub(super) fn remove_single_row(
+    transfers: &mut Vec<TransferRow>,
+    expanded: &mut HashSet<TransferId>,
+    engine: Option<&TransferEngine>,
+    id: TransferId,
+) -> bool {
+    let Some(pos) = transfers
+        .iter()
+        .position(|row| row.id == id && row.state.is_terminal())
+    else {
+        return false;
+    };
+    if let Some(engine) = engine
+        && !engine.forget(&[id]).is_empty()
+    {
+        return false;
+    }
+    transfers.remove(pos);
+    expanded.remove(&id);
+    true
 }
 
 /// 失败的行重新提交所需的东西（纯数据，方便单测）。
@@ -723,10 +781,21 @@ impl SftpDemo {
     // ---- 队列里一行的操作 ----
 
     pub(super) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self
+            .transfers
+            .iter()
+            .any(|row| row.id == id && row.cancelling)
+        {
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
-        let text = if engine.cancel(id) {
+        let accepted = engine.cancel(id);
+        let text = if accepted {
+            if let Some(row) = find_row(&mut self.transfers, id) {
+                row.cancelling = true;
+            }
             t(SftpMsg::TransferCancelling)
         } else {
             t(SftpMsg::TransferAlreadyFinished)
@@ -741,8 +810,15 @@ impl SftpDemo {
     }
 
     /// "暂停"按钮：只改引擎里的控制标志，不阻塞界面；行状态继续跟
-    /// `ProgressReport` 走（真正停下要等当前这一批传完）。
+    /// `ProgressReport` 走（真正停下要等当前这一批传完）。已点过取消的行不再接受暂停。
     pub(super) fn pause_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self
+            .transfers
+            .iter()
+            .any(|row| row.id == id && row.cancelling)
+        {
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -755,8 +831,15 @@ impl SftpDemo {
         cx.notify();
     }
 
-    /// "继续"按钮：把控制标志改回运行并唤醒等待中的任务。
+    /// "继续"按钮：把控制标志改回运行并唤醒等待中的任务。已点过取消的行不再接受继续。
     pub(super) fn resume_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self
+            .transfers
+            .iter()
+            .any(|row| row.id == id && row.cancelling)
+        {
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -780,6 +863,9 @@ impl SftpDemo {
         let retried = self.engine.as_ref().is_some_and(|engine| engine.retry(id));
         // 引擎不认这个任务号（断线时旧引擎已经停了，重连后是新引擎）：失败的行按原来的来源 / 目标重新排一个。
         if retried {
+            if let Some(row) = find_row(&mut self.transfers, id) {
+                row.cancelling = false;
+            }
             self.say(t(SftpMsg::TransferRetrying));
         } else {
             match self.resubmit_failed(id) {
@@ -855,26 +941,65 @@ impl SftpDemo {
             MenuAction::TransferPause => self.pause_transfer(id, cx),
             MenuAction::TransferResume => self.resume_transfer(id, cx),
             MenuAction::TransferCancel => self.cancel_transfer(id, cx),
+            MenuAction::TransferRemove => self.remove_transfer(id, cx),
             _ => {}
         }
     }
 
-    /// 清掉已经结束的任务（引擎里的记录和界面上的行一起清）。
-    pub(super) fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        if let Some(engine) = &self.engine {
-            engine.clear_finished();
+    /// 移除单条终态记录（只清界面和引擎记录，绝不删文件）。还在跑的任务不会移除。
+    pub(super) fn remove_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if remove_single_row(
+            &mut self.transfers,
+            &mut self.queue_expanded_history,
+            self.engine.as_deref(),
+            id,
+        ) {
+            if !self
+                .transfers
+                .iter()
+                .any(|row| super::queue::is_history_row(&row.facts()))
+            {
+                self.queue_history_open = false;
+            }
+            self.sync_install_state();
+            self.forget_finished_batches();
+            self.say(t(SftpMsg::TransferRemoved));
+            cx.notify();
         }
-        let before = self.transfers.len();
-        self.transfers.retain(|row| !row.state.is_terminal());
+    }
+
+    /// 复制传输目标路径到剪贴板。
+    pub(super) fn copy_transfer_path(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(::gpui::ClipboardItem::new_string(path));
+        self.say(t(SftpMsg::TransferPathCopied));
+        cx.notify();
+    }
+
+    /// 清除历史组（核对一致的已完成、已取消、已跳过）；失败与核对不一致的行留着，
+    /// 引擎里还在跑的任务（例如刚点了重试）也留着。
+    pub(super) fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        let removed = clear_history_rows(
+            &mut self.transfers,
+            &mut self.queue_expanded_history,
+            self.engine.as_deref(),
+        );
+        if !self
+            .transfers
+            .iter()
+            .any(|row| super::queue::is_history_row(&row.facts()))
+        {
+            self.queue_history_open = false;
+        }
         self.sync_install_state();
         self.forget_finished_batches();
-        let removed = before - self.transfers.len();
         self.say(if removed > 0 {
-            format!(
-                "{}{removed}{}",
-                t(SftpMsg::TransferClearedPrefix),
-                t(SftpMsg::TransferClearedSuffix)
-            )
+            let count = crate::i18n::count(
+                removed as u64,
+                t(SftpMsg::TransferClearedSuffix),
+                "finished task",
+                "finished tasks",
+            );
+            format!("{}{count}", t(SftpMsg::TransferClearedPrefix))
         } else {
             t(SftpMsg::TransferNothingCleared).to_owned()
         });
@@ -1057,7 +1182,29 @@ impl SftpDemo {
 
 #[cfg(test)]
 mod reveal_tests {
-    use super::reveal_local_path;
+    use std::collections::HashSet;
+
+    use zeeterm_core::sftp::transfer::{Direction, TransferState};
+
+    use super::super::TransferRow;
+    use super::{clear_history_rows, remove_single_row, reveal_local_path};
+
+    fn make_row(id: u64, state: TransferState, done: u64, total: u64) -> TransferRow {
+        let mut row = TransferRow::new(
+            id,
+            format!("file-{id}.bin"),
+            Direction::Download,
+            None,
+            format!("/srv/file-{id}.bin"),
+            format!("C:\\tmp\\file-{id}.bin"),
+        );
+        row.state = state;
+        row.done_files = 1;
+        row.total_files = 1;
+        row.done_bytes = done;
+        row.total_bytes = total;
+        row
+    }
 
     #[test]
     fn reveal_prefers_existing_file_and_falls_back_to_parent_dir() {
@@ -1074,5 +1221,85 @@ mod reveal_tests {
             Some(dir.path().to_path_buf())
         );
         assert_eq!(reveal_local_path("   "), None);
+    }
+
+    #[test]
+    fn clear_history_keeps_failed_and_reconcile_mismatch_and_drops_expanded_state() {
+        let mut rows = vec![
+            make_row(1, TransferState::Running, 50, 100),
+            make_row(2, TransferState::Done, 100, 100),
+            make_row(3, TransferState::Failed("network".into()), 20, 100),
+            make_row(4, TransferState::Done, 80, 100), // 核对不一致：必须留着
+            make_row(5, TransferState::Cancelled, 0, 100),
+            make_row(6, TransferState::Skipped, 0, 100),
+        ];
+        let mut expanded: HashSet<u64> = [2, 4, 5].into_iter().collect();
+
+        let removed = clear_history_rows(&mut rows, &mut expanded, None);
+        assert_eq!(removed, 3, "只清 Done(一致)、Cancelled、Skipped");
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 3, 4], "进行中、失败、核对不一致都要留着");
+        assert!(
+            !expanded.contains(&2) && !expanded.contains(&5),
+            "清掉的行展开状态一起清"
+        );
+        assert!(expanded.contains(&4));
+    }
+
+    #[test]
+    fn remove_single_row_removes_only_terminal_rows() {
+        let mut rows = vec![
+            make_row(10, TransferState::Running, 50, 100),
+            make_row(11, TransferState::Failed("err".into()), 0, 100),
+            make_row(12, TransferState::Done, 50, 100), // 核对不一致
+        ];
+        let mut expanded: HashSet<u64> = [11, 12].into_iter().collect();
+
+        assert!(!remove_single_row(&mut rows, &mut expanded, None, 10));
+        assert!(remove_single_row(&mut rows, &mut expanded, None, 11));
+        assert!(remove_single_row(&mut rows, &mut expanded, None, 12));
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![10]);
+        assert!(expanded.is_empty());
+    }
+
+    #[test]
+    fn retrying_resets_started_clock_and_clears_cancelling_flag() {
+        use std::time::{Duration, Instant};
+        use zeeterm_core::sftp::transfer::ProgressReport;
+
+        let mut row = make_row(20, TransferState::Running, 10, 100);
+        row.started = Instant::now() - Duration::from_secs(120);
+        row.cancelling = true;
+
+        let cancelled = ProgressReport {
+            id: 20,
+            direction: Direction::Download,
+            state: TransferState::Cancelled,
+            total_files: 1,
+            done_files: 0,
+            skipped_files: 0,
+            skipped_bytes: 0,
+            total_bytes: 100,
+            done_bytes: 10,
+            speed_bps: 0,
+            eta_secs: None,
+            current: None,
+            notes: Vec::new(),
+        };
+        row.apply(&cancelled);
+        assert!(!row.cancelling, "到达终态后解除取消锁定");
+        assert!(row.finished.is_some());
+        let old_started = row.started;
+
+        // 重试回到 Queued：开始时间重算，不再把上一轮的 120 秒算进来。
+        let retried = ProgressReport {
+            state: TransferState::Queued,
+            done_bytes: 0,
+            ..cancelled
+        };
+        row.apply(&retried);
+        assert!(row.finished.is_none());
+        assert!(row.started > old_started, "重试必须重置 started");
     }
 }

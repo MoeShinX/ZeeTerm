@@ -51,6 +51,7 @@ pub(super) enum MenuAction {
     TransferResume,
     TransferCancel,
     TransferOpenFolder,
+    TransferRemove,
 }
 
 impl MenuAction {
@@ -87,6 +88,7 @@ impl MenuAction {
             Self::TransferResume => IconName::Play.into(),
             Self::TransferCancel => IconName::CircleX.into(),
             Self::TransferOpenFolder => Ico::FolderOpen.into(),
+            Self::TransferRemove => IconName::Close.into(),
         }
     }
 }
@@ -647,8 +649,13 @@ pub(super) fn transfer_can_open_folder(direction: Direction, state: &TransferSta
 }
 
 /// 传输队列里一行的右键菜单：和这一行右边的按钮出现的条件一致。
+/// `cancelling` 为真时不再给出暂停 / 继续 / 取消（已发起取消，等终态）。
 /// 没有可做的操作返回空，界面就不弹菜单。
-pub(super) fn build_transfer_menu(direction: Direction, state: &TransferState) -> Vec<MenuNode> {
+pub(super) fn build_transfer_menu(
+    direction: Direction,
+    state: &TransferState,
+    cancelling: bool,
+) -> Vec<MenuNode> {
     let mut nodes = Vec::new();
     let mut add = |action, label: &str| nodes.push(item(action, label, None, None));
     if transfer_can_open_folder(direction, state) {
@@ -663,22 +670,30 @@ pub(super) fn build_transfer_menu(direction: Direction, state: &TransferState) -
             t(super::SftpMsg::MenuTransferRetry),
         );
     }
-    if transfer_can_pause(state) {
-        add(
-            MenuAction::TransferPause,
-            t(super::SftpMsg::MenuTransferPause),
-        );
+    if !cancelling {
+        if transfer_can_pause(state) {
+            add(
+                MenuAction::TransferPause,
+                t(super::SftpMsg::MenuTransferPause),
+            );
+        }
+        if *state == TransferState::Paused {
+            add(
+                MenuAction::TransferResume,
+                t(super::SftpMsg::MenuTransferResume),
+            );
+        }
+        if transfer_is_live(state) {
+            add(
+                MenuAction::TransferCancel,
+                t(super::SftpMsg::MenuTransferCancel),
+            );
+        }
     }
-    if *state == TransferState::Paused {
+    if state.is_terminal() {
         add(
-            MenuAction::TransferResume,
-            t(super::SftpMsg::MenuTransferResume),
-        );
-    }
-    if transfer_is_live(state) {
-        add(
-            MenuAction::TransferCancel,
-            t(super::SftpMsg::MenuTransferCancel),
+            MenuAction::TransferRemove,
+            t(super::SftpMsg::MenuTransferRemove),
         );
     }
     nodes
@@ -1375,22 +1390,26 @@ mod tests {
             (TransferState::Paused, vec!["继续", "取消"]),
             (TransferState::WaitingReconnect, vec!["取消"]),
             (TransferState::WaitingConflict, vec!["取消"]),
-            (TransferState::Failed("x".into()), vec!["重试"]),
-            (TransferState::Cancelled, vec!["重试"]),
-            (TransferState::Skipped, vec!["重试"]),
-            (TransferState::Done, vec![]),
+            (TransferState::Failed("x".into()), vec!["重试", "移除"]),
+            (TransferState::Cancelled, vec!["重试", "移除"]),
+            (TransferState::Skipped, vec!["重试", "移除"]),
+            (TransferState::Done, vec!["移除"]),
         ];
         for (state, want) in cases {
-            let nodes = build_transfer_menu(Direction::Upload, &state);
+            let nodes = build_transfer_menu(Direction::Upload, &state, false);
             let have: Vec<&str> = nodes.iter().map(MenuNode::label).collect();
             assert_eq!(have, want, "{state:?}");
         }
-        let download_done = build_transfer_menu(Direction::Download, &TransferState::Done);
+        // 已点击取消、等终态期间：右键菜单不再给出暂停 / 继续 / 取消。
+        assert!(build_transfer_menu(Direction::Upload, &TransferState::Running, true).is_empty());
+        assert!(build_transfer_menu(Direction::Upload, &TransferState::Paused, true).is_empty());
+        let download_done = build_transfer_menu(Direction::Download, &TransferState::Done, false);
         let download_labels: Vec<&str> = download_done.iter().map(MenuNode::label).collect();
-        assert_eq!(download_labels, vec!["打开所在文件夹"]);
-        let local_copy_done = build_transfer_menu(Direction::LocalCopy, &TransferState::Done);
+        assert_eq!(download_labels, vec!["打开所在文件夹", "移除"]);
+        let local_copy_done =
+            build_transfer_menu(Direction::LocalCopy, &TransferState::Done, false);
         let local_labels: Vec<&str> = local_copy_done.iter().map(MenuNode::label).collect();
-        assert_eq!(local_labels, vec!["打开所在文件夹"]);
+        assert_eq!(local_labels, vec!["打开所在文件夹", "移除"]);
     }
 
     #[test]

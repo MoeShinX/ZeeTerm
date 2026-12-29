@@ -615,6 +615,10 @@ impl SftpDemo {
             "queue" => {
                 self.queue_open = arg(0) == "open";
             }
+            // queue_demo:<mixed|mixed_open|all_done>：只在调试构建里给离线真机截图灌样例传输队列。
+            "queue_demo" => {
+                self.seed_queue_demo(arg(0));
+            }
             // queue_drag:<dy>：像鼠标在文件列表和队列之间的拖动条上按下、挪 dy 像素（负 = 往上）、松手（V2-U53，
             // 走的是和真鼠标同一套高度规则；真鼠标事件由窗口测试覆盖）。queue_drag:default = 双击恢复默认。
             "queue_drag" => {
@@ -733,10 +737,256 @@ impl SftpDemo {
                     _ => return Ok(false),
                 }
             }
+            // queue_height:<像素|none>：仅调试截图用，不写盘，方便一次看清分组与历史行。
+            "queue_height" => {
+                if arg(0) == "none" {
+                    self.queue_height = None;
+                } else {
+                    let px_val: f32 = arg(0).parse().map_err(|_| "高度不是数字")?;
+                    self.queue_height = Some(px_val);
+                }
+            }
             other => return Err(format!("sftp_ui 不认识 {other:?}")),
         }
         cx.notify();
         Ok(true)
+    }
+
+    /// 离线演示数据（仅 debug 构建，用于界面截图验证，不连真实服务器）。
+    #[cfg(debug_assertions)]
+    fn seed_queue_demo(&mut self, preset: &str) {
+        use std::time::{Duration, Instant};
+        use zeeterm_core::sftp::transfer::{Direction, TransferState};
+
+        let now = Instant::now();
+        let make = |id: u64,
+                    name: &str,
+                    dir: Direction,
+                    source: &str,
+                    target: &str,
+                    state: TransferState,
+                    done: u64,
+                    total: u64,
+                    speed: u64,
+                    eta: Option<u64>,
+                    elapsed_secs: Option<u64>,
+                    finished_ago_secs: Option<u64>| {
+            let mut row = super::TransferRow::new(
+                id,
+                name.to_owned(),
+                dir,
+                None,
+                source.to_owned(),
+                target.to_owned(),
+            );
+            row.state = state;
+            row.total_files = 1;
+            row.done_files = u64::from(matches!(row.state, TransferState::Done));
+            row.done_bytes = done;
+            row.total_bytes = total;
+            row.speed_bps = speed;
+            row.eta_secs = eta;
+            if let Some(ago) = finished_ago_secs {
+                let fin = now.checked_sub(Duration::from_secs(ago)).unwrap_or(now);
+                row.finished = Some(fin);
+                if let Some(el) = elapsed_secs {
+                    row.started = fin.checked_sub(Duration::from_secs(el)).unwrap_or(fin);
+                }
+            }
+            row
+        };
+
+        self.transfers.clear();
+        self.queue_expanded_history.clear();
+        self.queue_open = true;
+
+        match preset {
+            "all_done" => {
+                self.queue_history_open = false;
+                self.transfers.push(make(
+                    9001,
+                    "release-core-1.8.tar.gz",
+                    Direction::Download,
+                    "/opt/releases/release-core-1.8.tar.gz",
+                    "C:\\Downloads\\releases\\release-core-1.8.tar.gz",
+                    TransferState::Done,
+                    2_450_000_000,
+                    2_450_000_000,
+                    0,
+                    None,
+                    Some(112),
+                    Some(20),
+                ));
+                self.transfers.push(make(
+                    9002,
+                    "assets-pack-2026.zip",
+                    Direction::Download,
+                    "/opt/releases/assets-pack-2026.zip",
+                    "C:\\Downloads\\releases\\assets-pack-2026.zip",
+                    TransferState::Done,
+                    3_180_000_000,
+                    3_180_000_000,
+                    0,
+                    None,
+                    Some(168),
+                    Some(5),
+                ));
+                self.transfers.push(make(
+                    9003,
+                    "checksums.sha256",
+                    Direction::Upload,
+                    "C:\\Downloads\\releases\\checksums.sha256",
+                    "/opt/releases/checksums.sha256",
+                    TransferState::Done,
+                    1_190_000_000,
+                    1_190_000_000,
+                    0,
+                    None,
+                    Some(64),
+                    Some(1),
+                ));
+            }
+            _ => {
+                let open_history = preset == "mixed_open";
+                self.queue_history_open = open_history;
+                if !open_history {
+                    // 失败
+                    self.transfers.push(make(
+                        9101,
+                        "db-snapshot.sql.gz",
+                        Direction::Upload,
+                        "C:\\Work\\db-snapshot.sql.gz",
+                        "/srv/backups/db-snapshot.sql.gz",
+                        TransferState::Failed("Permission denied on /srv/backups".to_owned()),
+                        12_400_000,
+                        84_000_000,
+                        0,
+                        None,
+                        None,
+                        Some(30),
+                    ));
+                }
+                // 进行中
+                self.transfers.push(make(
+                    9102,
+                    "server-pkg-2.4.tar.gz",
+                    Direction::Download,
+                    "/opt/packages/server-pkg-2.4.tar.gz",
+                    "C:\\Downloads\\server-pkg-2.4.tar.gz",
+                    TransferState::Running,
+                    994_000_000,
+                    1_460_000_000,
+                    4_200_000,
+                    Some(111),
+                    None,
+                    None,
+                ));
+                if !open_history {
+                    // 已暂停
+                    self.transfers.push(make(
+                        9103,
+                        "media-archive.zip",
+                        Direction::Download,
+                        "/opt/packages/media-archive.zip",
+                        "C:\\Downloads\\media-archive.zip",
+                        TransferState::Paused,
+                        180_000_000,
+                        620_000_000,
+                        0,
+                        None,
+                        None,
+                        None,
+                    ));
+                    // 排队中
+                    self.transfers.push(make(
+                        9104,
+                        "worker-image.tar",
+                        Direction::Download,
+                        "/opt/packages/worker-image.tar",
+                        "C:\\Downloads\\worker-image.tar",
+                        TransferState::Queued,
+                        0,
+                        412_000_000,
+                        0,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                // 历史：已完成（最近）
+                self.transfers.push(make(
+                    9106,
+                    "app-bundle-1.1.8.tar.gz",
+                    Direction::Download,
+                    "/opt/packages/app-bundle-1.1.8.tar.gz",
+                    "C:\\Downloads\\app-bundle-1.1.8.tar.gz",
+                    TransferState::Done,
+                    362_000_000,
+                    362_000_000,
+                    0,
+                    None,
+                    Some(94),
+                    Some(2),
+                ));
+                // 历史：已完成但有跳过内容（部分跳过文件 + 规划跳过符号链接，核对一致）
+                let mut skipped_dir = make(
+                    9107,
+                    "config-bundle",
+                    Direction::Upload,
+                    "C:\\Work\\config-bundle",
+                    "/etc/app/config-bundle",
+                    TransferState::Done,
+                    48_000_000,
+                    60_000_000,
+                    0,
+                    None,
+                    Some(15),
+                    Some(12),
+                );
+                skipped_dir.total_files = 14;
+                skipped_dir.done_files = 14;
+                skipped_dir.skipped_files = 1;
+                skipped_dir.skipped_bytes = 12_000_000;
+                skipped_dir.skipped_notes = 1;
+                skipped_dir.notes = vec![
+                    "Skipped symlink: current".to_owned(),
+                    "Skipped existing file: local.env".to_owned(),
+                ];
+                self.transfers.push(skipped_dir);
+                // 历史：已取消、已跳过
+                self.transfers.push(make(
+                    9108,
+                    "old-log.tar.gz",
+                    Direction::Download,
+                    "/var/log/old-log.tar.gz",
+                    "C:\\Downloads\\old-log.tar.gz",
+                    TransferState::Cancelled,
+                    4_000_000,
+                    90_000_000,
+                    0,
+                    None,
+                    Some(4),
+                    Some(25),
+                ));
+                self.transfers.push(make(
+                    9109,
+                    "README.md",
+                    Direction::Upload,
+                    "C:\\Work\\README.md",
+                    "/opt/packages/README.md",
+                    TransferState::Skipped,
+                    0,
+                    12_400,
+                    0,
+                    None,
+                    Some(1),
+                    Some(40),
+                ));
+                if open_history {
+                    self.queue_expanded_history.insert(9106);
+                }
+            }
+        }
     }
 }
 
