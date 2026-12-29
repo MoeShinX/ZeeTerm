@@ -160,7 +160,38 @@ impl SftpDemo {
             } else {
                 None
             },
+            peer_transfer: None,
+            hide_local_download: side == Side::Remote
+                && (self.has_left_remote() || self.is_left_child),
         }
+    }
+
+    /// 带对侧服务器信息的右键菜单上下文（双服务器模式下为左右两栏填入「传到右侧 / 传到左侧」的目标主机与目录）。
+    pub(super) fn menu_context_with_peer(&self, side: Side, cx: &App) -> MenuContext {
+        let mut ctx = self.menu_context(side);
+        if side != Side::Remote {
+            return ctx;
+        }
+        if self.is_left_child {
+            if let Some(parent) = self.parent_peer.as_ref().and_then(|w| w.upgrade()) {
+                let p = parent.read(cx);
+                ctx.peer_transfer = Some(super::menu::PeerTransferMenu {
+                    to_right: true,
+                    target_host: p.host_label.clone(),
+                    target_dir: p.remote.path.clone(),
+                    target_ready: p.is_ready() || p.fixture,
+                });
+            }
+        } else if let Some(left) = self.left_remote_entity() {
+            let l = left.read(cx);
+            ctx.peer_transfer = Some(super::menu::PeerTransferMenu {
+                to_right: false,
+                target_host: l.host_label.clone(),
+                target_dir: l.remote.path.clone(),
+                target_ready: l.is_ready() || l.fixture,
+            });
+        }
+        ctx
     }
 
     /// 第一次右键远端时问服务器有没有 tar / zip / unzip（之后用缓存；没问成下次再试）。
@@ -208,6 +239,24 @@ impl SftpDemo {
                 }
             }
             MenuAction::Transfer => self.transfer_entries(side, &entries, None),
+            MenuAction::TransferToLeft if side == Side::Remote => {
+                if let Some(left) = self.left_remote_entity() {
+                    let items = super::clip::items_from(&entries);
+                    let source = self.remote_clip_source();
+                    left.update(cx, |target, cx| {
+                        target.transfer_remote_items(items, None, source, cx);
+                    });
+                }
+            }
+            MenuAction::TransferToRight if side == Side::Remote => {
+                if let Some(parent) = self.parent_peer.as_ref().and_then(|w| w.upgrade()) {
+                    let items = super::clip::items_from(&entries);
+                    let source = self.remote_clip_source();
+                    parent.update(cx, |target, cx| {
+                        target.transfer_remote_items(items, None, source, cx);
+                    });
+                }
+            }
             MenuAction::DownloadTo => self.open_download_to(entries, window, cx),
             MenuAction::Copy => self.copy_selection(side, &entries),
             MenuAction::Paste => {

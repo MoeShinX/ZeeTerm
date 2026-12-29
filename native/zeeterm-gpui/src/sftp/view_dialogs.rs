@@ -226,6 +226,7 @@ fn append_nodes(
                 action,
                 label,
                 shortcut,
+                hint,
                 reason,
             } => {
                 let action = *action;
@@ -234,7 +235,12 @@ fn append_nodes(
                 menu = menu.item(
                     menu_kit::row(&tokens, label.clone(), action.icon(side))
                         .disabled(reason.is_some())
-                        .right(reason.clone().or_else(|| shortcut.map(str::to_owned)))
+                        .right(
+                            reason
+                                .clone()
+                                .or_else(|| hint.clone())
+                                .or_else(|| shortcut.map(str::to_owned)),
+                        )
                         .on_click(move |_, window, cx| {
                             let entries = entries.to_vec();
                             entity.update(cx, |this, cx| {
@@ -295,7 +301,7 @@ pub(super) fn file_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let context = entity.read(cx).menu_context(side);
+    let context = entity.read(cx).menu_context_with_peer(side, cx);
     let tokens = Tokens::current(cx);
     let nodes = build_menu(&context);
     let entries = Rc::new(context.entries);

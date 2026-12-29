@@ -34,6 +34,8 @@ pub(super) struct ClipSource {
     pub(super) provider: Option<Weak<SftpChannelProvider>>,
     /// 源视图当前的活数据面槽位：源断线重连后重试跨主机任务时校验 `server_key` 并取新数据面。
     pub(super) source_slot: Option<Weak<Mutex<Option<super::paste::LivePeer>>>>,
+    /// 源主机显示名（跨主机队列详情里写成 `web-1:/srv/a → db-1:/data/a`）。
+    pub(super) host_label: Option<String>,
 }
 
 impl std::fmt::Debug for ClipSource {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for ClipSource {
         f.debug_struct("ClipSource")
             .field("view", &self.view)
             .field("server_key", &self.server_key)
+            .field("host_label", &self.host_label)
             .finish_non_exhaustive()
     }
 }
@@ -594,6 +597,7 @@ mod tests {
                 server_key: Some("u@h:22".to_owned()),
                 provider: None,
                 source_slot: None,
+                host_label: None,
             },
         });
         assert_eq!(

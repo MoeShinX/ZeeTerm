@@ -543,6 +543,10 @@ impl SftpDemo {
         child: Entity<SftpDemo>,
         cx: &mut Context<Self>,
     ) {
+        let parent_weak = cx.entity().downgrade();
+        child.update(cx, |c, _| {
+            c.parent_peer = Some(parent_weak);
+        });
         let (view_id, unfinished) = {
             let read = child.read(cx);
             (read.view_id, Arc::clone(&read.unfinished_atomic))
@@ -1399,6 +1403,171 @@ mod tests {
                 c.transfers.push(row);
             });
             assert!(local_file.exists());
+        });
+    }
+
+    #[::gpui::test]
+    fn cross_pane_drag_and_menu_transfer_keep_clipboard_and_guard_dir_switch(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (right, cx) = cx.add_window_view(|window, cx| test_sftp_view(window, cx, 101, "db-1"));
+        let (other_tab, _) =
+            cx.add_window_view(|window, cx| test_sftp_view(window, cx, 303, "ops-1"));
+        cx.update(|window, cx| {
+            // 先在应用内剪贴板放一条哨兵内容，验证拖放与右键传输绝不覆盖剪贴板。
+            crate::sftp::clip::set(crate::sftp::clip::ClipContent {
+                side: crate::sftp::menu::Side::Remote,
+                items: vec![crate::sftp::clip::ClipItem {
+                    path: "/keep/sentinel.txt".to_owned(),
+                    is_dir: false,
+                }],
+                source: crate::sftp::clip::ClipSource {
+                    view: 999,
+                    server_key: Some("u@sentinel:22".to_owned()),
+                    provider: None,
+                    source_slot: None,
+                    host_label: Some("sentinel".to_owned()),
+                },
+            });
+
+            right.update(cx, |this, cx| {
+                this.remote.path = "/data".to_owned();
+                this.request_left_target(
+                    LeftTarget::Host {
+                        id: 202,
+                        label: "web-1".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let left = right.read(cx).left_remote_entity().expect("left child");
+            let file_on_left = crate::sftp::model::Entry {
+                name: "app.tar.gz".to_owned(),
+                path: "/srv/app.tar.gz".to_owned(),
+                kind: crate::sftp::model::EntryKind::File,
+                target_kind: None,
+                link_target: None,
+                size: Some(128),
+                mtime: None,
+                permissions: None,
+                owner: None,
+                hidden: false,
+                name_is_utf8: true,
+            };
+            left.update(cx, |l, _| {
+                l.remote.path = "/srv".to_owned();
+                l.remote.rows = vec![file_on_left.clone()];
+            });
+            other_tab.update(cx, |o, _| {
+                o.remote.path = "/ops".to_owned();
+                o.remote.rows = vec![crate::sftp::model::Entry {
+                    path: "/ops/script.sh".to_owned(),
+                    name: "script.sh".to_owned(),
+                    ..file_on_left.clone()
+                }];
+            });
+
+            // 双服务器菜单上下文：左栏「传到右侧」、右栏「传到左侧」、都不显示「下载到本地」。
+            let left_menu = left
+                .read(cx)
+                .menu_context_with_peer(crate::sftp::menu::Side::Remote, cx);
+            assert!(left_menu.hide_local_download);
+            assert_eq!(
+                left_menu.peer_transfer.as_ref().map(|p| (
+                    p.to_right,
+                    p.target_host.as_str(),
+                    p.target_dir.as_str()
+                )),
+                Some((true, "db-1", "/data"))
+            );
+            let right_menu = right
+                .read(cx)
+                .menu_context_with_peer(crate::sftp::menu::Side::Remote, cx);
+            assert!(right_menu.hide_local_download);
+            assert_eq!(
+                right_menu.peer_transfer.as_ref().map(|p| (
+                    p.to_right,
+                    p.target_host.as_str(),
+                    p.target_dir.as_str()
+                )),
+                Some((false, "web-1", "/srv"))
+            );
+
+            // 目标正在切换目录时，拖放和右键都会被拒绝并给出切换中提示。
+            let drag_from_left =
+                left.update(cx, |l, cx| l.drag_payload(cx, crate::sftp::menu::Side::Remote, "/srv/app.tar.gz"));
+            right.update(cx, |r, cx| {
+                r.remote.loading = true;
+                r.remote.pending_path = Some("/data/next".to_owned());
+                r.drop_pane_drag(crate::sftp::menu::Side::Remote, None, &drag_from_left, cx);
+            });
+            assert_eq!(
+                right.read(cx).status,
+                crate::i18n::t(crate::sftp::SftpMsg::OpsRemoteDirSwitching)
+            );
+            // 落到具体子目录行上（onto = Some）不被当前目录切换拦住，而是进入 start_paste（夹具无通道报未连上）。
+            right.update(cx, |r, cx| {
+                r.drop_pane_drag(
+                    crate::sftp::menu::Side::Remote,
+                    Some("/data/sub".to_owned()),
+                    &drag_from_left,
+                    cx,
+                );
+            });
+            assert_eq!(
+                right.read(cx).status,
+                crate::i18n::t(crate::sftp::SftpMsg::NotConnectedYet)
+            );
+
+            // 跨标签拖动（other_tab → right）：同样走唯一入口，不碰剪贴板。
+            let drag_from_other = other_tab.update(cx, |o, cx| {
+                o.drag_payload(cx, crate::sftp::menu::Side::Remote, "/ops/script.sh")
+            });
+            right.update(cx, |r, cx| {
+                r.remote.loading = false;
+                r.remote.pending_path = None;
+                r.status.clear();
+                r.drop_pane_drag(crate::sftp::menu::Side::Remote, None, &drag_from_other, cx);
+            });
+            assert_eq!(
+                right.read(cx).status,
+                crate::i18n::t(crate::sftp::SftpMsg::NotConnectedYet)
+            );
+
+            // 右键「传到右侧」走同一个入口。
+            right.update(cx, |r, _| r.status.clear());
+            left.update(cx, |l, cx| {
+                l.run_menu_action(
+                    crate::sftp::menu::Side::Remote,
+                    crate::sftp::menu::MenuAction::TransferToRight,
+                    vec![file_on_left.clone()],
+                    false,
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                right.read(cx).status,
+                crate::i18n::t(crate::sftp::SftpMsg::NotConnectedYet)
+            );
+
+            // 剪贴板里的哨兵内容完好无损。
+            let clip_after = crate::sftp::clip::get().expect("clipboard must stay intact");
+            assert_eq!(clip_after.items.len(), 1);
+            assert_eq!(clip_after.items[0].path, "/keep/sentinel.txt");
+            crate::sftp::clip::clear();
+
+            // 切回本地后菜单恢复正常「下载到本地」。
+            right.update(cx, |r, cx| {
+                r.request_left_target(LeftTarget::Local, window, cx);
+            });
+            let restored_menu = right
+                .read(cx)
+                .menu_context_with_peer(crate::sftp::menu::Side::Remote, cx);
+            assert!(!restored_menu.hide_local_download);
+            assert!(restored_menu.peer_transfer.is_none());
         });
     }
 }

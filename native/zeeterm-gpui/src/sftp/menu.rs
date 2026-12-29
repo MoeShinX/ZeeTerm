@@ -26,6 +26,8 @@ pub(super) enum MenuAction {
     OpenInTerminal,
     EditBuiltin,
     Transfer,
+    TransferToRight,
+    TransferToLeft,
     DownloadTo,
     Copy,
     Paste,
@@ -67,6 +69,8 @@ impl MenuAction {
                 Side::Remote => Ico::Download.into(),
                 Side::Local => Ico::Upload.into(),
             },
+            Self::TransferToRight => IconName::ArrowRight.into(),
+            Self::TransferToLeft => IconName::ArrowLeft.into(),
             Self::DownloadTo => Ico::Download.into(),
             Self::Copy | Self::CopyPath => IconName::Copy.into(),
             Self::Paste => Ico::ClipboardPaste.into(),
@@ -111,6 +115,8 @@ pub(super) enum MenuNode {
         action: MenuAction,
         label: String,
         shortcut: Option<&'static str>,
+        /// 启用时显示在右侧的辅助说明（如「传到右侧」的目标主机与目录）。
+        hint: Option<String>,
         /// `Some` = 置灰，值是原因。
         reason: Option<String>,
     },
@@ -174,6 +180,15 @@ pub(super) enum ConnectionState {
     Down,
 }
 
+/// 双服务器模式下，对面那一栏的目标信息（供右键「传到右侧 / 传到左侧」显示目标主机与目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PeerTransferMenu {
+    pub(super) to_right: bool,
+    pub(super) target_host: String,
+    pub(super) target_dir: String,
+    pub(super) target_ready: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct MenuContext {
     pub(super) side: Side,
@@ -190,6 +205,10 @@ pub(super) struct MenuContext {
     pub(super) connection: ConnectionState,
     /// 对应终端不可用时的原因（仅远端有效：`None` = 已连接，可点「在终端中打开」）。
     pub(super) terminal_unavailable_reason: Option<String>,
+    /// 双服务器模式下的对侧服务器信息；单服务器或本地栏为 `None`。
+    pub(super) peer_transfer: Option<PeerTransferMenu>,
+    /// 左栏不是本地（而是另一台服务器）时，不提供「下载到本地」，只提供「下载到…」。
+    pub(super) hide_local_download: bool,
 }
 
 fn item(
@@ -202,6 +221,22 @@ fn item(
         action,
         label: label.to_owned(),
         shortcut,
+        hint: None,
+        reason,
+    }
+}
+
+fn item_with_hint(
+    action: MenuAction,
+    label: &str,
+    hint: Option<String>,
+    reason: Option<String>,
+) -> MenuNode {
+    MenuNode::Item {
+        action,
+        label: label.to_owned(),
+        shortcut: None,
+        hint,
         reason,
     }
 }
@@ -541,9 +576,32 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
             None,
         ));
     }
-    nodes.extend([
-        MenuNode::Separator,
-        item(
+    nodes.push(MenuNode::Separator);
+    if is_remote && let Some(peer) = &context.peer_transfer {
+        let (action, label) = if peer.to_right {
+            (
+                MenuAction::TransferToRight,
+                t(super::SftpMsg::MenuTransferToRight),
+            )
+        } else {
+            (
+                MenuAction::TransferToLeft,
+                t(super::SftpMsg::MenuTransferToLeft),
+            )
+        };
+        let peer_reason = if !peer.target_ready {
+            Some(t(super::SftpMsg::MenuNotConnected).to_owned())
+        } else if peer.target_dir.trim().is_empty() {
+            Some(t(super::SftpMsg::MenuEnterDir).to_owned())
+        } else {
+            transfer_reason.clone()
+        };
+        let hint = (!peer.target_dir.trim().is_empty())
+            .then(|| format!("{}:{}", peer.target_host, peer.target_dir));
+        nodes.push(item_with_hint(action, label, hint, peer_reason));
+    }
+    if !(is_remote && context.hide_local_download) {
+        nodes.push(item(
             MenuAction::Transfer,
             if is_remote {
                 t(super::SftpMsg::MenuDownloadToLocal)
@@ -552,8 +610,8 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
             },
             transfer_reason.clone(),
             None,
-        ),
-    ]);
+        ));
+    }
     if is_remote {
         nodes.push(item(
             MenuAction::DownloadTo,
@@ -744,6 +802,8 @@ mod tests {
             archive: None,
             connection: ConnectionState::Connected,
             terminal_unavailable_reason: None,
+            peer_transfer: None,
+            hide_local_download: false,
         }
     }
 
@@ -1368,6 +1428,7 @@ mod tests {
             action: MenuAction::Refresh,
             label: "a".into(),
             shortcut: None,
+            hint: None,
             reason: None,
         };
         let tidy = tidy_separators(vec![
@@ -1484,6 +1545,62 @@ mod tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn dual_server_menu_shows_transfer_to_peer_and_replaces_local_download() {
+        let mut left_ctx = context(Side::Remote, false, vec![entry("a.txt", EntryKind::File)]);
+        left_ctx.peer_transfer = Some(super::PeerTransferMenu {
+            to_right: true,
+            target_host: "db-1".to_owned(),
+            target_dir: "/data".to_owned(),
+            target_ready: true,
+        });
+        left_ctx.hide_local_download = true;
+        let left_nodes = build_menu(&left_ctx);
+        match find(&left_nodes, MenuAction::TransferToRight) {
+            Some(MenuNode::Item {
+                label,
+                hint,
+                reason,
+                ..
+            }) => {
+                assert_eq!(label, "传到右侧");
+                assert_eq!(hint.as_deref(), Some("db-1:/data"));
+                assert_eq!(reason, &None);
+            }
+            other => panic!("缺少传到右侧：{other:?}"),
+        }
+        assert!(
+            find(&left_nodes, MenuAction::Transfer).is_none(),
+            "双服务器模式下不该出现「下载到本地」"
+        );
+        assert!(find(&left_nodes, MenuAction::DownloadTo).is_some());
+
+        let mut right_ctx = context(Side::Remote, false, vec![entry("b.txt", EntryKind::File)]);
+        right_ctx.peer_transfer = Some(super::PeerTransferMenu {
+            to_right: false,
+            target_host: "web-1".to_owned(),
+            target_dir: "/srv".to_owned(),
+            target_ready: false,
+        });
+        right_ctx.hide_local_download = true;
+        let right_nodes = build_menu(&right_ctx);
+        match find(&right_nodes, MenuAction::TransferToLeft) {
+            Some(MenuNode::Item {
+                label,
+                hint,
+                reason,
+                ..
+            }) => {
+                assert_eq!(label, "传到左侧");
+                assert_eq!(hint.as_deref(), Some("web-1:/srv"));
+                assert!(reason.is_some(), "对侧未连接时置灰并说明原因");
+            }
+            other => panic!("缺少传到左侧：{other:?}"),
+        }
+        assert!(find(&right_nodes, MenuAction::Transfer).is_none());
+        assert!(find(&right_nodes, MenuAction::DownloadTo).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -1498,6 +1615,8 @@ mod icon_tests {
             OpenInTerminal,
             EditBuiltin,
             Transfer,
+            TransferToRight,
+            TransferToLeft,
             DownloadTo,
             Copy,
             Paste,

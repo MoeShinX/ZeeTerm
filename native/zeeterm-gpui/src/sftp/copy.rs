@@ -44,6 +44,8 @@ pub(super) fn paste_block_reason(side: Side, target_dir: &str) -> Option<String>
         archive: None,
         connection: super::menu::ConnectionState::Connected,
         terminal_unavailable_reason: None,
+        peer_transfer: None,
+        hide_local_download: false,
     })
 }
 
@@ -55,22 +57,61 @@ pub(super) struct LastPaste {
 }
 
 impl SftpDemo {
+    /// 构造以当前视图远端栏为源的 [`ClipSource`]（供拖放、右键「传到左/右侧」与复制共用）。
+    pub(super) fn remote_clip_source(&self) -> ClipSource {
+        ClipSource {
+            view: self.view_id,
+            server_key: self.channel.as_ref().map(|c| c.server_key().to_owned()),
+            provider: self.provider.as_ref().map(Arc::downgrade),
+            source_slot: Some(Arc::downgrade(&self.live_peer)),
+            host_label: Some(self.host_label.clone()),
+        }
+    }
+
+    /// 跨栏 / 跨标签远端传输的唯一入口（左右拖放、跨标签拖放、右键「传到左/右侧」都走这里）：
+    /// 直接调 `start_paste`，**绝不写入应用内剪贴板**；目标目录在调用时定下来，正在切换目录时拒绝。
+    pub(super) fn transfer_remote_items(
+        &mut self,
+        items: Vec<ClipItem>,
+        onto: Option<String>,
+        source: ClipSource,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            self.warn(t(SftpMsg::DragNotUtf8));
+            cx.notify();
+            return;
+        }
+        if onto.is_none() && self.remote.is_switching_dir() {
+            self.warn(t(SftpMsg::OpsRemoteDirSwitching));
+            cx.notify();
+            return;
+        }
+        let target_dir = onto.unwrap_or_else(|| self.remote.path.clone());
+        if target_dir.trim().is_empty() {
+            self.warn(t(SftpMsg::OpsRemoteDirHint));
+            cx.notify();
+            return;
+        }
+        self.start_paste(items, Side::Remote, target_dir, source, false, cx);
+    }
+
     /// Ctrl+C / 菜单「复制」：记下选中的条目（名字不是 UTF-8 的不放进去）。
     pub(super) fn copy_selection(&mut self, side: Side, entries: &[Entry]) {
         let items = clip::items_from(entries);
         if items.is_empty() {
             return self.warn(t(SftpMsg::CopySelectionNotUtf8));
         }
-        let remote = side == Side::Remote;
-        let source = ClipSource {
-            view: self.view_id,
-            server_key: remote
-                .then(|| self.channel.as_ref().map(|c| c.server_key().to_owned()))
-                .flatten(),
-            provider: remote
-                .then(|| self.provider.as_ref().map(Arc::downgrade))
-                .flatten(),
-            source_slot: remote.then(|| Arc::downgrade(&self.live_peer)),
+        let source = if side == Side::Remote {
+            self.remote_clip_source()
+        } else {
+            ClipSource {
+                view: self.view_id,
+                server_key: None,
+                provider: None,
+                source_slot: None,
+                host_label: None,
+            }
         };
         let count = items.len();
         clip::set(ClipContent {

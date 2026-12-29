@@ -281,6 +281,8 @@ enum SftpMsg {
     MenuDownloadToLocal,
     MenuUploadToRemote,
     MenuDownloadTo,
+    MenuTransferToRight,
+    MenuTransferToLeft,
     MenuCopy,
     MenuCopyPath,
     MenuRename,
@@ -796,6 +798,8 @@ impl Msg for SftpMsg {
             Self::MenuDownloadToLocal => "下载到本地",
             Self::MenuUploadToRemote => "上传到远端",
             Self::MenuDownloadTo => "下载到…",
+            Self::MenuTransferToRight => "传到右侧",
+            Self::MenuTransferToLeft => "传到左侧",
             Self::MenuCopy => "复制",
             Self::MenuCopyPath => "复制路径",
             Self::MenuRename => "重命名",
@@ -1331,6 +1335,8 @@ impl Msg for SftpMsg {
             Self::MenuDownloadToLocal => "Download to Local",
             Self::MenuUploadToRemote => "Upload to Remote",
             Self::MenuDownloadTo => "Download to…",
+            Self::MenuTransferToRight => "Transfer to Right",
+            Self::MenuTransferToLeft => "Transfer to Left",
             Self::MenuCopy => "Copy",
             Self::MenuCopyPath => "Copy Path",
             Self::MenuRename => "Rename",
@@ -2145,6 +2151,8 @@ pub struct SftpDemo {
     dialog: Option<Dialog>,
     /// 左侧服务器子视图模式：只显示远端栏，不允许再嵌套左栏。
     is_left_child: bool,
+    /// 左子视图对应的父（右侧）视图弱引用：用于右键「传到右侧」与显示目标主机/目录。
+    parent_peer: Option<::gpui::WeakEntity<SftpDemo>>,
     /// 左侧边栏单栏模式：不显示左栏来源切换入口。
     sidebar_single: bool,
     /// 左栏切到另一台服务器时挂在这里的独立 `SftpDemo` 实体；为 `None` 时左栏显示本地。
@@ -2392,6 +2400,7 @@ impl SftpDemo {
             focused_side: Side::Remote,
             dialog: None,
             is_left_child: false,
+            parent_peer: None,
             sidebar_single: false,
             left_remote: None,
             left_picker: None,

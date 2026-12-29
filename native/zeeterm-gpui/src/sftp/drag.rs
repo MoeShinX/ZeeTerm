@@ -94,6 +94,22 @@ pub(super) fn transfer_side(dragged_from: Side, dropped_on: Side) -> Option<Side
     (dragged_from != dropped_on).then_some(dropped_on)
 }
 
+/// 这一栏接不接这个拖动载荷：
+/// - 同一个视图内：只能拖到对面那一栏（本地 ↔ 远端）；
+/// - 跨视图（左右双服务器、跨标签 / 跨文件窗口）：只接受**远端 → 远端**。
+pub(super) fn accepts_drag(
+    drag_view_id: u64,
+    drag_side: Side,
+    target_view_id: u64,
+    target_side: Side,
+) -> bool {
+    if drag_view_id == target_view_id {
+        transfer_side(drag_side, target_side).is_some()
+    } else {
+        drag_side == Side::Remote && target_side == Side::Remote
+    }
+}
+
 impl SftpDemo {
     /// 这一栏里按下 `anchor` 那一行时要拖的条目：它在选择里就是整个选择，不在就只有它；
     /// 名字不是 UTF-8 的（不可操作）不带。
@@ -140,7 +156,8 @@ impl SftpDemo {
     }
 
     /// 拖动落在 `target` 这一栏上：`onto` 是落点的目录行（没指到目录行就是这一栏的当前目录）。
-    /// 本地 → 远端是上传，远端 → 本地是下载，一次拖放一个批次；同一栏里拖什么也不做。
+    /// - 同视图内：本地 → 远端是上传，远端 → 本地是下载，一次拖放一个批次；
+    /// - 跨视图（双服务器左右互拖、跨标签拖放）：远端 → 远端走 [`Self::transfer_remote_items`]（直接调 `start_paste`，不写剪贴板）。
     pub(super) fn drop_pane_drag(
         &mut self,
         target: Side,
@@ -148,8 +165,24 @@ impl SftpDemo {
         drag: &SftpDrag,
         cx: &mut Context<Self>,
     ) {
-        // 别的视图（比如停靠面板和标签页各有一个）里拖来的不收：条目的选择在那个视图里。
-        if drag.view_id != self.view_id || super::drag::transfer_side(drag.side, target).is_none() {
+        if !accepts_drag(drag.view_id, drag.side, self.view_id, target) {
+            return;
+        }
+        if drag.view_id != self.view_id {
+            let Some(source_view) = drag.view.upgrade() else {
+                self.warn(t(super::SftpMsg::PasteSourceClosed));
+                cx.notify();
+                return;
+            };
+            let (entries, source) = {
+                let read = source_view.read(cx);
+                (
+                    read.drag_entries(Side::Remote, &drag.anchor),
+                    read.remote_clip_source(),
+                )
+            };
+            let items = super::clip::items_from(&entries);
+            self.transfer_remote_items(items, onto, source, cx);
             return;
         }
         let entries = self.drag_entries(drag.side, &drag.anchor);
@@ -213,7 +246,10 @@ impl Render for SftpDragChip {
 #[cfg(test)]
 mod tests {
     // 不写 `use super::*`：父模块 glob 进来的 `gpui_kit::test` 会盖掉内置的 `#[test]`。
-    use super::{Side, has_control_chars, quote_remote_path, terminal_insert_text, transfer_side};
+    use super::{
+        Side, accepts_drag, has_control_chars, quote_remote_path, terminal_insert_text,
+        transfer_side,
+    };
 
     #[test]
     fn quoting_follows_the_posix_single_quote_rule() {
@@ -247,5 +283,18 @@ mod tests {
         assert_eq!(transfer_side(Side::Remote, Side::Local), Some(Side::Local));
         assert_eq!(transfer_side(Side::Remote, Side::Remote), None);
         assert_eq!(transfer_side(Side::Local, Side::Local), None);
+    }
+
+    #[test]
+    fn cross_view_drag_accepts_only_remote_to_remote() {
+        assert!(accepts_drag(1, Side::Local, 1, Side::Remote));
+        assert!(accepts_drag(1, Side::Remote, 1, Side::Local));
+        assert!(!accepts_drag(1, Side::Remote, 1, Side::Remote));
+        assert!(!accepts_drag(1, Side::Local, 1, Side::Local));
+
+        assert!(accepts_drag(1, Side::Remote, 2, Side::Remote));
+        assert!(!accepts_drag(1, Side::Local, 2, Side::Remote));
+        assert!(!accepts_drag(1, Side::Remote, 2, Side::Local));
+        assert!(!accepts_drag(1, Side::Local, 2, Side::Local));
     }
 }
