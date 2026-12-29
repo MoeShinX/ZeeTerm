@@ -766,6 +766,10 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "onedrive.upload_url_bad" => "The upload address returned by OneDrive is invalid",
         "onedrive.upload_not_https" => "The upload address returned by OneDrive is not https",
         "backup.too_many" => "Too many backups were made within the same second",
+        "backup.written_empty" => "The backup file is empty after writing",
+        "backup.safety_unreadable" => {
+            "The safety backup made before writing cannot be read back; stopped, and the existing data was not changed: {cause}"
+        }
         "backup.path_bad" => "The backup path is invalid",
         "backup.not_backup" => "This is not a ZeeTerm backup file",
         "backup.outside_dir" => "The backup file is not in the backup folder",

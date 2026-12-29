@@ -134,6 +134,9 @@ impl<'a> BackupStore<'a> {
     }
 
     /// 写一份备份，然后按 `keep` 清理旧备份。返回新备份的信息。
+    ///
+    /// 清理永远不删本次刚写的那份（系统时间往回调过时它的文件名反而最早）；写完后确认文件还在、
+    /// 大小不为 0，否则返回错误（U79 D1）。
     pub fn create(
         &self,
         snapshot: &SyncSnapshot,
@@ -142,6 +145,21 @@ impl<'a> BackupStore<'a> {
         now: i64,
         keep: usize,
         app_version: Option<&str>,
+    ) -> Result<BackupInfo, SyncError> {
+        self.create_protecting(snapshot, local, accounts, now, keep, app_version, &[])
+    }
+
+    /// 同 [`Self::create`]，另外 `protect` 里的文件（比如正在恢复的那份）也不会被这次清理删掉。
+    #[allow(clippy::too_many_arguments)]
+    fn create_protecting(
+        &self,
+        snapshot: &SyncSnapshot,
+        local: &LocalExtras,
+        accounts: Option<&SyncAccounts>,
+        now: i64,
+        keep: usize,
+        app_version: Option<&str>,
+        protect: &[&Path],
     ) -> Result<BackupInfo, SyncError> {
         std::fs::create_dir_all(&self.dir)?;
         let envelope = BackupEnvelope {
@@ -198,12 +216,12 @@ impl<'a> BackupStore<'a> {
         // 清理旧备份只是收尾：Windows 上某份旧备份被杀软 / 备份软件占着就删不掉，这不能让
         // "新备份已经写好"变成整次同步 / 恢复失败（上传前就中止，重试还会再多写一份）。
         // 只记日志，下次创建备份时会再清一次。
-        if let Err(err) = self.prune(keep) {
+        let mut protected: Vec<&Path> = protect.to_vec();
+        protected.push(&path);
+        if let Err(err) = self.prune_with(keep, &protected, &|path| std::fs::remove_file(path)) {
             tracing::warn!(error = %err, "清理旧备份失败，已保留；新备份照常有效");
         }
-        let size = std::fs::metadata(&path)
-            .map(|m| m.len())
-            .unwrap_or_default();
+        let size = Self::written_size(&path)?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -218,16 +236,43 @@ impl<'a> BackupStore<'a> {
         })
     }
 
+    /// 刚写好的备份文件大小：文件不见了、读不到属性或大小是 0 都是错误（不能当 0 报成功）。
+    pub(crate) fn written_size(path: &Path) -> Result<u64, SyncError> {
+        let size = std::fs::metadata(path).map_err(SyncError::Io)?.len();
+        if size == 0 {
+            return Err(SyncError::Internal(Reason::new(
+                reason_keys::BK_WRITTEN_EMPTY,
+                "备份写完后是空文件",
+            )));
+        }
+        Ok(size)
+    }
+
+    /// 确认刚做的安全备份能读回来、能解开；读不出来就中止，现有数据一点不动（U79 D1）。
+    pub(crate) fn verify_safety_backup(&self, info: &BackupInfo) -> Result<(), SyncError> {
+        self.load(Path::new(&info.path)).map(|_| ()).map_err(|err| {
+            SyncError::Internal(
+                Reason::new(
+                    reason_keys::BK_SAFETY_UNREADABLE,
+                    format!("写入前做的安全备份读不出来，已中止，现有数据没有改动：{err}"),
+                )
+                .with("cause", &err),
+            )
+        })
+    }
+
     /// 按文件名排序（时间 → 序号），删掉超出 `keep` 的旧备份。
     ///
     /// 某一份删不掉不影响删其余的：全部试完，再把第一个错误报出来。
     pub fn prune(&self, keep: usize) -> Result<usize, SyncError> {
-        self.prune_with(keep, &|path| std::fs::remove_file(path))
+        self.prune_with(keep, &[], &|path| std::fs::remove_file(path))
     }
 
+    /// `protect` 里的文件不删（仍算在保留数里），其余从最旧的开始删，直到不超过 `keep`。
     fn prune_with(
         &self,
         keep: usize,
+        protect: &[&Path],
         remove: &dyn Fn(&Path) -> std::io::Result<()>,
     ) -> Result<usize, SyncError> {
         let keep = keep.max(1);
@@ -246,10 +291,23 @@ impl<'a> BackupStore<'a> {
             }
         }
         backups.sort();
+        let is_protected = |path: &Path| {
+            protect.iter().any(|kept| {
+                *kept == path
+                    || matches!(
+                        (kept.canonicalize(), path.canonicalize()),
+                        (Ok(a), Ok(b)) if a == b
+                    )
+            })
+        };
         let excess = backups.len().saturating_sub(keep);
         let mut removed = 0usize;
         let mut first_error = None;
-        for (_, _, path) in backups.into_iter().take(excess) {
+        for (_, _, path) in backups
+            .into_iter()
+            .filter(|(_, _, path)| !is_protected(path))
+            .take(excess)
+        {
             match remove(&path) {
                 Ok(()) => removed += 1,
                 Err(err) => {
@@ -379,14 +437,18 @@ impl<'a> BackupStore<'a> {
         let envelope = self.load(backup_path)?;
         let current = snapshot_local(db, self.sealer, device_id, known_hosts_path, now)?;
         let keep = db.sync_backup_keep()?;
-        let safety_backup = self.create(
+        // 正在恢复的那份不能被这次清理删掉（保留数小、它又是最旧的时候会发生）。
+        let safety_backup = self.create_protecting(
             &current,
             &LocalExtras::read(db)?,
             SyncAccounts::read(db, self.sealer)?.as_ref(),
             now,
             keep,
             envelope.app_version.as_deref(),
+            &[backup_path],
         )?;
+        // 写入数据之前把安全备份重新读一遍：读不出来就没有可以撤回的那份，中止。
+        self.verify_safety_backup(&safety_backup)?;
         // 安全备份和写入之间用户又改了本地的话，备份就不是“恢复前的状态”了，
         // 所以带上同样的检查。
         // 备份里的记录如果在备份之后被删过（本机有它的有效墓碑），原样写回会在下一次同步

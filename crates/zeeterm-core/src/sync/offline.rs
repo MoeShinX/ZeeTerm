@@ -205,7 +205,8 @@ impl SyncEngine<'_> {
         } = plan;
 
         let keep = self.db.sync_backup_keep().map_err(SyncError::from)?;
-        let safety_backup = self.backup_store().create(
+        let store = self.backup_store();
+        let safety_backup = store.create(
             &current,
             &super::local_extras::LocalExtras::read(self.db)?,
             SyncAccounts::read(self.db, self.sealer)?.as_ref(),
@@ -213,6 +214,8 @@ impl SyncEngine<'_> {
             keep,
             self.app_version.as_deref(),
         )?;
+        // 写入数据之前把安全备份重新读一遍：读不出来就没有可以撤回的那份，中止（U79 D1）。
+        store.verify_safety_backup(&safety_backup)?;
         let applied = apply_snapshot_guarded_with(
             self.db,
             &target,
@@ -553,5 +556,35 @@ mod tests {
         let path = dir.join("small.zeetermbak");
         std::fs::write(&path, b"package").unwrap();
         assert_eq!(read_offline_file(&path).unwrap(), b"package");
+    }
+
+    /// 能封装、但读不回来的本机密封（模拟安全备份写好了却解不开）。
+    struct SealOnly(TestSealer);
+
+    impl SecretSealer for SealOnly {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SyncError> {
+            self.0.seal(plaintext)
+        }
+        fn open(&self, _blob: &[u8]) -> Result<Vec<u8>, SyncError> {
+            Err(SyncError::InvalidData(crate::error::Reason::text(
+                "模拟：密文读不出来".to_owned(),
+            )))
+        }
+    }
+
+    /// U79 D1：导入前做的安全备份读不出来：中止导入，本机数据一点不动。
+    #[test]
+    fn an_unreadable_safety_backup_aborts_the_import_and_changes_nothing() {
+        let (_source, bytes) = source_file();
+        let sealer = SealOnly(TestSealer(4));
+        let target = Machine::new("unreadable-safety");
+        target.db.host_save(&host("local", None)).unwrap();
+        let result = target.engine(&sealer, "dev-b").import_offline(
+            &bytes,
+            PASSWORD,
+            OfflineImportMode::Replace,
+        );
+        assert!(result.is_err(), "安全备份读不出来必须中止");
+        assert_eq!(names(&target.db), vec!["local"], "本机数据不能被改");
     }
 }

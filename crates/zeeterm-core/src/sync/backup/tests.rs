@@ -334,7 +334,7 @@ fn prune_keeps_going_past_a_file_it_cannot_remove() {
         make_backup(&store, 1_700_000_000 + index, 20).expect("备份");
     }
     let stuck = store.list().expect("列表").pop().expect("最旧的一份").path;
-    let result = store.prune_with(1, &|path| {
+    let result = store.prune_with(1, &[], &|path| {
         if path == Path::new(&stuck) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
@@ -404,4 +404,148 @@ fn backups_written_before_the_rename_are_still_listed_and_restorable() {
     make_backup(&store, 1_760_000_200, 1).expect("再备份");
     assert!(!legacy_path.exists(), "旧名备份照常参与轮转");
     assert_eq!(store.list().expect("列表").len(), 1);
+}
+
+/// 只在测试里用：第 `fail_from` 次（从 0 数）及以后的 `open` 都失败，模拟「安全备份写好了却读不出来」。
+struct FlakySealer {
+    inner: TestSealer,
+    opens: std::sync::atomic::AtomicUsize,
+    fail_from: std::sync::atomic::AtomicUsize,
+}
+
+impl FlakySealer {
+    fn new(key: u8) -> Self {
+        Self {
+            inner: TestSealer(key),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+            fail_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// 从下一次之后（允许再成功 `allowed` 次）开始全部失败。
+    fn fail_after(&self, allowed: usize) {
+        use std::sync::atomic::Ordering;
+        self.fail_from.store(
+            self.opens.load(Ordering::SeqCst) + allowed,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl crate::sync::sealer::SecretSealer for FlakySealer {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SyncError> {
+        self.inner.seal(plaintext)
+    }
+
+    fn open(&self, blob: &[u8]) -> Result<Vec<u8>, SyncError> {
+        use std::sync::atomic::Ordering;
+        let n = self.opens.fetch_add(1, Ordering::SeqCst);
+        if n >= self.fail_from.load(Ordering::SeqCst) {
+            return Err(SyncError::InvalidData(crate::error::Reason::text(
+                "模拟：密文读不出来".to_owned(),
+            )));
+        }
+        self.inner.open(blob)
+    }
+}
+
+/// U79 D1：系统时间往回调过（新备份的文件名时间比已有的都早）：保留 1 份和 5 份时，
+/// 刚写的那份都不能被清理删掉，返回的大小也不能是 0。
+#[test]
+fn a_backup_written_with_an_earlier_clock_is_never_pruned_away() {
+    for keep in [1usize, 5] {
+        let dir = temp_dir(&format!("clock-back-{keep}"));
+        let sealer = TestSealer(2);
+        let store = BackupStore::new(&dir, &sealer);
+        for index in 0..5i64 {
+            make_backup(&store, 1_800_000_000 + index, 20).expect("时间更晚的备份");
+        }
+        let fresh = make_backup(&store, 1_700_000_000, keep).expect("时钟回拨后的备份");
+        assert!(
+            Path::new(&fresh.path).is_file(),
+            "keep={keep}：刚写的那份被当成最旧的删掉了"
+        );
+        assert!(fresh.size > 0, "keep={keep}：大小不能当 0");
+        let list = store.list().expect("列表");
+        assert!(
+            list.iter().any(|info| info.path == fresh.path),
+            "keep={keep}：{list:?}"
+        );
+        assert_eq!(list.len(), keep, "keep={keep}：其余仍按顺序清理：{list:?}");
+    }
+}
+
+/// U79 D1：写完以后文件不见了 / 大小是 0：返回错误，不能当成功。
+#[test]
+fn a_backup_that_vanished_or_is_empty_after_writing_is_an_error() {
+    let dir = temp_dir("vanished");
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("zeeterm-backup-20260101-000000.bin");
+    assert!(BackupStore::written_size(&missing).is_err(), "不见了要报错");
+    let empty = dir.join("zeeterm-backup-20260101-000001.bin");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(BackupStore::written_size(&empty).is_err(), "空文件要报错");
+    let ok = dir.join("zeeterm-backup-20260101-000002.bin");
+    std::fs::write(&ok, b"sealed").unwrap();
+    assert_eq!(BackupStore::written_size(&ok).expect("正常"), 6);
+}
+
+/// U79 D1：恢复之前做的安全备份读不出来：中止恢复，数据库一点不动。
+#[test]
+fn restore_aborts_and_keeps_the_database_when_the_safety_backup_is_unreadable() {
+    let dir = temp_dir("restore-unreadable-safety");
+    let sealer = FlakySealer::new(9);
+    let store = BackupStore::new(&dir, &sealer);
+    let db = Database::open_in_memory().expect("内存库");
+    let mut current = snapshot_with_host("current");
+    current.hosts[0].uid = "h-current".to_owned();
+    apply_snapshot(&db, &current, &sealer, None, &[], 1).expect("铺当前状态");
+    let mut restored = snapshot_with_host("restored");
+    restored.hosts[0].uid = "h-restored".to_owned();
+    let info = store
+        .create(
+            &restored,
+            &Default::default(),
+            None,
+            1_750_000_000,
+            20,
+            None,
+        )
+        .expect("备份");
+
+    // 读要恢复的那份可以；之后（读回安全备份）全部失败。
+    sealer.fail_after(1);
+    let result = store.restore(&db, "dev-a", None, Path::new(&info.path), 1_760_000_000);
+    assert!(result.is_err(), "安全备份读不出来必须中止");
+    let hosts = db.host_list().expect("列主机");
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].name, "current", "数据库不能被改");
+}
+
+/// U79 D1：恢复旧备份时（保留 1 份），正在恢复的那份不能被这次清理删掉。
+#[test]
+fn restoring_an_old_backup_never_prunes_the_backup_being_restored() {
+    let dir = temp_dir("restore-keeps-source");
+    let sealer = TestSealer(6);
+    let store = BackupStore::new(&dir, &sealer);
+    let db = Database::open_in_memory().expect("内存库");
+    db.setting_set(crate::store::settings::SYNC_BACKUP_KEEP_KEY, "1")
+        .expect("只留 1 份");
+    let mut current = snapshot_with_host("current");
+    current.hosts[0].uid = "h-current".to_owned();
+    apply_snapshot(&db, &current, &sealer, None, &[], 1).expect("铺当前状态");
+    let mut old = snapshot_with_host("old");
+    old.hosts[0].uid = "h-old".to_owned();
+    let info = store
+        .create(&old, &Default::default(), None, 1_750_000_000, 1, None)
+        .expect("旧备份");
+
+    let report = store
+        .restore(&db, "dev-a", None, Path::new(&info.path), 1_760_000_000)
+        .expect("恢复");
+    assert!(
+        Path::new(&info.path).is_file(),
+        "正在恢复的那份被清理删掉了"
+    );
+    assert!(Path::new(&report.safety_backup.path).is_file());
 }
