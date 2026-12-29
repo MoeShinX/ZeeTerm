@@ -2727,6 +2727,7 @@ impl SftpDemo {
                 self.phase = Phase::Ready;
                 self.factory = Some(factory);
                 self.channel = Some(channel);
+                self.remote_auto.in_flight = false;
                 self.set_remote_listing(cwd, entries, NavMode::Visit, None);
                 self.start_engine();
                 self.probe_interactive_shell_bg();
@@ -2745,8 +2746,9 @@ impl SftpDemo {
                     return;
                 }
                 self.phase = Phase::Ready;
+                self.remote_auto.in_flight = false;
                 self.set_remote_listing(path, entries, mode, notice);
-                // 切换成功：旧目录的待刷新作废；还在原地的标记则到点刷新。
+                // 切换成功：旧目录的待刷新作废，切入目录若已有待刷新则立刻补上；还在原地则到点刷新。
                 self.flush_auto_refresh(Side::Remote, cx);
             }
             SftpEvent::LocalListed {
@@ -2778,9 +2780,9 @@ impl SftpDemo {
                 disconnected,
             } => {
                 if self.listing.is_latest(seq) {
-                    let was_switch = self.remote.pending_path.is_some();
                     self.remote.loading = false;
                     self.remote.pending_path = None;
+                    self.remote_auto.in_flight = false;
                     // 后退 / 前进去不了的目录从历史里拿掉，免得一直撞墙。
                     if mode == NavMode::History && !disconnected {
                         self.remote.history.forget(&path);
@@ -2792,8 +2794,8 @@ impl SftpDemo {
                     // 通道 / 连接断了：转成断开状态（会先停掉旧引擎、把没完成的传输标为失败，再自动试一次）。
                     if disconnected {
                         self.mark_disconnected(cx);
-                    } else if was_switch {
-                        // 切换失败、还留在原目录：切换期间按住的自动刷新现在补上。
+                    } else {
+                        // 读取失败、还留在原目录：把读取期间按住的自动刷新补上。
                         self.flush_auto_refresh(Side::Remote, cx);
                     }
                 }
