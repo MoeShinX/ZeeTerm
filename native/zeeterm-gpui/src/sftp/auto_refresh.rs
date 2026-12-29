@@ -29,6 +29,9 @@ pub(super) struct AutoRefresh {
     pub(super) dirty: Option<String>,
     /// 上一次真正发出自动刷新的时间。
     pub(super) last: Option<Instant>,
+    /// 测试用：实际发出的自动刷新次数。
+    #[cfg(test)]
+    pub(super) issued: u32,
 }
 
 impl AutoRefresh {
@@ -163,10 +166,7 @@ impl SftpDemo {
         };
         #[cfg(test)]
         {
-            self.auto_refresh_issued[match side {
-                Side::Remote => 0,
-                Side::Local => 1,
-            }] += 1;
+            self.auto_state(side).issued += 1;
         }
         match side {
             Side::Remote => self.navigate_remote(&dir, NavMode::Auto, None, cx),

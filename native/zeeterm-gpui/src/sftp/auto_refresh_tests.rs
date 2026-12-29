@@ -107,9 +107,12 @@ fn a_download_finishing_during_a_local_switch_keeps_the_users_request(cx: &mut T
     let Some(h) = Harness::open(cx) else {
         return;
     };
-    let root = std::env::temp_dir().join(format!("zeeterm-u79-s2-{}", std::process::id()));
-    let dir_a = root.join("a");
-    let dir_b = root.join("b");
+    let temp = tempfile::Builder::new()
+        .prefix("zeeterm-u79-s2-")
+        .tempdir()
+        .unwrap();
+    let dir_a = temp.path().join("a");
+    let dir_b = temp.path().join("b");
     std::fs::create_dir_all(&dir_a).unwrap();
     std::fs::create_dir_all(&dir_b).unwrap();
     let a = dir_a.display().to_string();
@@ -128,7 +131,6 @@ fn a_download_finishing_during_a_local_switch_keeps_the_users_request(cx: &mut T
         );
         assert_eq!(view.local.pending_path.as_deref(), Some(b.as_str()));
     });
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 远端切换失败、还留在 A：切换期间按住的自动刷新补一次；切换成功到 B：A 的标记作废。
@@ -140,7 +142,6 @@ fn a_failed_remote_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut 
     for succeed in [false, true] {
         h.with(cx, |view, window, cx| {
             view.fixture = true;
-            view.auto_refresh_issued = [0; 2];
             view.remote_auto = super::auto_refresh::AutoRefresh::default();
             view.remote.path = "/srv/a".to_owned();
             let seq = view.listing.next();
@@ -150,7 +151,7 @@ fn a_failed_remote_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut 
             view.transfers
                 .push(row(id, Direction::Upload, &format!("/srv/a/f{id}.bin")));
             view.apply(done(id, Direction::Upload), window, cx);
-            assert_eq!(view.auto_refresh_issued[0], 0, "切换期间不刷新");
+            assert_eq!(view.remote_auto.issued, 0, "切换期间不刷新");
             if succeed {
                 view.apply(
                     super::SftpEvent::Listed {
@@ -164,9 +165,9 @@ fn a_failed_remote_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut 
                     cx,
                 );
                 assert_eq!(view.remote.path, "/srv/b");
-                assert!(view.tick_auto_refresh(cx) || view.auto_refresh_issued[0] == 0);
+                assert!(view.tick_auto_refresh(cx) || view.remote_auto.issued == 0);
                 assert_eq!(
-                    view.auto_refresh_issued[0], 0,
+                    view.remote_auto.issued, 0,
                     "切换成功：新目录刚读过，不再刷新"
                 );
                 assert!(!view.remote_auto.is_pending());
@@ -184,7 +185,7 @@ fn a_failed_remote_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut 
                 );
                 assert_eq!(view.remote.path, "/srv/a");
                 assert!(view.remote.pending_path.is_none());
-                assert_eq!(view.auto_refresh_issued[0], 1, "切换失败：补一次刷新");
+                assert_eq!(view.remote_auto.issued, 1, "切换失败：补一次刷新");
             }
         });
     }
@@ -207,7 +208,7 @@ fn a_hundred_finished_uploads_refresh_rarely_and_keep_the_done_notice(cx: &mut T
                 .push(row(id, Direction::Upload, &format!("/srv/a/f{i}.bin")));
             view.apply(done(id, Direction::Upload), window, cx);
         }
-        assert_eq!(view.auto_refresh_issued[0], 1, "一秒内只刷一次");
+        assert_eq!(view.remote_auto.issued, 1, "一秒内只刷一次");
         assert!(view.remote_auto.is_pending(), "最后传完的还等着补刷新");
         assert!(
             view.status.contains("f99.bin"),
@@ -218,7 +219,7 @@ fn a_hundred_finished_uploads_refresh_rarely_and_keep_the_done_notice(cx: &mut T
         view.remote_auto.last =
             Some(std::time::Instant::now() - super::auto_refresh::AUTO_REFRESH_INTERVAL * 2);
         assert!(view.tick_auto_refresh(cx));
-        assert_eq!(view.auto_refresh_issued[0], 2);
+        assert_eq!(view.remote_auto.issued, 2);
         assert!(!view.remote_auto.is_pending());
         assert!(view.status.contains("f99.bin"), "{}", view.status);
         // 不在当前目录的完成不触发刷新。
@@ -240,9 +241,12 @@ fn a_failed_local_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut T
     let Some(h) = Harness::open(cx) else {
         return;
     };
-    let root = std::env::temp_dir().join(format!("zeeterm-u79-s2b-{}", std::process::id()));
-    let dir_a = root.join("a");
-    let dir_b = root.join("b");
+    let temp = tempfile::Builder::new()
+        .prefix("zeeterm-u79-s2b-")
+        .tempdir()
+        .unwrap();
+    let dir_a = temp.path().join("a");
+    let dir_b = temp.path().join("b");
     std::fs::create_dir_all(&dir_a).unwrap();
     std::fs::create_dir_all(&dir_b).unwrap();
     let a = dir_a.display().to_string();
@@ -253,7 +257,6 @@ fn a_failed_local_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut T
             .display()
             .to_string();
         h.with(cx, |view, window, cx| {
-            view.auto_refresh_issued = [0; 2];
             view.local_auto = super::auto_refresh::AutoRefresh::default();
             view.local.path = a.clone();
             let seq = view.local_gate.next();
@@ -262,7 +265,7 @@ fn a_failed_local_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut T
             let id = if succeed { 42 } else { 41 };
             view.transfers.push(row(id, Direction::Download, &target));
             view.apply(done(id, Direction::Download), window, cx);
-            assert_eq!(view.auto_refresh_issued[1], 0, "切换期间不刷新");
+            assert_eq!(view.local_auto.issued, 0, "切换期间不刷新");
             let result = if succeed {
                 Ok(Vec::new())
             } else {
@@ -285,14 +288,13 @@ fn a_failed_local_switch_refreshes_once_and_a_successful_one_does_not(cx: &mut T
             );
             if succeed {
                 assert_eq!(view.local.path, b);
-                assert_eq!(view.auto_refresh_issued[1], 0, "切换成功不再刷新");
+                assert_eq!(view.local_auto.issued, 0, "切换成功不再刷新");
                 assert!(!view.local_auto.is_pending());
             } else {
                 assert_eq!(view.local.path, a);
                 assert!(view.local.pending_path.is_none());
-                assert_eq!(view.auto_refresh_issued[1], 1, "切换失败补一次刷新");
+                assert_eq!(view.local_auto.issued, 1, "切换失败补一次刷新");
             }
         });
     }
-    let _ = std::fs::remove_dir_all(&root);
 }

@@ -42,9 +42,12 @@ fn open(cx: &mut TestAppContext) -> Option<WindowHandle<SftpDemo>> {
     Some(window)
 }
 
-fn scratch(tag: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
-    let root = std::env::temp_dir().join(format!("zeeterm-u79-s5-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+fn scratch(tag: &str) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+    let temp = tempfile::Builder::new()
+        .prefix(&format!("zeeterm-u79-s5-{tag}-"))
+        .tempdir()
+        .unwrap();
+    let root = temp.path();
     std::fs::create_dir_all(root.join("folder")).unwrap();
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     std::fs::write(root.join("folder").join("b.txt"), b"b").unwrap();
@@ -53,7 +56,7 @@ fn scratch(tag: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
         root.join("folder"),
         root.join("missing.txt"),
     ];
-    (root, paths)
+    (temp, paths)
 }
 
 /// 松手时不在界面线程读属性：调用返回时还没有任务行；后台分类完再按原顺序、同一批次提交到松手时的目录。
@@ -64,7 +67,7 @@ fn dropped_paths_are_classified_off_the_ui_thread_and_keep_order_and_target(
     let Some(window) = open(cx) else {
         return;
     };
-    let (root, paths) = scratch("order");
+    let (_temp, paths) = scratch("order");
     window
         .update(cx, |view, _, cx| {
             view.upload_local_paths(&paths, "/remote/at-drop", UploadSource::Drop, cx);
@@ -93,7 +96,6 @@ fn dropped_paths_are_classified_off_the_ui_thread_and_keep_order_and_target(
             assert!(view.status.contains("missing.txt"), "{}", view.status);
         })
         .expect("view");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 分类期间断线（引擎没了 / 换了新引擎）：不提交，给出提示。
@@ -102,7 +104,7 @@ fn a_disconnect_while_classifying_drops_the_batch_with_a_notice(cx: &mut TestApp
     let Some(window) = open(cx) else {
         return;
     };
-    let (root, paths) = scratch("disconnect");
+    let (_temp, paths) = scratch("disconnect");
     window
         .update(cx, |view, _, cx| {
             view.upload_local_paths(&paths, "/remote", UploadSource::Drop, cx);
@@ -125,5 +127,4 @@ fn a_disconnect_while_classifying_drops_the_batch_with_a_notice(cx: &mut TestApp
             );
         })
         .expect("view");
-    let _ = std::fs::remove_dir_all(&root);
 }
