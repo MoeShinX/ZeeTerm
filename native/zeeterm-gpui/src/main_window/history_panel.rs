@@ -11,8 +11,13 @@
 //!   发完键盘回到终端都和快捷命令一样；复制走可替换的写入口 [`crate::chat_copy`]。
 //!   一律发给**活动窗格**，不理会输入广播（历史是这台主机自己的命令，不该因为开了广播就在别的窗格执行）。
 
+use std::ops::Range;
+
 use crate::typography::UiTextXs as _;
-use ::gpui::{ClickEvent, Entity, MouseButton, SharedString, Window, px};
+use ::gpui::{
+    ClickEvent, Entity, MouseButton, SharedString, UniformListScrollHandle, Window, px,
+    uniform_list,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -93,7 +98,7 @@ pub fn filter<'a>(entries: &'a [HistoryHit], query: &str) -> Vec<&'a HistoryHit>
         .collect()
 }
 
-/// 面板自己的状态：搜索框 + 缓存的一桶内容。
+/// 面板自己的状态：搜索框 + 缓存的一桶内容 + 虚拟列表滚动句柄。
 pub struct HistoryUi {
     pub search: Entity<InputState>,
     /// 缓存的是哪个桶；`None` = 没有桶。
@@ -101,6 +106,9 @@ pub struct HistoryUi {
     /// 缓存读到时的历史内容修订号。
     revision: u64,
     entries: Vec<HistoryHit>,
+    /// 当前过滤命中的条目下标（`uniform_list` 仅按可见范围取用，不每帧造全量 200 行）。
+    shown: Vec<usize>,
+    scroll: UniformListScrollHandle,
 }
 
 impl HistoryUi {
@@ -112,6 +120,8 @@ impl HistoryUi {
             bucket: None,
             revision: 0,
             entries: Vec::new(),
+            shown: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -366,83 +376,90 @@ impl MainWindow {
         let fill_command = command.clone();
         let menu_entity = entity;
         let menu_command = command.clone();
-        h_flex()
-            .id(("history-row", index))
-            .debug_selector(move || format!("history-row-{index}"))
-            .group(group)
+        div()
             .w_full()
-            .min_h(px(28.0))
-            .px_2()
-            .gap_1p5()
-            .items_center()
-            .rounded_full()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .h(px(30.0))
+            .py(px(1.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(text_color)
-                    .child(SharedString::from(command)),
+                h_flex()
+                    .id(("history-row", index))
+                    .debug_selector(move || format!("history-row-{index}"))
+                    .group(group)
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(text_color)
+                            .child(SharedString::from(command)),
+                    )
+                    .when(hit.uses > 1, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_xs_ui()
+                                .text_color(muted)
+                                .child(format!("×{}", hit.uses)),
+                        )
+                    })
+                    .child(run_button)
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let command = fill_command.clone();
+                        fill_entity.update(cx, |this, cx| {
+                            this.history_send(&command, false, window, cx)
+                        });
+                    })
+                    .context_menu(move |menu, _window, cx| {
+                        let tokens = Tokens::current(cx);
+                        let (fill, run, copy) = (
+                            menu_entity.clone(),
+                            menu_entity.clone(),
+                            menu_entity.clone(),
+                        );
+                        let (a, b, c) = (
+                            menu_command.clone(),
+                            menu_command.clone(),
+                            menu_command.clone(),
+                        );
+                        menu.item(
+                            crate::menu_kit::row(&tokens, t(HistoryMsg::Fill), Ico::ClipboardPaste)
+                                .on_click(move |_, window, cx| {
+                                    let command = a.clone();
+                                    fill.update(cx, |this, cx| {
+                                        this.history_send(&command, false, window, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            crate::menu_kit::row(&tokens, t(HistoryMsg::Run), Ico::SendHorizontal)
+                                .on_click(move |_, window, cx| {
+                                    let command = b.clone();
+                                    run.update(cx, |this, cx| {
+                                        this.history_send(&command, true, window, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            crate::menu_kit::row(&tokens, t(HistoryMsg::Copy), IconName::Copy)
+                                .on_click(move |_, window, cx| {
+                                    let command = c.clone();
+                                    copy.update(cx, |this, cx| {
+                                        this.history_copy(&command, window, cx)
+                                    });
+                                }),
+                        )
+                    }),
             )
-            .when(hit.uses > 1, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_xs_ui()
-                        .text_color(muted)
-                        .child(format!("×{}", hit.uses)),
-                )
-            })
-            .child(run_button)
-            .on_click(move |_: &ClickEvent, window, cx| {
-                let command = fill_command.clone();
-                fill_entity.update(cx, |this, cx| {
-                    this.history_send(&command, false, window, cx)
-                });
-            })
-            .context_menu(move |menu, _window, cx| {
-                let tokens = Tokens::current(cx);
-                let (fill, run, copy) = (
-                    menu_entity.clone(),
-                    menu_entity.clone(),
-                    menu_entity.clone(),
-                );
-                let (a, b, c) = (
-                    menu_command.clone(),
-                    menu_command.clone(),
-                    menu_command.clone(),
-                );
-                menu.item(
-                    crate::menu_kit::row(&tokens, t(HistoryMsg::Fill), Ico::ClipboardPaste)
-                        .on_click(move |_, window, cx| {
-                            let command = a.clone();
-                            fill.update(cx, |this, cx| {
-                                this.history_send(&command, false, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    crate::menu_kit::row(&tokens, t(HistoryMsg::Run), Ico::SendHorizontal)
-                        .on_click(move |_, window, cx| {
-                            let command = b.clone();
-                            run.update(cx, |this, cx| {
-                                this.history_send(&command, true, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    crate::menu_kit::row(&tokens, t(HistoryMsg::Copy), IconName::Copy).on_click(
-                        move |_, window, cx| {
-                            let command = c.clone();
-                            copy.update(cx, |this, cx| this.history_copy(&command, window, cx));
-                        },
-                    ),
-                )
-            })
             .into_any_element()
     }
 
@@ -498,27 +515,55 @@ impl MainWindow {
         self.history_follow_bucket(cx);
         let query = self.history_ui.search.read(cx).value().to_string();
         let scope = self.history_scope();
-        let entries = std::mem::take(&mut self.history_ui.entries);
-        let shown: Vec<&HistoryHit> = filter(&entries, &query);
+        let total = self.history_ui.entries.len();
+        self.history_ui.shown = if query.trim().is_empty() {
+            (0..total).collect()
+        } else {
+            let needle = query.to_lowercase();
+            self.history_ui
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, hit)| hit.text.to_lowercase().contains(&needle).then_some(idx))
+                .collect()
+        };
+        let shown_len = self.history_ui.shown.len();
         let reason = empty_reason(
             self.prefs.terminal_assist_enabled,
             self.prefs.terminal_assist_history,
             self.history_ui.bucket.is_some(),
-            entries.len(),
-            shown.len(),
+            total,
+            shown_len,
         );
         let body_list: Option<AnyElement> = reason.is_none().then(|| {
-            let rows: Vec<AnyElement> = shown
-                .iter()
-                .enumerate()
-                .map(|(index, hit)| self.history_row(index, hit, tokens, cx))
-                .collect();
-            v_flex()
-                .id("history-list")
+            let row_tokens = *tokens;
+            div()
                 .debug_selector(|| "history-list".to_owned())
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .gap_0p5()
-                .children(rows)
+                .child(
+                    uniform_list(
+                        "history-list",
+                        shown_len,
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                            let mut out = Vec::with_capacity(range.len());
+                            for index in range {
+                                let Some(&entry_idx) = this.history_ui.shown.get(index) else {
+                                    continue;
+                                };
+                                let Some(hit) = this.history_ui.entries.get(entry_idx).cloned()
+                                else {
+                                    continue;
+                                };
+                                out.push(this.history_row(index, &hit, &row_tokens, cx));
+                            }
+                            out
+                        }),
+                    )
+                    .track_scroll(&self.history_ui.scroll)
+                    .size_full(),
+                )
                 .into_any_element()
         });
         // 有桶时搜索框常驻（搜索没命中时它得留着，不然没法改词）；关着 / 没有桶时不画它。
@@ -528,6 +573,7 @@ impl MainWindow {
         );
         let search = searchable.then(|| {
             div()
+                .flex_none()
                 .debug_selector(|| "history-search".to_owned())
                 .child(
                     Input::new(&self.history_ui.search)
@@ -537,7 +583,6 @@ impl MainWindow {
                 .into_any_element()
         });
         let empty = reason.map(|reason| self.history_empty(reason, tokens, cx));
-        self.history_ui.entries = entries;
         // 范围说明只在真的有桶可看时给（命令建议 / 历史关着时它没有意义）。
         let subtitle: Option<SharedString> =
             (searchable && self.history_ui.bucket.is_some()).then(|| {
@@ -553,6 +598,8 @@ impl MainWindow {
             back: None,
             actions: Vec::new(),
             body: v_flex()
+                .flex_1()
+                .min_h_0()
                 .w_full()
                 .gap_3()
                 .children(search)
