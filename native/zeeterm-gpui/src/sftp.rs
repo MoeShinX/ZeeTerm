@@ -1969,6 +1969,8 @@ struct TransferRow {
     eta_secs: Option<u64>,
     current: Option<String>,
     notes: Vec<String>,
+    /// 本任务说明里命中跳过类 `Reason::key()` 的条数（用于识别「有跳过内容的 Done」）。
+    skipped_notes: usize,
     started: Instant,
     /// 第一次进入终态的时间（用来算用时和平均速度）。
     finished: Option<Instant>,
@@ -2000,6 +2002,7 @@ impl TransferRow {
             eta_secs: None,
             current: None,
             notes: Vec::new(),
+            skipped_notes: 0,
             started: Instant::now(),
             finished: None,
         }
@@ -2019,6 +2022,7 @@ impl TransferRow {
             .iter()
             .map(crate::error_text::reason_text)
             .collect();
+        self.skipped_notes = queue::count_skipped_notes(&report.notes);
         if report.state.is_terminal() {
             self.finished.get_or_insert_with(Instant::now);
         } else {
@@ -2034,6 +2038,9 @@ impl TransferRow {
             done_files: self.done_files,
             total_bytes: self.total_bytes,
             done_bytes: self.done_bytes,
+            speed_bps: self.speed_bps,
+            finished: self.finished,
+            skipped_notes: self.skipped_notes,
         }
     }
 
