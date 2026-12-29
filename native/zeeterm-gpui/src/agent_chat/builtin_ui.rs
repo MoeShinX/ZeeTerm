@@ -159,7 +159,8 @@ impl AgentChatDemo {
             embed.clear_catalog();
         }
         if self.history == super::HistoryPanel::List {
-            self.refresh_history();
+            self.history_rows.clear();
+            self.refresh_history(cx);
         } else {
             self.close_history();
         }

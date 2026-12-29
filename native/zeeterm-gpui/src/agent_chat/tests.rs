@@ -2697,6 +2697,14 @@ fn user_display_text_marks_image_attachments() {
     assert!(two_with_text.ends_with("\n帮我看报错"));
 }
 
+/// 串行化共享 `ZEETERM_DATA_DIR` 历史目录的测试，避免 `store.clear()` 在并行测试里清掉别的用例刚写的文件。
+fn history_dir_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// U79 A1：A 对话贴了图片并正在编辑排队消息后：
 /// - 续接一个不能续接的历史失败（留在 A）：图片原封不动；
 /// - 续接有效历史 B 成功：pending_images / unsent_images / queue_edit 全部清空；
@@ -2713,11 +2721,10 @@ fn continuing_history_clears_images_only_on_success_and_blocks_stale_restore(
     if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
         return;
     }
+    let _guard = history_dir_test_guard();
     let store = HistoryStore::new(&crate::settings::data_dir());
-    let id_b = format!("u79-a1-b-{}", std::process::id());
-    let id_c = format!("u79-a1-c-{}", std::process::id());
-    let _ = store.delete(AgentKind::Claude.id(), &id_b);
-    let _ = store.delete(AgentKind::Claude.id(), &id_c);
+    let id_b = super::history::allocate_history_id();
+    let id_c = super::history::allocate_history_id();
     // B：有 session_id，可续接。
     let draft_b = HistoryDraft {
         id: id_b.clone(),
@@ -2880,4 +2887,289 @@ fn pasting_ten_images_with_four_pending_reads_only_one_and_reports_overflow(
             );
         })
         .expect("window");
+}
+
+/// U79 A2：删除当前正在进行的对话会停掉回合、回到新对话，之后再聊也不会让旧记录重新出现。
+#[gpui::test]
+fn deleting_current_conversation_stops_turn_resets_chat_and_never_reappears(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{HistoryDraft, HistoryMessage, HistoryStore};
+
+    if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+        return;
+    }
+    let _guard = history_dir_test_guard();
+    let store = HistoryStore::new(&crate::settings::data_dir());
+    let id = super::history::allocate_history_id();
+    store
+        .save(
+            AgentKind::Claude.id(),
+            HistoryDraft {
+                id: id.clone(),
+                host_label: Some("web-1".to_owned()),
+                anchor: None,
+                usage: None,
+                messages: vec![HistoryMessage::User {
+                    text: "current chat".to_owned(),
+                }],
+            },
+            Some("sess-cur".to_owned()),
+            &[],
+            1_000,
+        )
+        .expect("save");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo
+    });
+
+    window
+        .update(cx, |demo, _, cx| {
+            demo.history_id = Some(id.clone());
+            assert!(demo.chat.start_real_turn("正在跑的回合"));
+            // 第一下武装删除，第二下真删。
+            demo.delete_history(&id, cx);
+            demo.delete_history(&id, cx);
+            assert!(!demo.chat.is_running(), "删除当前对话必须先停掉正在进行的回合");
+            assert_eq!(demo.history_id, None, "删除当前对话后应回到新对话");
+            assert!(demo.chat.messages.is_empty(), "删除当前对话后应清空当前消息");
+        })
+        .expect("window");
+
+    // 即使有迟到的保存也不会写回来。
+    assert!(
+        store.load(AgentKind::Claude.id(), &id).is_err(),
+        "删除当前对话后旧记录不应再出现"
+    );
+}
+
+/// U79 A2：一边删了同一条历史，另一边窗口不能再把它写回去，并提示该记录已被删除。
+#[gpui::test]
+fn deleting_in_one_window_blocks_other_window_save_and_notifies(cx: &mut gpui::TestAppContext) {
+    use super::{HistoryDraft, HistoryMessage, HistoryStore};
+
+    if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+        return;
+    }
+    let _guard = history_dir_test_guard();
+    let store = HistoryStore::new(&crate::settings::data_dir());
+    let id = super::history::allocate_history_id();
+    store
+        .save(
+            AgentKind::Claude.id(),
+            HistoryDraft {
+                id: id.clone(),
+                host_label: None,
+                anchor: None,
+                usage: None,
+                messages: vec![HistoryMessage::User {
+                    text: "shared chat".to_owned(),
+                }],
+            },
+            Some("sess-shared".to_owned()),
+            &[],
+            1_000,
+        )
+        .expect("save");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let win_a = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo.history_id = Some(id.clone());
+        demo
+    });
+    let win_b = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo.history_id = Some(id.clone());
+        demo.chat.load_history(&[HistoryMessage::User {
+            text: "shared chat".to_owned(),
+        }]);
+        demo
+    });
+
+    // 窗口 A 删除这条历史。
+    win_a
+        .update(cx, |demo, _, cx| {
+            demo.delete_history(&id, cx);
+            demo.delete_history(&id, cx);
+        })
+        .expect("win_a");
+
+    // 窗口 B 尝试保存这条历史：不能写回，并要提示已被删除。
+    win_b
+        .update(cx, |demo, _, cx| {
+            demo.save_history();
+            demo.poll_host_events(cx);
+        })
+        .expect("win_b");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    win_b
+        .update(cx, |demo, _, cx| {
+            demo.poll_host_events(cx);
+            assert!(
+                demo.history_save
+                    .as_ref()
+                    .is_some_and(|n| n.text.contains("删除") || n.text.to_ascii_lowercase().contains("deleted")),
+                "另一边删了之后，本窗口必须提示已被删除，实际 = {:?}",
+                demo.history_save
+            );
+        })
+        .expect("win_b");
+
+    assert!(
+        store.load(AgentKind::Claude.id(), &id).is_err(),
+        "另一个窗口不能把已删除的历史写回磁盘"
+    );
+}
+
+/// U79 A2：打开历史列表在后台读文件，关掉面板后旧结果丢掉。
+#[gpui::test]
+fn history_list_loads_in_background_and_drops_stale_results(cx: &mut gpui::TestAppContext) {
+    use super::{HistoryDraft, HistoryMessage, HistoryStore};
+
+    if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+        return;
+    }
+    let _guard = history_dir_test_guard();
+    let store = HistoryStore::new(&crate::settings::data_dir());
+    let id = super::history::allocate_history_id();
+    store
+        .save(
+            AgentKind::Claude.id(),
+            HistoryDraft {
+                id: id.clone(),
+                host_label: None,
+                anchor: None,
+                usage: None,
+                messages: vec![HistoryMessage::User {
+                    text: "async row".to_owned(),
+                }],
+            },
+            None,
+            &[],
+            1_000,
+        )
+        .expect("save");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo
+    });
+
+    window
+        .update(cx, |demo, _, cx| {
+            demo.toggle_history(cx);
+            assert!(
+                demo.history_rows.is_empty(),
+                "打开历史列表时不能在界面线程同步读盘"
+            );
+            // 读完前关掉面板：旧结果必须丢掉。
+            demo.close_history();
+        })
+        .expect("window");
+
+    cx.run_until_parked();
+    window
+        .update(cx, |demo, _, cx| {
+            assert!(
+                demo.history_rows.is_empty(),
+                "关掉面板后旧的后台读取结果必须丢掉"
+            );
+            // 再重新打开并等后台读完，应看到条目。
+            demo.toggle_history(cx);
+        })
+        .expect("window");
+    cx.run_until_parked();
+    window
+        .update(cx, |demo, _, _| {
+            assert!(
+                demo.history_rows.iter().any(|r| r.id == id),
+                "后台读完后应加载历史条目"
+            );
+        })
+        .expect("window");
+    let _ = store.delete(AgentKind::Claude.id(), &id);
+}
+
+/// U79 A2：设置页「清空历史」会停掉正在用的对话、回到新对话并拦住旧记录写回。
+#[gpui::test]
+fn clearing_history_from_settings_ends_active_conversation_and_blocks_rewrites(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{HistoryDraft, HistoryMessage, HistoryStore};
+
+    if std::env::var_os("ZEETERM_DATA_DIR").is_none() {
+        return;
+    }
+    let _guard = history_dir_test_guard();
+    let store = HistoryStore::new(&crate::settings::data_dir());
+    let id = super::history::allocate_history_id();
+    store
+        .save(
+            AgentKind::Claude.id(),
+            HistoryDraft {
+                id: id.clone(),
+                host_label: None,
+                anchor: None,
+                usage: None,
+                messages: vec![HistoryMessage::User {
+                    text: "before clear".to_owned(),
+                }],
+            },
+            None,
+            &[],
+            1_000,
+        )
+        .expect("save");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = true;
+        demo.agent = AgentKind::Claude;
+        demo.history_id = Some(id.clone());
+        assert!(demo.chat.start_real_turn("清空前正在跑"));
+        demo
+    });
+
+    // 模拟设置页点击「确认清空」。
+    let _ = store.clear().expect("clear");
+
+    window
+        .update(cx, |demo, _, cx| {
+            assert!(demo.sync_external_history_deletions(cx));
+            assert!(!demo.chat.is_running(), "清空历史后应停掉正在进行的回合");
+            assert_eq!(demo.history_id, None, "清空历史后应回到新对话");
+            assert!(demo.chat.messages.is_empty(), "清空历史后应清空当前消息");
+            assert!(demo.history_save.is_some(), "清空历史后应给出提示");
+        })
+        .expect("window");
+    assert!(
+        store.load(AgentKind::Claude.id(), &id).is_err(),
+        "清空后旧记录不能重新出现"
+    );
 }

@@ -116,10 +116,10 @@ pub(super) enum HostEvent {
         turn: u64,
         result: Result<(), String>,
     },
-    /// 后台存历史的结果（`id` 是那条历史）；失败是 `HistoryError` 的文字。
+    /// 后台存历史的结果（`id` 是那条历史）。
     HistorySaved {
         id: String,
-        result: Result<(), String>,
+        result: HistorySaveOutcome,
     },
 }
 
@@ -249,7 +249,8 @@ impl AgentChatDemo {
         }
         // 历史是按智能体分的：开着的历史面板换成新智能体的。
         if self.history == HistoryPanel::List {
-            self.refresh_history();
+            self.history_rows.clear();
+            self.refresh_history(cx);
         } else {
             self.close_history();
         }
@@ -448,6 +449,10 @@ impl AgentChatDemo {
         self.sync_ai_turn_count();
         self.sync_host_activity();
         // 第一次发送时给这个对话定一个历史 id：之后的回合都写回同一个文件。
+        if self.history_id.is_none() {
+            self.history_clear_epoch = history_store().current_clear_epoch();
+            self.history_deleted_notice_shown = false;
+        }
         history_id_for_turn(&mut self.history_id);
         self.history_save = None;
         if clear_input {
@@ -788,17 +793,25 @@ impl AgentChatDemo {
                     // 新对话之后迟到的结果不再提示：那个对话的历史 id 已经换掉了。
                     if self.history_id.as_deref() == Some(id.as_str()) {
                         match result {
-                            Ok(()) => {
+                            HistorySaveOutcome::Saved => {
                                 self.history_save = Some(Notice {
                                     text: t(ChatMsg::SavedToHistory).to_owned(),
                                     error: false,
                                 });
                                 // 面板正开着（后台写完时用户点开了历史）：列表要跟着变。
                                 if self.history == HistoryPanel::List {
-                                    self.refresh_history();
+                                    self.refresh_history(cx);
                                 }
                             }
-                            Err(err) => {
+                            HistorySaveOutcome::SkippedStale => {}
+                            HistorySaveOutcome::Deleted => {
+                                self.history_deleted_notice_shown = true;
+                                self.history_save = Some(Notice {
+                                    text: t(ChatMsg::HistoryDeletedElsewhere).to_owned(),
+                                    error: true,
+                                });
+                            }
+                            HistorySaveOutcome::Failed(err) => {
                                 self.history_save = Some(Notice {
                                     text: format!("{}{err}", t(ChatMsg::SaveHistoryFailedPrefix)),
                                     error: true,
@@ -920,7 +933,50 @@ impl AgentChatDemo {
         cx.notify();
     }
 
-    /// 把当前对话写进历史：草稿在界面线程拼好，写文件交给后台线程。
+    /// 每个节拍检查设置页「清空历史」或其他窗口删掉了当前正在用的历史：
+    /// - 清空历史：停掉正在跑的回合（不触发保存）、回到新对话并提示；
+    /// - 其他窗口删了同一条历史：标记并提示该记录已被删除，不再写回。
+    pub(super) fn sync_external_history_deletions(&mut self, cx: &mut Context<Self>) -> bool {
+        let store = history_store();
+        let current_epoch = store.current_clear_epoch();
+        if current_epoch > self.history_clear_epoch {
+            self.history_clear_epoch = current_epoch;
+            let had_active = self.history_id.is_some()
+                || self.chat.is_running()
+                || !self.chat.messages.is_empty();
+            if had_active {
+                if self.chat.is_running() {
+                    self.stop_turn_without_save(cx);
+                }
+                self.new_conversation(cx);
+                self.history_save = Some(Notice {
+                    text: t(ChatMsg::HistoryClearedNotice).to_owned(),
+                    error: false,
+                });
+            }
+            if self.history == HistoryPanel::List {
+                self.refresh_history(cx);
+            }
+            return true;
+        }
+        if let Some(id) = self.history_id.as_deref()
+            && !self.history_deleted_notice_shown
+            && store.is_deleted(self.agent.id(), id)
+        {
+            self.history_deleted_notice_shown = true;
+            self.history_save = Some(Notice {
+                text: t(ChatMsg::HistoryDeletedElsewhere).to_owned(),
+                error: true,
+            });
+            if self.history == HistoryPanel::List {
+                self.refresh_history(cx);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 把当前对话写进历史：草稿在界面线程拼好并同步分配单调序号，写文件交给后台线程按序落盘。
     ///
     /// 结果从 `host_rx` 回来（见 [`Self::poll_host_events`]）；写失败只改底部提示，
     /// 不动回合状态。智能体的会话标识和能力密钥都从还活着的会话里取，界面不经手。
@@ -932,16 +988,28 @@ impl AgentChatDemo {
             // 还没发过用户消息：没有可存的东西。
             return;
         };
+        let agent = self
+            .session
+            .as_ref()
+            .map_or(self.agent, |session| session.kind);
+        let data_dir = crate::settings::data_dir();
+        let store = HistoryStore::new(&data_dir);
+        let clear_epoch = self.history_clear_epoch;
+        if store.current_clear_epoch() > clear_epoch || store.is_deleted(agent.id(), &id) {
+            self.history_deleted_notice_shown = true;
+            self.history_save = Some(Notice {
+                text: t(ChatMsg::HistoryDeletedElsewhere).to_owned(),
+                error: true,
+            });
+            return;
+        }
+        let seq = store.next_save_seq();
         let host_label = host_names_label(&self.selected_targets());
         let draft = self
             .chat
             .history_draft(&id, host_label.as_deref(), self.history_anchor());
         // 会话可能还没起来（起进程失败 / 起进程期间点了停止）：没有会话标识和能力密钥，
         // 按只能回看的会话保存，别把这条对话丢了。
-        let agent = self
-            .session
-            .as_ref()
-            .map_or(self.agent, |session| session.kind);
         let (session_id, secrets) = match self.session.as_ref() {
             Some(session) => {
                 let mut secrets = session.conversation.history_secrets();
@@ -950,7 +1018,6 @@ impl AgentChatDemo {
             }
             None => (None, Vec::new()),
         };
-        let data_dir = crate::settings::data_dir();
         let sender = self.host_tx.clone();
         let runtime = match runtime() {
             Ok(runtime) => runtime,
@@ -970,22 +1037,30 @@ impl AgentChatDemo {
                     .map(String::as_str)
                     .filter(|secret| !secret.is_empty())
                     .collect();
-                // 只关心成功与否：没有任何用户消息时 core 返回 `Ok(None)`，也算存过了。
-                match HistoryStore::new(&data_dir).save(
+                match HistoryStore::new(&data_dir).save_ordered(
                     agent.id(),
                     draft,
                     session_id,
                     &secrets,
                     now_ms(),
+                    seq,
+                    clear_epoch,
                 ) {
-                    Ok(_) => Ok(()),
-                    Err(err) => Err(crate::error_text::error_text(&err)),
+                    Ok(Some(_)) => HistorySaveOutcome::Saved,
+                    Ok(None) => HistorySaveOutcome::SkippedStale,
+                    Err(zeeterm_core::ai::history::HistoryError::Deleted) => {
+                        HistorySaveOutcome::Deleted
+                    }
+                    Err(err) => HistorySaveOutcome::Failed(crate::error_text::error_text(&err)),
                 }
             })
             .await;
             let result = match saved {
                 Ok(result) => result,
-                Err(err) => Err(format!("{}{err}", t(ChatMsg::BackgroundTaskFailedPrefix))),
+                Err(err) => HistorySaveOutcome::Failed(format!(
+                    "{}{err}",
+                    t(ChatMsg::BackgroundTaskFailedPrefix)
+                )),
             };
             let _ = sender.send(HostEvent::HistorySaved { id, result });
         });
@@ -1088,9 +1163,23 @@ impl AgentChatDemo {
         self.stop_turn(false, cx);
     }
 
+    /// 停掉当前回合但不写入历史（删除当前对话 / 设置页清空历史时使用）。
+    pub(super) fn stop_turn_without_save(&mut self, cx: &mut Context<Self>) -> bool {
+        self.stop_turn_inner(false, false, cx)
+    }
+
     /// 停止当前回合的完整链路。`interrupt`：「打断并发送」用的——停止之后不扣住队列，
     /// 而是等旧回合的收尾事件到了再发；普通「停止」会扣住队列。返回有没有真的停掉一个回合。
     pub(super) fn stop_turn(&mut self, interrupt: bool, cx: &mut Context<Self>) -> bool {
+        self.stop_turn_inner(interrupt, true, cx)
+    }
+
+    fn stop_turn_inner(
+        &mut self,
+        interrupt: bool,
+        save_after_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let had_turn = if interrupt {
             self.chat.interrupt_for_queue(Instant::now())
         } else {
@@ -1126,8 +1215,10 @@ impl AgentChatDemo {
             self.stop_requested = true;
         }
         if had_turn {
-            // 真实对话停了也要留一份：这轮的消息不能因为点了停止就丢掉。
-            self.save_history();
+            if save_after_stop {
+                // 真实对话停了也要留一份：这轮的消息不能因为点了停止就丢掉。
+                self.save_history();
+            }
             self.scroll_if_following();
             cx.notify();
         }

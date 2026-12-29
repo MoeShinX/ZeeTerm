@@ -29,6 +29,7 @@ pub(super) fn history_id_for_turn(slot: &mut Option<String>) -> String {
 
 /// 读某个智能体的历史列表（0.2.14：当前智能体的）。只扫本地目录（每种智能体最多 50 个文件），
 /// 不碰网络。
+#[allow(dead_code)]
 pub(super) fn load_history_rows(agent: AgentKind) -> Result<Vec<HistorySummary>, String> {
     history_store()
         .list(agent.id())
@@ -43,10 +44,25 @@ pub(super) fn load_history_record(agent: AgentKind, id: &str) -> Result<HistoryR
 }
 
 /// 删一条历史会话（不存在也算成功）。
-pub(super) fn delete_history_record(agent: AgentKind, id: &str) -> Result<(), String> {
+pub(super) fn delete_history_record(
+    agent: AgentKind,
+    id: &str,
+    known_session_id: Option<&str>,
+) -> Result<(), String> {
     history_store()
-        .delete(agent.id(), id)
+        .delete_with_session(agent.id(), id, known_session_id)
         .map_err(|err| crate::error_text::error_text(&err))
+}
+
+/// 后台保存一条历史的结果。
+#[derive(Debug)]
+pub(super) enum HistorySaveOutcome {
+    Saved,
+    /// 旧保存序号落后于已落盘的新内容，已静默跳过。
+    SkippedStale,
+    /// 该历史已被删除或历史已清空，拒绝写回。
+    Deleted,
+    Failed(String),
 }
 
 /// 「继续」要交给驱动的智能体会话 id；没有就只能回看。
