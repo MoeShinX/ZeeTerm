@@ -872,7 +872,18 @@ impl SftpDemo {
 
     // ---- 队列里一行的操作 ----
 
+    fn owns_transfer(&self, id: TransferId) -> bool {
+        self.transfers.iter().any(|row| row.id == id)
+    }
+
     pub(super) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            left.update(cx, |child, cx| child.cancel_transfer(id, cx));
+            cx.notify();
+            return;
+        }
         if self
             .transfers
             .iter()
@@ -904,6 +915,13 @@ impl SftpDemo {
     /// "暂停"按钮：只改引擎里的控制标志，不阻塞界面；行状态继续跟
     /// `ProgressReport` 走（真正停下要等当前这一批传完）。已点过取消的行不再接受暂停。
     pub(super) fn pause_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            left.update(cx, |child, cx| child.pause_transfer(id, cx));
+            cx.notify();
+            return;
+        }
         if self
             .transfers
             .iter()
@@ -925,6 +943,13 @@ impl SftpDemo {
 
     /// "继续"按钮：把控制标志改回运行并唤醒等待中的任务。已点过取消的行不再接受继续。
     pub(super) fn resume_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            left.update(cx, |child, cx| child.resume_transfer(id, cx));
+            cx.notify();
+            return;
+        }
         if self
             .transfers
             .iter()
@@ -946,6 +971,13 @@ impl SftpDemo {
 
     /// "重试"：失败 / 已取消 / 已跳过的任务用同一个任务号重跑（续传对账把着关；跳过的会重新问同名文件）。
     pub(super) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            left.update(cx, |child, cx| child.retry_transfer(id, cx));
+            cx.notify();
+            return;
+        }
         // `retry` 里面会 `tokio::spawn`：和 `submit` 一样要在 runtime 上下文里调。
         let Ok(runtime) = runtime() else {
             self.warn(t(SftpMsg::OpsNoRuntime));
@@ -996,6 +1028,8 @@ impl SftpDemo {
             endpoints.register_peer(&name, provider);
         }
         let row = self.transfers.remove(position);
+        let source_host = row.source_host.clone();
+        let target_host = row.target_host.clone();
         if self
             .submit_job_from(plan.job, row.name.clone(), plan.refreshed_peer)
             .is_err()
@@ -1004,11 +1038,21 @@ impl SftpDemo {
                 .insert(position.min(self.transfers.len()), row);
             return Ok(false);
         }
+        if let Some(new_row) = self.transfers.last_mut() {
+            new_row.source_host = source_host;
+            new_row.target_host = target_host;
+        }
         Ok(true)
     }
 
     /// 在系统文件管理器中显示下载（或本地复制）落地的目标路径；文件被改名/移走时退回其父目录。
     pub(super) fn reveal_transfer_target(&self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            left.update(cx, |child, cx| child.reveal_transfer_target(id, cx));
+            return;
+        }
         let Some(row) = self.transfers.iter().find(|row| row.id == id) else {
             return;
         };
@@ -1049,17 +1093,40 @@ impl SftpDemo {
 
     /// 移除单条终态记录（只清界面和引擎记录，绝不删文件）。还在跑的任务不会移除。
     pub(super) fn remove_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if !self.owns_transfer(id)
+            && let Some(left) = self.left_remote_entity()
+        {
+            let removed = left.update(cx, |child, cx| {
+                let ok = remove_single_row(
+                    &mut child.transfers,
+                    &mut child.queue_expanded_history,
+                    child.engine.as_deref(),
+                    id,
+                );
+                if ok {
+                    child.sync_install_state();
+                    child.forget_finished_batches();
+                    cx.notify();
+                }
+                ok
+            });
+            if removed {
+                self.queue_expanded_history.remove(&id);
+                if !self.has_any_history_rows(cx) {
+                    self.queue_history_open = false;
+                }
+                self.say(t(SftpMsg::TransferRemoved));
+                cx.notify();
+            }
+            return;
+        }
         if remove_single_row(
             &mut self.transfers,
             &mut self.queue_expanded_history,
             self.engine.as_deref(),
             id,
         ) {
-            if !self
-                .transfers
-                .iter()
-                .any(|row| super::queue::is_history_row(&row.facts()))
-            {
+            if !self.has_any_history_rows(cx) {
                 self.queue_history_open = false;
             }
             self.sync_install_state();
@@ -1076,19 +1143,48 @@ impl SftpDemo {
         cx.notify();
     }
 
+    fn has_any_history_rows(&self, cx: &gpui::App) -> bool {
+        let own = self
+            .transfers
+            .iter()
+            .any(|row| super::queue::is_history_row(&row.facts()));
+        if own {
+            return true;
+        }
+        self.left_remote_entity().is_some_and(|left| {
+            left.read(cx)
+                .transfers
+                .iter()
+                .any(|row| super::queue::is_history_row(&row.facts()))
+        })
+    }
+
     /// 清除历史组（核对一致的已完成、已取消、已跳过）；失败与核对不一致的行留着，
-    /// 引擎里还在跑的任务（例如刚点了重试）也留着。
+    /// 引擎里还在跑的任务（例如刚点了重试）也留着。双服务器模式下两边引擎的历史一并清。
     pub(super) fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        let removed = clear_history_rows(
+        let mut removed = clear_history_rows(
             &mut self.transfers,
             &mut self.queue_expanded_history,
             self.engine.as_deref(),
         );
-        if !self
-            .transfers
-            .iter()
-            .any(|row| super::queue::is_history_row(&row.facts()))
-        {
+        if let Some(left) = self.left_remote_entity() {
+            let expanded = &mut self.queue_expanded_history;
+            let left_removed = left.update(cx, |child, cx| {
+                let count = clear_history_rows(
+                    &mut child.transfers,
+                    expanded,
+                    child.engine.as_deref(),
+                );
+                if count > 0 {
+                    child.sync_install_state();
+                    child.forget_finished_batches();
+                    cx.notify();
+                }
+                count
+            });
+            removed += left_removed;
+        }
+        if !self.has_any_history_rows(cx) {
             self.queue_history_open = false;
         }
         self.sync_install_state();

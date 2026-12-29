@@ -261,6 +261,12 @@ impl SftpDemo {
                 job.source,
                 job.target,
             );
+            if job.direction == zeeterm_core::sftp::transfer::Direction::RemoteCopy {
+                row.source_host = job
+                    .source_host
+                    .or_else(|| Some(self.host_label.clone()));
+                row.target_host = Some(self.host_label.clone());
+            }
             row.peer = job.peer;
             // 比行先到的进度补上（小文件可能已经做完了）；引擎里的当前快照比暂存的更新，
             // 暂存满了丢过的报告也靠它补回来。

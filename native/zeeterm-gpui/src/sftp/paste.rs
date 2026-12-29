@@ -96,6 +96,8 @@ pub(super) struct PastedJob {
     pub(super) batch: Option<u64>,
     pub(super) source: String,
     pub(super) target: String,
+    /// 源主机显示名（跨主机队列详情显示 `host:/path → host:/path`）。
+    pub(super) source_host: Option<String>,
     /// 跨主机复制：源在哪台主机（见 [`PeerRef`]）；同一台主机上的任务是 `None`。
     pub(super) peer: Option<PeerRef>,
 }
@@ -330,12 +332,14 @@ fn submit(
     batch: &Arc<ConflictBatch>,
     job: TransferJob,
     peer_ref: Option<PeerRef>,
+    source_host: Option<String>,
     jobs: &mut Vec<PastedJob>,
 ) -> u64 {
     let id = engine.submit_in_batch(job.clone(), batch);
     jobs.push(PastedJob {
         id,
         peer: peer_ref,
+        source_host,
         name: name_of(&job.source),
         direction: job.direction,
         batch: Some(batch.id()),
@@ -507,6 +511,7 @@ async fn paste_remote(
                 &batch,
                 relay_job(item, &dest),
                 peer_ref.clone(),
+                request.source.host_label.clone(),
                 &mut jobs,
             );
             results.push(ItemResult::new(item, ItemState::Queued, None));
@@ -529,6 +534,7 @@ async fn paste_remote(
                 &batch,
                 relay_job(item, &dest),
                 peer_ref.clone(),
+                request.source.host_label.clone(),
                 &mut jobs,
             );
             results.push(ItemResult::new(
@@ -568,6 +574,7 @@ async fn paste_remote(
                         &batch,
                         relay_job(item, &dest),
                         peer_ref.clone(),
+                        request.source.host_label.clone(),
                         &mut jobs,
                     );
                     results.push(ItemResult::new(
@@ -651,6 +658,7 @@ async fn paste_remote(
                             &batch,
                             relay_job(item, &dest),
                             peer_ref.clone(),
+                            request.source.host_label.clone(),
                             &mut jobs,
                         );
                         results.push(ItemResult::new(
@@ -858,6 +866,7 @@ pub(super) async fn paste_local(
                 recursive: true,
                 peer: None,
             },
+            None,
             None,
             &mut jobs,
         );

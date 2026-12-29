@@ -717,6 +717,42 @@ impl Render for SftpDemo {
                 .into_any_element()
         });
 
+        let dual = self.has_left_remote();
+        let left_view = self.left_remote_entity();
+        let right_host = dual.then(|| self.host_label.clone());
+        let left_busy = left_view.as_ref().and_then(|lv| {
+            let label = lv.read(cx).host_label.clone();
+            lv.update(cx, |child, cx| {
+                child.render_busy_bar_for(Some(label.as_str()), "left-", &tokens, cx)
+            })
+        });
+        let left_delete = left_view.as_ref().and_then(|lv| {
+            let label = lv.read(cx).host_label.clone();
+            lv.update(cx, |child, cx| {
+                child.render_delete_bar_for(Some(label.as_str()), "left-", &tokens, cx)
+            })
+        });
+        let left_paste_retry = left_view.as_ref().and_then(|lv| {
+            let label = lv.read(cx).host_label.clone();
+            lv.update(cx, |child, cx| {
+                child.render_paste_retry_bar_for(Some(label.as_str()), "left-", &tokens, cx)
+            })
+        });
+        // 两边同时有同名询问时一个一个问：优先显示右栏的队首，计数算上左栏等待数；右栏答完自动出左栏的。
+        let left_conflicts = left_view
+            .as_ref()
+            .map_or(0, |lv| lv.read(cx).conflicts.len());
+        let conflict_panel = if !self.conflicts.is_empty() {
+            self.render_conflict_panel_for(left_conflicts, right_host.as_deref(), &tokens, cx)
+        } else if let Some(lv) = &left_view {
+            let label = lv.read(cx).host_label.clone();
+            lv.update(cx, |child, cx| {
+                child.render_conflict_panel_for(0, Some(label.as_str()), &tokens, cx)
+            })
+        } else {
+            None
+        };
+
         let overlay = self
             .render_left_picker(&tokens, cx)
             .or_else(|| self.render_dialog(&tokens, window, cx))
@@ -749,12 +785,15 @@ impl Render for SftpDemo {
             .when(!dock, |root| root.child(header))
             .children(follow_bar)
             .child(body)
-            .children(self.render_busy_bar(&tokens, cx))
-            .children(self.render_delete_bar(&tokens, cx))
-            .children(self.render_paste_retry_bar(&tokens, cx))
+            .children(self.render_busy_bar_for(right_host.as_deref(), "", &tokens, cx))
+            .children(left_busy)
+            .children(self.render_delete_bar_for(right_host.as_deref(), "", &tokens, cx))
+            .children(left_delete)
+            .children(self.render_paste_retry_bar_for(right_host.as_deref(), "", &tokens, cx))
+            .children(left_paste_retry)
             .children(self.render_left_switch_bar(&tokens, cx))
             .children(close_bar)
-            .children(self.render_conflict_panel(&tokens, cx))
+            .children(conflict_panel)
             .child(self.render_queue(&tokens, cx))
             .child(
                 h_flex()
@@ -1586,16 +1625,26 @@ impl SftpDemo {
 
     // ---- 条上的提示 ----
 
-    /// 服务器上正在压缩 / 检查 / 解压：一条带取消的提示。
-    fn render_busy_bar(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 服务器上正在压缩 / 检查 / 解压：一条带取消的提示。双服务器模式下前缀标明主机名。
+    pub(super) fn render_busy_bar_for(
+        &self,
+        host_prefix: Option<&str>,
+        id_prefix: &'static str,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let busy = self.busy.as_ref()?;
         let entity = cx.entity();
         let elapsed = busy.started.elapsed().as_secs();
-        let text = match busy.kind {
+        let body = match busy.kind {
             super::archive_ui::BusyKind::Paste => {
                 super::clip::copying_text(busy.local, elapsed, busy.files)
             }
             kind => super::archive_ui::busy_text(kind, elapsed, busy.bytes),
+        };
+        let text = match host_prefix {
+            Some(host) => format!("{host} · {body}"),
+            None => body,
         };
         // 本地复制只是把任务排进队列，没有"服务器上"的东西可取消（要停就在队列里取消）。
         let cancellable = !busy.local;
@@ -1616,7 +1665,7 @@ impl SftpDemo {
                 )
                 .when(cancellable, |bar| {
                     bar.child(
-                        Button::new("sftp-busy-cancel")
+                        Button::new(SharedString::from(format!("{id_prefix}sftp-busy-cancel")))
                             .label(if busy.cancelling {
                                 t(SftpViewMsg::Cancelling)
                             } else {
@@ -1633,15 +1682,21 @@ impl SftpDemo {
         )
     }
 
-    /// `cp` 跑了但失败：显示原因，点按钮才改经本机中转（不自动换办法）。
-    fn render_paste_retry_bar(
+    /// `cp` 跑了但失败：显示原因，点按钮才改经本机中转（不自动换办法）。双服务器模式下前缀标明主机名。
+    pub(super) fn render_paste_retry_bar_for(
         &self,
+        host_prefix: Option<&str>,
+        id_prefix: &'static str,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let retry = self.paste_retry.as_ref()?;
         let relay_entity = cx.entity();
         let close_entity = cx.entity();
+        let text = match host_prefix {
+            Some(host) => format!("{host} · {}", retry.text),
+            None => retry.text.clone(),
+        };
         Some(
             h_flex()
                 .px_3()
@@ -1657,10 +1712,10 @@ impl SftpDemo {
                         .truncate()
                         .typo(Role::Body, tokens)
                         .text_color(tokens.danger)
-                        .child(retry.text.clone()),
+                        .child(text),
                 )
                 .child(
-                    Button::new("sftp-paste-relay")
+                    Button::new(SharedString::from(format!("{id_prefix}sftp-paste-relay")))
                         .label(t(SftpViewMsg::RelayRetry))
                         .compact()
                         .on_click(move |_, _, cx| {
@@ -1668,21 +1723,55 @@ impl SftpDemo {
                         }),
                 )
                 .child(
-                    Button::new("sftp-paste-retry-close")
-                        .label(t(SftpViewMsg::Close))
-                        .compact()
-                        .on_click(move |_, _, cx| {
-                            close_entity.update(cx, |this, cx| this.dismiss_paste_retry(cx));
-                        }),
+                    Button::new(SharedString::from(format!(
+                        "{id_prefix}sftp-paste-retry-close"
+                    )))
+                    .label(t(SftpViewMsg::Close))
+                    .compact()
+                    .on_click(move |_, _, cx| {
+                        close_entity.update(cx, |this, cx| this.dismiss_paste_retry(cx));
+                    }),
                 )
                 .into_any_element(),
         )
     }
 
-    /// 递归删除进行中：进度和“取消删除”。
-    fn render_delete_bar(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 递归删除进行中：进度和“取消删除”。双服务器模式下前缀标明主机名。
+    pub(super) fn render_delete_bar_for(
+        &self,
+        host_prefix: Option<&str>,
+        id_prefix: &'static str,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let job = self.deleting.as_ref()?;
         let entity = cx.entity();
+        let body = format!(
+            "{}{} {}{}{}{}",
+            if job.cancelling {
+                t(SftpMsg::CancelDeleting)
+            } else {
+                t(SftpMsg::Deleting)
+            },
+            job.name,
+            t(SftpMsg::DeleteProgressMiddle),
+            job.deleted,
+            t(SftpMsg::DeleteProgressSuffix),
+            if job.current.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}{}{}",
+                    t(SftpMsg::ParenOpen),
+                    file_name(&job.current),
+                    t(SftpMsg::ParenClose)
+                )
+            }
+        );
+        let text = match host_prefix {
+            Some(host) => format!("{host} · {body}"),
+            None => body,
+        };
         Some(
             h_flex()
                 .px_3()
@@ -1696,31 +1785,10 @@ impl SftpDemo {
                         .flex_1()
                         .truncate()
                         .typo(Role::Body, tokens)
-                        .child(format!(
-                            "{}{} {}{}{}{}",
-                            if job.cancelling {
-                                t(SftpMsg::CancelDeleting)
-                            } else {
-                                t(SftpMsg::Deleting)
-                            },
-                            job.name,
-                            t(SftpMsg::DeleteProgressMiddle),
-                            job.deleted,
-                            t(SftpMsg::DeleteProgressSuffix),
-                            if job.current.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    "{}{}{}",
-                                    t(SftpMsg::ParenOpen),
-                                    file_name(&job.current),
-                                    t(SftpMsg::ParenClose)
-                                )
-                            }
-                        )),
+                        .child(text),
                 )
                 .child(
-                    Button::new("sftp-delete-cancel")
+                    Button::new(SharedString::from(format!("{id_prefix}sftp-delete-cancel")))
                         .label(t(SftpViewMsg::CancelDelete))
                         .compact()
                         .on_click(move |_, _, cx| {
@@ -1733,16 +1801,26 @@ impl SftpDemo {
 
     // ---- 同名文件面板 ----
 
-    /// 引擎在等回答：放在传输队列上面，不挡文件列表。
-    fn render_conflict_panel(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 引擎在等回答：放在传输队列上面，不挡文件列表。双服务器模式下标明主机名并合并另一侧的等待数。
+    pub(super) fn render_conflict_panel_for(
+        &self,
+        extra_waiting: usize,
+        host_prefix: Option<&str>,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let prompt = self.conflicts.front()?;
         let entity = cx.entity();
         let target_name = file_name(&prompt.info.target);
         let source = prompt.info.source.clone();
         let target = prompt.info.target.clone();
-        let waiting = self.conflicts.len().saturating_sub(1);
+        let waiting = self.conflicts.len().saturating_sub(1) + extra_waiting;
         let can_resume_here = prompt.info.can_resume;
         let (source_line, target_line, hint_line) = conflict_compare(&prompt.info);
+        let title = match host_prefix {
+            Some(host) => format!("[{host}] {}{target_name}", t(SftpViewMsg::ConflictTitlePrefix)),
+            None => format!("{}{target_name}", t(SftpViewMsg::ConflictTitlePrefix)),
+        };
         let action = |id: &'static str, label: &'static str, action: ConflictAction, all: bool| {
             let entity = entity.clone();
             Button::new(id)
@@ -1771,10 +1849,7 @@ impl SftpDemo {
                         .px_2()
                         .gap_2()
                         .items_center()
-                        .child(div().typo(Role::ItemName, tokens).child(format!(
-                            "{}{target_name}",
-                            t(SftpViewMsg::ConflictTitlePrefix)
-                        )))
+                        .child(div().typo(Role::ItemName, tokens).child(title))
                         .when(waiting > 0, |line| {
                             line.child(div().typo(Role::Caption, tokens).child(format!(
                                 "{}{waiting}{}",
@@ -1885,7 +1960,14 @@ impl SftpDemo {
         let dock = self.dock;
         // 左侧边栏那种窄栏里只留核心计数和紧凑行，免得把文件名和状态挤没。
         let narrow = queue_narrow(dock, self.view_width.get());
-        let facts: Vec<queue::RowFacts<'_>> = self.transfers.iter().map(|r| r.facts()).collect();
+        // 底部统一队列：右视图引擎的任务 + 左栏服务器子视图引擎的任务合在一起按 U78 规则归组与计数。
+        let left_entity = self.left_remote_entity();
+        let left_guard = left_entity.as_ref().map(|v| v.read(cx));
+        let mut all_rows: Vec<&super::TransferRow> = self.transfers.iter().collect();
+        if let Some(left) = &left_guard {
+            all_rows.extend(left.transfers.iter());
+        }
+        let facts: Vec<queue::RowFacts<'_>> = all_rows.iter().map(|r| r.facts()).collect();
         let counts = queue::QueueCounts::from_rows(&facts);
         let grouped = queue::group_rows(&facts, self.queue_history_open);
         let toggle_entity = entity.clone();
@@ -2044,27 +2126,27 @@ impl SftpDemo {
             let mut rows: Vec<AnyElement> = grouped
                 .visible
                 .iter()
-                .map(|&idx| self.render_active_row(&self.transfers[idx], tokens, cx))
+                .map(|&idx| self.render_active_row(all_rows[idx], &entity, tokens))
                 .collect();
             if grouped.history_count > 0 {
                 let latest_name = grouped
                     .latest_done
-                    .map(|idx| transfer_display_name(&self.transfers[idx]));
+                    .map(|idx| transfer_display_name(all_rows[idx]));
                 rows.push(self.render_history_header(
                     &counts,
                     latest_name.as_deref(),
                     narrow,
+                    &entity,
                     tokens,
-                    cx,
                 ));
                 // 历史组收起时不为其下的几百条记录建元素（grouped.history 也是空的）。
                 if self.queue_history_open {
                     for &idx in &grouped.history {
                         rows.push(self.render_history_row(
-                            &self.transfers[idx],
+                            all_rows[idx],
                             narrow,
+                            &entity,
                             tokens,
-                            cx,
                         ));
                     }
                 }
@@ -2091,7 +2173,7 @@ impl SftpDemo {
                     .absolute()
                     .size_full(),
                 )
-                .child(if self.transfers.is_empty() {
+                .child(if all_rows.is_empty() {
                     div()
                         .px_3()
                         .py_3()
@@ -2160,12 +2242,11 @@ impl SftpDemo {
         counts: &queue::QueueCounts,
         latest_done_name: Option<&str>,
         narrow: bool,
+        entity: &Entity<Self>,
         tokens: &Tokens,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entity = cx.entity();
         let toggle_entity = entity.clone();
-        let clear_entity = entity;
+        let clear_entity = entity.clone();
         let hover = tokens.hover;
         let chevron = if self.queue_history_open {
             IconName::ChevronDown
@@ -2299,10 +2380,9 @@ impl SftpDemo {
     fn render_active_row(
         &self,
         row: &super::TransferRow,
+        entity: &Entity<Self>,
         tokens: &Tokens,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entity = cx.entity();
         let compact = self.dock;
         let view_width = self.view_width.get();
         let narrow = queue_narrow(self.dock, view_width);
@@ -2494,7 +2574,7 @@ impl SftpDemo {
                                 .truncate()
                                 .typo(Role::Caption, tokens)
                                 .text_color(tokens.text_muted)
-                                .child(format!("{} → {}", row.source, row.shown_target())),
+                                .child(row.route_text()),
                         )
                     })
                     .when(!row_stacked && !sizes.is_empty(), |line| {
@@ -2648,10 +2728,9 @@ impl SftpDemo {
         &self,
         row: &super::TransferRow,
         narrow: bool,
+        entity: &Entity<Self>,
         tokens: &Tokens,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entity = cx.entity();
         let row_stacked = queue_row_stacked(self.dock, self.view_width.get());
         let id = row.id;
         let state = row.state.clone();
@@ -2727,8 +2806,8 @@ impl SftpDemo {
             );
         }
 
-        let detail = expanded.then(|| self.render_history_detail(row, tokens, cx));
-        let menu_entity = entity;
+        let detail = expanded.then(|| self.render_history_detail(row, entity, tokens));
+        let menu_entity = entity.clone();
         let menu_direction = row.direction;
         let menu_state = state;
 
@@ -2848,10 +2927,9 @@ impl SftpDemo {
     fn render_history_detail(
         &self,
         row: &super::TransferRow,
+        entity: &Entity<Self>,
         tokens: &Tokens,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entity = cx.entity();
         let id = row.id;
         let can_open = super::menu::transfer_can_open_folder(row.direction, &row.state);
         let target_prefix = match row.direction {
@@ -2862,11 +2940,12 @@ impl SftpDemo {
         let reconcile = queue::reconcile_summary(&facts, row.elapsed());
 
         let shown_target = row.shown_target().to_owned();
+        let display_target = row.shown_target_with_host();
         let target_line = (!shown_target.is_empty()).then(|| {
             let open_entity = entity.clone();
-            let copy_entity = entity;
+            let copy_entity = entity.clone();
             let copy_path = shown_target.clone();
-            let tip_path: SharedString = shown_target.clone().into();
+            let tip_path: SharedString = display_target.clone().into();
             let path_div = div()
                 .id(("xfer-done-path", id))
                 .flex_1()
@@ -2875,7 +2954,7 @@ impl SftpDemo {
                 .typo(Role::Caption, tokens)
                 .text_color(tokens.text_muted)
                 .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
-                .child(format!("{target_prefix}{shown_target}"));
+                .child(format!("{target_prefix}{display_target}"));
             let path_el = if can_open {
                 path_div
                     .cursor_pointer()
@@ -2902,7 +2981,8 @@ impl SftpDemo {
             )
         });
 
-        let route_tip: SharedString = format!("{} → {}", row.source, row.shown_target()).into();
+        let route = row.route_text();
+        let route_tip: SharedString = route.clone().into();
         v_flex()
             .id(("xfer-detail", id))
             .debug_selector(move || format!("xfer-detail-{id}"))
@@ -2919,7 +2999,7 @@ impl SftpDemo {
                     .typo(Role::Caption, tokens)
                     .text_color(tokens.text_muted)
                     .tooltip(move |window, cx| Tooltip::new(route_tip.clone()).build(window, cx))
-                    .child(format!("{} → {}", row.source, row.shown_target())),
+                    .child(route),
             )
             .children(reconcile.map(|text| {
                 div()

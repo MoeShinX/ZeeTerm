@@ -1983,6 +1983,9 @@ struct TransferRow {
     batch: Option<u64>,
     source: String,
     target: String,
+    /// 跨主机传输的源主机名 / 目标主机名（队列详情展示 `web-1:/srv/a → db-1:/data/a`）。
+    source_host: Option<String>,
+    target_host: Option<String>,
     /// 跨主机复制的源端（其余任务是 `None`）。断线重建引擎后重试要靠它把源主机重新登记进新引擎，
     /// 绝不能退回「源 = 目标主机」。
     peer: Option<paste::PeerRef>,
@@ -2029,6 +2032,8 @@ impl TransferRow {
             batch,
             source,
             target,
+            source_host: None,
+            target_host: None,
             peer: None,
             state: TransferState::Queued,
             total_files: 0,
@@ -2107,6 +2112,29 @@ impl TransferRow {
     fn shown_target(&self) -> &str {
         self.landed.as_deref().unwrap_or(&self.target)
     }
+
+    /// 展示用的「来源 → 目标」路径：跨主机任务带上主机名（如 `web-1:/srv/a → db-1:/data/a`）。
+    pub(super) fn route_text(&self) -> String {
+        let src = match &self.source_host {
+            Some(host) if !host.is_empty() => format!("{host}:{}", self.source),
+            _ => self.source.clone(),
+        };
+        let dst_path = self.shown_target();
+        let dst = match &self.target_host {
+            Some(host) if !host.is_empty() => format!("{host}:{dst_path}"),
+            _ => dst_path.to_owned(),
+        };
+        format!("{src} → {dst}")
+    }
+
+    /// 展示用的目标路径（跨主机任务带上目标主机名；复制路径仍用原始路径）。
+    pub(super) fn shown_target_with_host(&self) -> String {
+        let dst_path = self.shown_target();
+        match &self.target_host {
+            Some(host) if !host.is_empty() => format!("{host}:{dst_path}"),
+            _ => dst_path.to_owned(),
+        }
+    }
 }
 
 /// 服务器上有没有 tar / zip / unzip：第一次右键时探测，之后用缓存。
@@ -2161,6 +2189,8 @@ pub struct SftpDemo {
     left_picker: Option<left_remote::LeftPickerState>,
     /// 切换左栏来源时存在未完成任务，等待用户确认。
     left_switch_prompt: Option<left_remote::LeftSwitchPrompt>,
+    /// 本视图是否已经提示过「两台服务器之间经本机中转」。
+    relay_notice_shown: bool,
     /// 与 [`Self::unfinished_work`] 同步的原子计数，供父视图无 `cx` 汇总未完成工作数。
     unfinished_atomic: Arc<AtomicUsize>,
     /// 这个窗口给安装前检查登记的未结束传输数；每个窗口一条，总数是各窗口之和。
@@ -2405,6 +2435,7 @@ impl SftpDemo {
             left_remote: None,
             left_picker: None,
             left_switch_prompt: None,
+            relay_notice_shown: false,
             unfinished_atomic: Arc::new(AtomicUsize::new(0)),
             install_transfers: install_state::Registration::new(install_state::WorkKind::Transfers),
             transfers: Vec::new(),
