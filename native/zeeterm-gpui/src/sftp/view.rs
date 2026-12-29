@@ -267,6 +267,15 @@ pub(super) fn queue_narrow(dock: bool, view_width: f32) -> bool {
     dock && view_width > 0.0 && view_width < QUEUE_NARROW_BELOW
 }
 
+/// 停靠面板宽度不到 420 时，传输行换用紧凑排法（活跃行名称与按钮占一行、大小和状态放下一行，
+/// 排队行保持单行并去掉大小；历史行隐藏用时和大小），保证 320px 最窄停靠宽度里文件名不被挤没。
+/// 表头和左侧边栏仍按 `QUEUE_NARROW_BELOW`（300）判断，不跟着变。
+pub(super) const QUEUE_ROW_STACK_BELOW: f32 = 420.0;
+
+pub(super) fn queue_row_stacked(dock: bool, view_width: f32) -> bool {
+    dock && view_width > 0.0 && view_width < QUEUE_ROW_STACK_BELOW
+}
+
 /// 宽版传输行里各可选列的可见性（独立文件窗口最窄 640px 时绝不溢出）：
 /// 随视图宽度收窄按「来源→目标路径 → 剩余时间 → 速度」依次隐藏，始终保留名称（可伸缩）、大小、状态和按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2247,6 +2256,7 @@ impl SftpDemo {
         let compact = self.dock;
         let view_width = self.view_width.get();
         let narrow = queue_narrow(self.dock, view_width);
+        let row_stacked = queue_row_stacked(self.dock, view_width);
         let cols = row_columns(compact, view_width);
         let id = row.id;
         let state = row.state.clone();
@@ -2396,7 +2406,8 @@ impl SftpDemo {
             .border_color(tokens.border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .when(narrow, |d| d.gap_1())
+                    .when(!narrow, |d| d.gap_2())
                     .items_center()
                     .typo(Role::Body, tokens)
                     .child(icon)
@@ -2409,8 +2420,14 @@ impl SftpDemo {
                             .min_w_0()
                             .when(cols.path, |d| d.w(px(176.0)).flex_none())
                             .when(!cols.path, |d| d.flex_1())
-                            .child(div().truncate().min_w_0().child(name))
-                            .children(is_dir.then(|| {
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("xfer-name-{id}"))
+                                    .truncate()
+                                    .min_w_0()
+                                    .child(name),
+                            )
+                            .children((is_dir && !narrow).then(|| {
                                 div().flex_none().typo(Role::Caption, tokens).child(
                                     crate::i18n::parens(&format!(
                                         "{}/{}",
@@ -2430,7 +2447,7 @@ impl SftpDemo {
                                 .child(format!("{} → {}", row.source, row.target)),
                         )
                     })
-                    .when(!narrow && !sizes.is_empty(), |line| {
+                    .when(!row_stacked && !sizes.is_empty(), |line| {
                         line.child(
                             div()
                                 .flex_none()
@@ -2468,12 +2485,23 @@ impl SftpDemo {
                                 }),
                         )
                     })
-                    .when(!narrow, |line| {
+                    .when(!row_stacked, |line| {
                         line.child(
                             div()
                                 .w(px(if compact { 76.0 } else { 88.0 }))
                                 .flex_none()
                                 .truncate()
+                                .typo(Role::Caption, tokens)
+                                .text_right()
+                                .text_color(state_color)
+                                .child(state_text.clone()),
+                        )
+                    })
+                    // 停靠面板 < 420 但未到左侧边栏窄阈值时，排队行仍保持单行（去掉大小、状态按自身宽度排）。
+                    .when(row_stacked && is_queued && !narrow, |line| {
+                        line.child(
+                            div()
+                                .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_right()
                                 .text_color(state_color)
@@ -2504,9 +2532,9 @@ impl SftpDemo {
                         ),
                 )
             })
-            // 窄排法：有进度条或失败/不一致时，把大小和状态挪到下一行，避免挤没名称。
-            // 排队行保持单行（名称 + 按钮），不另起一行。
-            .when(narrow && !is_queued, |card| {
+            // 停靠面板不到 420 时，非排队行把大小和状态挪到下一行，保证第一行只留名称与按钮、绝不挤没文件名。
+            // 排队行保持单行（名称 + 按钮，320~419 时带紧凑状态字），不另起一行。
+            .when(row_stacked && !is_queued, |card| {
                 card.child(
                     h_flex()
                         .gap_2()
@@ -2574,6 +2602,7 @@ impl SftpDemo {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity();
+        let row_stacked = queue_row_stacked(self.dock, self.view_width.get());
         let id = row.id;
         let state = row.state.clone();
         let is_dir = row.total_files > 1;
@@ -2664,7 +2693,8 @@ impl SftpDemo {
             .border_color(tokens.border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .when(narrow, |d| d.gap_1())
+                    .when(!narrow, |d| d.gap_2())
                     .items_center()
                     .typo(Role::Body, tokens)
                     .child(icon)
@@ -2673,10 +2703,16 @@ impl SftpDemo {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .items_baseline()
+                            .items_center()
                             .overflow_hidden()
-                            .child(div().min_w_0().truncate().child(name))
-                            .children(is_dir.then(|| {
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("xfer-name-{id}"))
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .children((is_dir && !narrow).then(|| {
                                 div()
                                     .flex_none()
                                     .typo(Role::Caption, tokens)
@@ -2687,14 +2723,33 @@ impl SftpDemo {
                                     )))
                             }))
                             .children(skipped_badge.map(|badge| {
-                                div()
-                                    .flex_none()
-                                    .typo(Role::Caption, tokens)
-                                    .text_color(tokens.caution)
-                                    .child(badge)
+                                if row_stacked {
+                                    let tip: SharedString = badge.into();
+                                    div()
+                                        .id(("xfer-skipped-icon", id))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            Icon::new(Ico::ShieldAlert)
+                                                .size_3p5()
+                                                .text_color(tokens.caution),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_none()
+                                        .typo(Role::Caption, tokens)
+                                        .text_color(tokens.caution)
+                                        .child(badge)
+                                        .into_any_element()
+                                }
                             })),
                     )
-                    .when(!narrow && !size_label.is_empty(), |line| {
+                    .when(!row_stacked && !size_label.is_empty(), |line| {
                         line.child(
                             div()
                                 .flex_none()
@@ -2703,7 +2758,7 @@ impl SftpDemo {
                                 .child(size_label),
                         )
                     })
-                    .when(!narrow && !duration_label.is_empty(), |line| {
+                    .when(!row_stacked && !duration_label.is_empty(), |line| {
                         line.child(
                             div()
                                 .flex_none()
@@ -3086,6 +3141,13 @@ mod list_size_tests {
         // 文件标签 / 独立文件窗口不是停靠视图，再窄也不换；宽度还没量到（0）按原来的排法。
         assert!(!super::queue_narrow(false, 180.0));
         assert!(!super::queue_narrow(true, 0.0));
+        // 传输行独立阈值（420）：右侧停靠 320~419 走堆叠/精简排法，420 及以上恢复单行，表头窄阈值仍留在 300。
+        assert!(super::queue_row_stacked(true, 180.0));
+        assert!(super::queue_row_stacked(true, 320.0));
+        assert!(super::queue_row_stacked(true, 419.0));
+        assert!(!super::queue_row_stacked(true, 420.0));
+        assert!(!super::queue_row_stacked(false, 320.0));
+        assert!(!super::queue_row_stacked(true, 0.0));
     }
 
     #[test]
