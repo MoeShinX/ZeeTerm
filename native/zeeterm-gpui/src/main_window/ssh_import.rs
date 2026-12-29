@@ -733,7 +733,7 @@ impl MainWindow {
                         .flex_wrap()
                         .gap_x(px(if crate::i18n::is_en() { 4.0 } else { 0.0 }))
                         .typo(Role::Caption, tokens)
-                        .text_color(tokens.text_faint)
+                        .text_color(tokens.text_muted)
                         .children(
                             unsupported_parts(&row.unsupported)
                                 .into_iter()

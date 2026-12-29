@@ -764,7 +764,7 @@ impl MainWindow {
                 div()
                     .pl(px(26.0))
                     .typo(Role::Caption, tokens)
-                    .text_color(tokens.text_faint)
+                    .text_color(tokens.text_muted)
                     .child(SharedString::from(line))
             }))
             .into_any_element()

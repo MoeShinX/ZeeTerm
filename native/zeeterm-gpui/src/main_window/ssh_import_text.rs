@@ -100,7 +100,7 @@ impl Msg for SshImportMsg {
             Self::ImportFailedPrefix => "导入失败：",
             Self::ImportedPrefix => "已导入 ",
             Self::HostSuffix => " 台主机",
-            Self::UnsupportedLabel => "这些设置没有导入",
+            Self::UnsupportedLabel => "未导入",
             Self::DefaultUserPre => "没写 User，用户名取了 ",
             Self::DefaultUserPost => "",
             Self::PercentInHostName => "HostName 里有 % 转义，原样保留了",
@@ -169,7 +169,7 @@ impl Msg for SshImportMsg {
             Self::ImportFailedPrefix => "Import failed: ",
             Self::ImportedPrefix => "Imported ",
             Self::HostSuffix => " hosts",
-            Self::UnsupportedLabel => "Settings not imported",
+            Self::UnsupportedLabel => "Not imported",
             Self::DefaultUserPre => "No User written; using ",
             Self::DefaultUserPost => " as the user name",
             Self::PercentInHostName => "HostName has % escapes; kept as written",
@@ -447,8 +447,14 @@ mod tests {
         assert_eq!(imported_toast(3), "已导入 3 台主机");
         assert_eq!(
             unsupported_parts(&["ProxyCommand".into(), "ForwardAgent".into()]),
-            ["这些设置没有导入：", "ProxyCommand、", "ForwardAgent"]
+            ["未导入：", "ProxyCommand、", "ForwardAgent"]
         );
+        crate::i18n::with_test_lang(crate::i18n::Lang::En, || {
+            assert_eq!(
+                unsupported_parts(&["ProxyCommand".into(), "ForwardAgent".into()]),
+                ["Not imported:", "ProxyCommand,", "ForwardAgent"]
+            );
+        });
         assert_eq!(
             host_note_text(&HostNote::ExtraIdentityFiles(2)),
             "还写了 2 个 IdentityFile，只用了第一个"
