@@ -43,6 +43,7 @@ enum LeftRemoteMsg {
     KeepTransferring,
     CancelAndSwitch,
     LocalSubtitle,
+    RelayNotice,
 }
 
 impl Msg for LeftRemoteMsg {
@@ -63,6 +64,7 @@ impl Msg for LeftRemoteMsg {
             Self::KeepTransferring => "继续传输",
             Self::CancelAndSwitch => "取消并切换",
             Self::LocalSubtitle => "本机文件系统",
+            Self::RelayNotice => "两台服务器之间的文件经过本机中转，速度取决于本机网络",
         }
     }
 
@@ -83,6 +85,9 @@ impl Msg for LeftRemoteMsg {
             Self::KeepTransferring => "Keep Transferring",
             Self::CancelAndSwitch => "Cancel and Switch",
             Self::LocalSubtitle => "Local filesystem",
+            Self::RelayNotice => {
+                "Files between two servers relay through this computer; speed depends on your local network"
+            }
         }
     }
 }
@@ -102,6 +107,10 @@ pub(super) struct LeftRemote {
     pub(super) view: Entity<SftpDemo>,
     /// 与左视图共享的未完成工作计数，供父视图 `unfinished(&self)` 无 `cx` 同步读取。
     pub(super) unfinished: Arc<AtomicUsize>,
+    /// 上一次同步到父状态栏的左视图状态文案（去重，避免每帧覆盖父状态栏）。
+    last_seen_status: String,
+    /// 上一次看到的左视图传输行数（有新增任务时自动展开底部统一队列）。
+    last_seen_transfers: usize,
     _observe: Subscription,
     _events: Subscription,
 }
@@ -531,6 +540,10 @@ impl SftpDemo {
                     )
                 });
                 self.attach_left_child(id, host_label, child, cx);
+                if !self.relay_notice_shown {
+                    self.relay_notice_shown = true;
+                    self.say(t(LeftRemoteMsg::RelayNotice));
+                }
             }
         }
     }
@@ -547,11 +560,38 @@ impl SftpDemo {
         child.update(cx, |c, _| {
             c.parent_peer = Some(parent_weak);
         });
-        let (view_id, unfinished) = {
+        let (view_id, unfinished, initial_status, initial_transfers) = {
             let read = child.read(cx);
-            (read.view_id, Arc::clone(&read.unfinished_atomic))
+            (
+                read.view_id,
+                Arc::clone(&read.unfinished_atomic),
+                read.status.clone(),
+                read.transfers.len(),
+            )
         };
-        let observe = cx.observe(&child, |_this, _child, cx| {
+        let observe = cx.observe(&child, |this, child, cx| {
+            let (status, is_err, transfers_len) = {
+                let c = child.read(cx);
+                (c.status.clone(), c.status_is_error, c.transfers.len())
+            };
+            if let Some(left) = &mut this.left_remote
+                && left.view.entity_id() == child.entity_id()
+            {
+                if transfers_len > left.last_seen_transfers {
+                    this.queue_open = true;
+                }
+                left.last_seen_transfers = transfers_len;
+                if status != left.last_seen_status && !status.is_empty() {
+                    left.last_seen_status = status.clone();
+                    let label = left.host_label.clone();
+                    let formatted = format!("{label} · {status}");
+                    if is_err {
+                        this.warn(formatted);
+                    } else {
+                        this.say(formatted);
+                    }
+                }
+            }
             cx.notify();
         });
         let events = cx.subscribe(&child, |_this, _child, event: &SftpUiEvent, cx| {
@@ -563,6 +603,8 @@ impl SftpDemo {
             view_id,
             view: child,
             unfinished,
+            last_seen_status: initial_status,
+            last_seen_transfers: initial_transfers,
             _observe: observe,
             _events: events,
         });
@@ -1569,5 +1611,227 @@ mod tests {
             assert!(!restored_menu.hide_local_download);
             assert!(restored_menu.peer_transfer.is_none());
         });
+    }
+
+    #[::gpui::test]
+    fn relay_notice_fires_once_and_route_text_prefixes_hosts(cx: &mut ::gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| test_sftp_view(window, cx, 101, "db-1"));
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.request_left_target(
+                    LeftTarget::Host {
+                        id: 202,
+                        label: "web-1".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                view.read(cx).status,
+                crate::i18n::t(super::LeftRemoteMsg::RelayNotice)
+            );
+            assert!(view.read(cx).relay_notice_shown);
+
+            // 再切到另一台服务器不再重复覆盖成中转提示。
+            view.update(cx, |this, cx| {
+                this.say("custom status");
+                this.request_left_target(
+                    LeftTarget::Host {
+                        id: 203,
+                        label: "web-2".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_ne!(
+                view.read(cx).status,
+                crate::i18n::t(super::LeftRemoteMsg::RelayNotice)
+            );
+        });
+
+        // 队列路径格式：跨主机带主机名，普通传输不带。
+        let mut cross = TransferRow::new(
+            1,
+            "a".to_owned(),
+            Direction::RemoteCopy,
+            None,
+            "/srv/a".to_owned(),
+            "/data/a".to_owned(),
+        );
+        cross.source_host = Some("web-1".to_owned());
+        cross.target_host = Some("db-1".to_owned());
+        assert_eq!(cross.route_text(), "web-1:/srv/a → db-1:/data/a");
+        assert_eq!(cross.shown_target_with_host(), "db-1:/data/a");
+
+        let plain = TransferRow::new(
+            2,
+            "b".to_owned(),
+            Direction::Upload,
+            None,
+            "/local/b".to_owned(),
+            "/remote/b".to_owned(),
+        );
+        assert_eq!(plain.route_text(), "/local/b → /remote/b");
+    }
+
+    #[::gpui::test]
+    fn unified_queue_routes_actions_clears_both_sides_and_surfaces_left_status(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| test_sftp_view(window, cx, 101, "db-1"));
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.request_left_target(
+                    LeftTarget::Host {
+                        id: 202,
+                        label: "web-1".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let left = view.read(cx).left_remote_entity().expect("left child");
+
+            // 右视图 1 条 Done + 1 条 Failed；左视图 1 条 Done + 1 条 Failed（全局唯一 id）。
+            view.update(cx, |r, _| {
+                let mut done = TransferRow::new(
+                    5001,
+                    "r-done.txt".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/l/r-done.txt".to_owned(),
+                    "/r/r-done.txt".to_owned(),
+                );
+                done.state = TransferState::Done;
+                let mut fail = TransferRow::new(
+                    5002,
+                    "r-fail.txt".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/l/r-fail.txt".to_owned(),
+                    "/r/r-fail.txt".to_owned(),
+                );
+                fail.state = TransferState::Failed("net err".to_owned());
+                r.transfers.push(done);
+                r.transfers.push(fail);
+            });
+            left.update(cx, |l, cx| {
+                let mut done = TransferRow::new(
+                    5003,
+                    "l-done.txt".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/r/l-done.txt".to_owned(),
+                    "/l/l-done.txt".to_owned(),
+                );
+                done.state = TransferState::Done;
+                let mut fail = TransferRow::new(
+                    5004,
+                    "l-fail.txt".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/r/l-fail.txt".to_owned(),
+                    "/l/l-fail.txt".to_owned(),
+                );
+                fail.state = TransferState::Failed("disk full".to_owned());
+                l.transfers.push(done);
+                l.transfers.push(fail);
+                cx.notify();
+            });
+
+            // 1. 移除左视图的失败行（5004）：精确转给左视图，右视图不受影响。
+            view.update(cx, |r, cx| r.remove_transfer(5004, cx));
+            assert_eq!(left.read(cx).transfers.len(), 1);
+            assert_eq!(left.read(cx).transfers[0].id, 5003);
+            assert_eq!(view.read(cx).transfers.len(), 2);
+
+            // 2. 清除历史：左右两边的 Done（5001、5003）同时清掉，失败行（5002）保留。
+            view.update(cx, |r, cx| r.clear_finished(cx));
+            assert!(left.read(cx).transfers.is_empty(), "左视图的历史也应被清除");
+            assert_eq!(view.read(cx).transfers.len(), 1);
+            assert_eq!(view.read(cx).transfers[0].id, 5002);
+
+            // 3. 左视图出错状态通过 observe 透出到父状态栏，并标明主机名。
+            left.update(cx, |l, cx| {
+                l.warn("permission denied");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_window, cx| {
+            let left = view.read(cx).left_remote_entity().expect("left child");
+            assert!(view.read(cx).status_is_error);
+            assert!(
+                view.read(cx).status.contains("web-1")
+                    && view.read(cx).status.contains("permission denied"),
+                "status={}",
+                view.read(cx).status
+            );
+
+            // 4. 两边同时有同名冲突时渲染不会崩，且一次只显示一个冲突面板。
+            let make_conflict = |id: u64, target: &str| crate::sftp::engine::ConflictPrompt {
+                id,
+                info: zeeterm_core::sftp::transfer::ConflictInfo {
+                    job: id,
+                    direction: Direction::RemoteCopy,
+                    source: target.to_owned(),
+                    target: target.to_owned(),
+                    source_size: Some(10),
+                    target_size: Some(20),
+                    source_mtime: None,
+                    target_mtime: None,
+                    can_resume: false,
+                    suggested_target: format!("{target}-copy"),
+                    batch: None,
+                },
+            };
+            view.update(cx, |r, _| {
+                r.conflicts.push_back(make_conflict(1, "/data/dup.txt"));
+            });
+            left.update(cx, |l, _| {
+                l.conflicts.push_back(make_conflict(2, "/srv/dup.txt"));
+            });
+            assert_eq!(view.read(cx).conflicts.len(), 1);
+            assert_eq!(left.read(cx).conflicts.len(), 1);
+        });
+        // 触发一次完整绘制，验证合并队列、主机标签提示条和冲突面板均正常渲染。
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn identical_paths_on_two_hosts_always_read_from_source_peer() {
+        struct Named(&'static str);
+        impl TransferChannelProvider for Named {
+            fn channel<'a>(&'a self) -> BoxFuture<'a, Result<Arc<SftpChannel>, SftpError>> {
+                let who = self.0;
+                Box::pin(async move { Err(SftpError::Remote(format!("host:{who}"))) })
+            }
+        }
+        use zeeterm_core::sftp::transfer::backend::{SftpEndpoints, TransferEndpoints};
+        let target: Arc<dyn TransferChannelProvider> = Arc::new(Named("target-db"));
+        let source: Arc<dyn TransferChannelProvider> = Arc::new(Named("source-web"));
+        let endpoints = SftpEndpoints::new(target);
+        endpoints.register_peer("view-left", source);
+        let rt = crate::ssh_backend::runtime().expect("runtime");
+        let err = rt
+            .block_on(endpoints.pair(
+                Direction::RemoteCopy,
+                Some("view-left"),
+                "/srv/same.txt",
+                "/srv/same.txt",
+                "owner",
+            ))
+            .err()
+            .expect("dummy provider fails when opening source channel")
+            .to_string();
+        assert!(
+            err.contains("host:source-web"),
+            "同名同路径跨主机复制必须从源主机读，实际={err}"
+        );
+        assert!(!err.contains("host:target-db"), "不能读目标主机：{err}");
     }
 }
