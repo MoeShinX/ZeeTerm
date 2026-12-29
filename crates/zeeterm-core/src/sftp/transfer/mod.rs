@@ -126,6 +126,9 @@ pub struct ProgressReport {
     pub eta_secs: Option<u64>,
     /// 正在传的文件。
     pub current: Option<String>,
+    /// 单文件任务传完后**实际落地**的路径（冲突里选了改名时是新名字）；还没传完、目录任务是 `None`
+    /// （目录任务仍以目录本身为目标）。重试时清掉；重试 / 断线后重新提交仍用任务原来的目标。
+    pub landed_target: Option<String>,
     /// 要不要告诉用户的说明（改过的名字、跳过的链接、重连次数…）。
     pub notes: Vec<Reason>,
 }
@@ -536,6 +539,8 @@ struct JobProgress {
     total_bytes: u64,
     done_bytes: u64,
     current: Option<String>,
+    /// 见 [`ProgressReport::landed_target`]。
+    landed_target: Option<String>,
     notes: Vec<Reason>,
     last_emit: Option<Instant>,
     /// 速度采样（最近一次：时刻 + 当时已传字节）。
@@ -569,6 +574,7 @@ impl JobProgress {
             total_bytes: 0,
             done_bytes: 0,
             current: None,
+            landed_target: None,
             notes: Vec::new(),
             last_emit: None,
             sample: None,
@@ -713,6 +719,7 @@ impl TransferEngine {
             progress.total_bytes = 0;
             progress.done_bytes = 0;
             progress.current = None;
+            progress.landed_target = None;
             progress.notes.clear();
             progress.sample = None;
             progress.speed_bps = 0;
@@ -794,6 +801,8 @@ impl TransferEngine {
 
     /// 由 JobState 拼一份最新报告。
     fn report_of(&self, state: &Arc<JobState>) -> ProgressReport {
+        // 单文件任务在传输中就选了改名：先报新名字（移动时要拦它），传完后以记下的落地路径为准。
+        let renamed = state.actual_target(&state.job.target);
         let progress = self.lock_progress(state);
         ProgressReport {
             id: state.id,
@@ -808,6 +817,7 @@ impl TransferEngine {
             speed_bps: progress.speed_bps,
             eta_secs: None,
             current: progress.current.clone(),
+            landed_target: progress.landed_target.clone().or(renamed),
             notes: progress.notes.clone(),
         }
     }
@@ -970,7 +980,17 @@ impl TransferEngine {
             match self.run_one_file(&state, &planned, prefer_resume).await {
                 Ok(FileOutcome::Done) => {
                     completed_files += 1;
-                    self.lock_progress(&state).done_files += 1;
+                    // 单文件任务：记下实际落地的路径（改名后是新名字），界面的「保存至 / 打开文件夹」用它。
+                    let landed = (planned.target == state.job.target).then(|| {
+                        state
+                            .actual_target(&planned.target)
+                            .unwrap_or_else(|| planned.target.clone())
+                    });
+                    let mut progress = self.lock_progress(&state);
+                    progress.done_files += 1;
+                    if landed.is_some() {
+                        progress.landed_target = landed;
+                    }
                 }
                 Ok(FileOutcome::Skipped) => {
                     skipped_files += 1;
@@ -2013,6 +2033,7 @@ impl TransferEngine {
     /// 发一条进度事件（`force = false` 时按 `progress_interval` 节流）。
     fn emit(&self, state: &Arc<JobState>, force: bool) {
         let now = Instant::now();
+        let renamed = state.actual_target(&state.job.target);
         let report = {
             let mut progress = self.lock_progress(state);
             let current = self.state_of(state);
@@ -2052,6 +2073,7 @@ impl TransferEngine {
                 speed_bps: progress.speed_bps,
                 eta_secs,
                 current: progress.current.clone(),
+                landed_target: progress.landed_target.clone().or(renamed),
                 notes: progress.notes.clone(),
             }
         };

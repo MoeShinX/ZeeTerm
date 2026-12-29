@@ -112,6 +112,7 @@ mod tests {
             speed_bps: 0,
             eta_secs: None,
             current: None,
+            landed_target: None,
             notes: Vec::new(),
         }
     }

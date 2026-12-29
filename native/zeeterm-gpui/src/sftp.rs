@@ -1979,6 +1979,9 @@ struct TransferRow {
     speed_bps: u64,
     eta_secs: Option<u64>,
     current: Option<String>,
+    /// 单文件任务实际落地的路径（冲突改名后是新名字，来自引擎 `landed_target`）。「保存至 / 上传至」、
+    /// 复制路径、打开文件夹、完成提示都用它；重试 / 重新提交仍用 `target`。
+    landed: Option<String>,
     notes: Vec<String>,
     /// 本任务说明里命中跳过类 `Reason::key()` 的条数（用于识别「有跳过内容的 Done」）。
     skipped_notes: usize,
@@ -2016,6 +2019,7 @@ impl TransferRow {
             speed_bps: 0,
             eta_secs: None,
             current: None,
+            landed: None,
             notes: Vec::new(),
             skipped_notes: 0,
             cancelling: false,
@@ -2035,6 +2039,7 @@ impl TransferRow {
         self.speed_bps = report.speed_bps;
         self.eta_secs = report.eta_secs;
         self.current = report.current.clone();
+        self.landed = report.landed_target.clone();
         self.notes = report
             .notes
             .iter()
@@ -2072,6 +2077,11 @@ impl TransferRow {
     fn elapsed(&self) -> Option<Duration> {
         self.finished
             .map(|end| end.saturating_duration_since(self.started))
+    }
+
+    /// 展示用的目标：单文件任务有实际落地路径时用它，否则是提交时的目标。
+    fn shown_target(&self) -> &str {
+        self.landed.as_deref().unwrap_or(&self.target)
     }
 }
 

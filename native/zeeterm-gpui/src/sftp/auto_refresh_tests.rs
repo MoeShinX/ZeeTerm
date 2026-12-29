@@ -71,6 +71,7 @@ fn done(id: u64, direction: Direction) -> super::SftpEvent {
             speed_bps: 0,
             eta_secs: None,
             current: None,
+            landed_target: None,
             notes: Vec::new(),
         }),
     }

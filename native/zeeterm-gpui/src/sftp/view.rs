@@ -2444,7 +2444,7 @@ impl SftpDemo {
                                 .truncate()
                                 .typo(Role::Caption, tokens)
                                 .text_color(tokens.text_muted)
-                                .child(format!("{} → {}", row.source, row.target)),
+                                .child(format!("{} → {}", row.source, row.shown_target())),
                         )
                     })
                     .when(!row_stacked && !sizes.is_empty(), |line| {
@@ -2811,11 +2811,12 @@ impl SftpDemo {
         let facts = row.facts();
         let reconcile = queue::reconcile_summary(&facts, row.elapsed());
 
-        let target_line = (!row.target.is_empty()).then(|| {
+        let shown_target = row.shown_target().to_owned();
+        let target_line = (!shown_target.is_empty()).then(|| {
             let open_entity = entity.clone();
             let copy_entity = entity;
-            let copy_path = row.target.clone();
-            let tip_path: SharedString = row.target.clone().into();
+            let copy_path = shown_target.clone();
+            let tip_path: SharedString = shown_target.clone().into();
             let path_div = div()
                 .id(("xfer-done-path", id))
                 .flex_1()
@@ -2824,7 +2825,7 @@ impl SftpDemo {
                 .typo(Role::Caption, tokens)
                 .text_color(tokens.text_muted)
                 .tooltip(move |window, cx| Tooltip::new(tip_path.clone()).build(window, cx))
-                .child(format!("{target_prefix}{}", row.target));
+                .child(format!("{target_prefix}{shown_target}"));
             let path_el = if can_open {
                 path_div
                     .cursor_pointer()
@@ -2851,7 +2852,7 @@ impl SftpDemo {
             )
         });
 
-        let route_tip: SharedString = format!("{} → {}", row.source, row.target).into();
+        let route_tip: SharedString = format!("{} → {}", row.source, row.shown_target()).into();
         v_flex()
             .id(("xfer-detail", id))
             .debug_selector(move || format!("xfer-detail-{id}"))
@@ -2868,7 +2869,7 @@ impl SftpDemo {
                     .typo(Role::Caption, tokens)
                     .text_color(tokens.text_muted)
                     .tooltip(move |window, cx| Tooltip::new(route_tip.clone()).build(window, cx))
-                    .child(format!("{} → {}", row.source, row.target)),
+                    .child(format!("{} → {}", row.source, row.shown_target())),
             )
             .children(reconcile.map(|text| {
                 div()

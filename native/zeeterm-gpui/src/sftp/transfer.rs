@@ -423,7 +423,7 @@ impl SftpDemo {
         };
         row.apply(&report);
         let name = row.name.clone();
-        let target = row.target.clone();
+        let target = row.shown_target().to_owned();
         // 每一份进度都可能让任务进入 / 离开"未结束"，同步给安装前检查。
         self.sync_install_state();
         if !report.state.is_terminal() {
@@ -893,9 +893,18 @@ impl SftpDemo {
         if !matches!(row.direction, Direction::Download | Direction::LocalCopy) {
             return;
         }
-        if let Some(path) = reveal_local_path(&row.target) {
-            cx.reveal_path(&path);
-        }
+        // 「在不在」要访问磁盘（慢盘 / 断开的网络盘会卡）：放到后台判断，回到界面再打开（U79 S3）。
+        let target = row.shown_target().to_owned();
+        cx.spawn(async move |_this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { reveal_local_path(&target) })
+                .await;
+            if let Some(path) = path {
+                cx.update(|cx| cx.reveal_path(&path));
+            }
+        })
+        .detach();
     }
 
     /// 队列里一行的右键菜单项被点了。
@@ -1234,6 +1243,84 @@ mod reveal_tests {
     }
 
     #[test]
+    fn renamed_transfers_show_the_landed_path_but_retry_keeps_the_original_target() {
+        use zeeterm_core::sftp::transfer::ProgressReport;
+
+        let report = |id: u64, direction: Direction, state: TransferState, landed: Option<&str>| {
+            ProgressReport {
+                id,
+                direction,
+                state,
+                total_files: 1,
+                done_files: 1,
+                skipped_files: 0,
+                skipped_bytes: 0,
+                total_bytes: 3,
+                done_bytes: 3,
+                speed_bps: 0,
+                eta_secs: None,
+                current: None,
+                landed_target: landed.map(str::to_owned),
+                notes: Vec::new(),
+            }
+        };
+
+        // 改名下载：保存至 / 打开文件夹 / 复制路径都指向新文件。
+        let mut down = make_row(30, TransferState::Running, 0, 3);
+        down.apply(&report(
+            30,
+            Direction::Download,
+            TransferState::Done,
+            Some("C:\\tmp\\file-30 (2).bin"),
+        ));
+        assert_eq!(down.shown_target(), "C:\\tmp\\file-30 (2).bin");
+        assert_eq!(down.target, "C:\\tmp\\file-30.bin", "原目标留着");
+        // 重试 / 重新提交仍用原来的目标。
+        let Ok(plan) = super::plan_resubmit(&down) else {
+            panic!("应当可以重新提交");
+        };
+        assert_eq!(plan.job.target, "C:\\tmp\\file-30.bin");
+        down.apply(&report(
+            30,
+            Direction::Download,
+            TransferState::Queued,
+            None,
+        ));
+        assert_eq!(
+            down.shown_target(),
+            "C:\\tmp\\file-30.bin",
+            "重试时回到原目标"
+        );
+
+        // 改名上传：上传至显示新名字。
+        let mut up = TransferRow::new(
+            31,
+            "a.bin".to_owned(),
+            Direction::Upload,
+            None,
+            "C:\\tmp\\a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+        );
+        up.apply(&report(
+            31,
+            Direction::Upload,
+            TransferState::Done,
+            Some("/srv/a (2).bin"),
+        ));
+        assert_eq!(up.shown_target(), "/srv/a (2).bin");
+
+        // 没改名：就是原目标。
+        let mut plain = make_row(32, TransferState::Running, 0, 3);
+        plain.apply(&report(
+            32,
+            Direction::Download,
+            TransferState::Done,
+            Some("C:\\tmp\\file-32.bin"),
+        ));
+        assert_eq!(plain.shown_target(), plain.target);
+    }
+
+    #[test]
     fn retrying_resets_started_clock_and_clears_cancelling_flag() {
         use std::time::{Duration, Instant};
         use zeeterm_core::sftp::transfer::ProgressReport;
@@ -1255,6 +1342,7 @@ mod reveal_tests {
             speed_bps: 0,
             eta_secs: None,
             current: None,
+            landed_target: None,
             notes: Vec::new(),
         };
         row.apply(&cancelled);
