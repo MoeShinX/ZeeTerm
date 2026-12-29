@@ -27,6 +27,9 @@ enum QueueMsg {
     RowSkippedSuffix,
     RecentPrefix,
     DurationUnderOneSecond,
+    ReconcileTransferredPrefix,
+    ReconcileSkippedMiddle,
+    ReconcileSkippedFileSuffix,
 }
 
 impl Msg for QueueMsg {
@@ -47,6 +50,9 @@ impl Msg for QueueMsg {
             Self::RowSkippedSuffix => " 个",
             Self::RecentPrefix => "最近：",
             Self::DurationUnderOneSecond => "<1 秒",
+            Self::ReconcileTransferredPrefix => "传了 ",
+            Self::ReconcileSkippedMiddle => "，跳过 ",
+            Self::ReconcileSkippedFileSuffix => " 个文件",
         }
     }
 
@@ -67,6 +73,9 @@ impl Msg for QueueMsg {
             Self::RowSkippedSuffix => "",
             Self::RecentPrefix => "Latest: ",
             Self::DurationUnderOneSecond => "<1s",
+            Self::ReconcileTransferredPrefix => "transferred ",
+            Self::ReconcileSkippedMiddle => ", skipped ",
+            Self::ReconcileSkippedFileSuffix => " files",
         }
     }
 }
@@ -77,6 +86,8 @@ pub(super) struct RowFacts<'a> {
     pub(super) state: &'a TransferState,
     pub(super) total_files: u64,
     pub(super) done_files: u64,
+    pub(super) skipped_files: u64,
+    pub(super) skipped_bytes: u64,
     pub(super) total_bytes: u64,
     pub(super) done_bytes: u64,
     pub(super) speed_bps: u64,
@@ -84,7 +95,8 @@ pub(super) struct RowFacts<'a> {
     pub(super) skipped_notes: usize,
 }
 
-/// 按 `Reason::key()` 数出「跳过内容」的条数（不匹配翻译后的文字）。
+/// 按 `Reason::key()` 数出规划/遍历阶段的跳过说明条数（只计 3 个 `XFER_NOTE_SKIPPED_*`，
+/// 不计 `XFER_NOTE_SKIP_EXISTING`，避免和 `skipped_files` 重复计数）。
 pub(super) fn count_skipped_notes(notes: &[Reason]) -> usize {
     notes
         .iter()
@@ -94,10 +106,15 @@ pub(super) fn count_skipped_notes(notes: &[Reason]) -> usize {
                 reason_keys::XFER_NOTE_SKIPPED_LINK
                     | reason_keys::XFER_NOTE_SKIPPED_SYMLINK
                     | reason_keys::XFER_NOTE_SKIPPED_NON_UTF8
-                    | reason_keys::XFER_NOTE_SKIP_EXISTING
             )
         })
         .count()
+}
+
+/// 这一行总共跳过了多少项（目标已存在跳过的文件数 + 规划/遍历跳过的链接与非 UTF-8 条数）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn row_skipped_count(row: &RowFacts<'_>) -> usize {
+    (row.skipped_files as usize).saturating_add(row.skipped_notes)
 }
 
 /// 队列显示分组顺序：1 需要处理 → 2 进行中 → 3 暂停/等重连 → 4 排队 → 5 历史（默认收起）。
@@ -126,7 +143,7 @@ pub(super) fn row_group(row: &RowFacts<'_>) -> QueueGroup {
     }
 }
 
-/// 这一行是否属于历史组（「清除已完成」只清这一组）。
+/// 这一行是否属于历史组（「清除历史」只清这一组）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_history_row(row: &RowFacts<'_>) -> bool {
     row_group(row) == QueueGroup::History
@@ -138,20 +155,25 @@ pub(super) fn is_history_row(row: &RowFacts<'_>) -> bool {
 pub(super) struct GroupedQueue {
     /// 前 4 组（需要处理 / 进行中 / 暂停与等重连 / 排队），按组顺序、组内按加入顺序。
     pub(super) visible: Vec<usize>,
-    /// 第 5 组（历史），按完成时间倒序（最近完成的在最前）。
+    /// 第 5 组（历史）的条数（收起时也能用来判断是否显示历史行）。
+    pub(super) history_count: usize,
+    /// 展开时按完成时间倒序排好的历史下标；收起时为空（不排序、不分配）。
     pub(super) history: Vec<usize>,
     /// 历史组里最近完成的一条 `Done` 的原始下标（用于「最近：文件名」）。
     pub(super) latest_done: Option<usize>,
 }
 
-/// 计算显示顺序，返回原始下标切片。
+/// 计算显示顺序，返回原始下标切片。`expand_history = false` 时历史组不排序，
+/// 只在单次扫描中找出条数和最近完成的一条 `Done`。
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn group_rows(rows: &[RowFacts<'_>]) -> GroupedQueue {
+pub(super) fn group_rows(rows: &[RowFacts<'_>], expand_history: bool) -> GroupedQueue {
     let mut attention = Vec::new();
     let mut active = Vec::new();
     let mut paused = Vec::new();
     let mut queued = Vec::new();
     let mut history = Vec::new();
+    let mut history_count = 0usize;
+    let mut latest_done: Option<usize> = None;
 
     for (index, row) in rows.iter().enumerate() {
         match row_group(row) {
@@ -159,22 +181,37 @@ pub(super) fn group_rows(rows: &[RowFacts<'_>]) -> GroupedQueue {
             QueueGroup::Active => active.push(index),
             QueueGroup::PausedOrReconnect => paused.push(index),
             QueueGroup::Queued => queued.push(index),
-            QueueGroup::History => history.push(index),
+            QueueGroup::History => {
+                history_count += 1;
+                if matches!(row.state, TransferState::Done) {
+                    let is_newer = match latest_done {
+                        None => true,
+                        Some(prev) => rows[index]
+                            .finished
+                            .cmp(&rows[prev].finished)
+                            .then_with(|| index.cmp(&prev))
+                            .is_gt(),
+                    };
+                    if is_newer {
+                        latest_done = Some(index);
+                    }
+                }
+                if expand_history {
+                    history.push(index);
+                }
+            }
         }
     }
 
-    // 历史组按完成时间倒序；完成时间相同或缺失时，后加入的排前面。
-    history.sort_by(|&a, &b| {
-        rows[b]
-            .finished
-            .cmp(&rows[a].finished)
-            .then_with(|| b.cmp(&a))
-    });
-
-    let latest_done = history
-        .iter()
-        .copied()
-        .find(|&index| matches!(rows[index].state, TransferState::Done));
+    // 只有历史组展开时才按完成时间倒序排序（完成时间相同或缺失时，后加入的排前面）。
+    if expand_history {
+        history.sort_by(|&a, &b| {
+            rows[b]
+                .finished
+                .cmp(&rows[a].finished)
+                .then_with(|| b.cmp(&a))
+        });
+    }
 
     let mut visible =
         Vec::with_capacity(attention.len() + active.len() + paused.len() + queued.len());
@@ -185,6 +222,7 @@ pub(super) fn group_rows(rows: &[RowFacts<'_>]) -> GroupedQueue {
 
     GroupedQueue {
         visible,
+        history_count,
         history,
         latest_done,
     }
@@ -252,7 +290,7 @@ impl StatItem {
     }
 }
 
-/// 队列各状态汇总、总进度与总速度。
+/// 队列各状态汇总与总速度（表头不再显示总百分比）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct QueueCounts {
@@ -267,7 +305,6 @@ pub(super) struct QueueCounts {
     pub(super) total: usize,
     pub(super) done_with_skipped_notes: usize,
     pub(super) done_bytes_total: u64,
-    pub(super) unfinished_percent: Option<u32>,
     pub(super) running_speed_bps: u64,
 }
 
@@ -286,19 +323,10 @@ impl QueueCounts {
             total: rows.len(),
             done_with_skipped_notes: 0,
             done_bytes_total: 0,
-            unfinished_percent: None,
             running_speed_bps: 0,
         };
-        let mut unfinished = 0usize;
-        let mut unfinished_total_bytes = 0u64;
-        let mut unfinished_done_bytes = 0u64;
 
         for row in rows {
-            if !row.state.is_terminal() {
-                unfinished += 1;
-                unfinished_total_bytes = unfinished_total_bytes.saturating_add(row.total_bytes);
-                unfinished_done_bytes = unfinished_done_bytes.saturating_add(row.done_bytes);
-            }
             if matches!(row.state, TransferState::Running) {
                 counts.running_speed_bps = counts.running_speed_bps.saturating_add(row.speed_bps);
             }
@@ -314,24 +342,13 @@ impl QueueCounts {
                     counts.done_bytes_total = counts
                         .done_bytes_total
                         .saturating_add(row.done_bytes.max(row.total_bytes));
-                    if row.skipped_notes > 0 {
+                    if row_skipped_count(row) > 0 {
                         counts.done_with_skipped_notes += 1;
                     }
                 }
                 TransferState::Cancelled => counts.cancelled += 1,
                 TransferState::Skipped => counts.skipped += 1,
             }
-        }
-
-        if unfinished > 0 {
-            let percent = if unfinished_total_bytes > 0 {
-                ((unfinished_done_bytes as f64 / unfinished_total_bytes as f64) * 100.0)
-                    .floor()
-                    .min(100.0) as u32
-            } else {
-                0
-            };
-            counts.unfinished_percent = Some(percent);
         }
 
         counts
@@ -397,12 +414,12 @@ impl QueueCounts {
         ])
     }
 
-    /// `dock` 停靠面板表头：放不下时按「进行中、失败、待确认、等待、已暂停、已完成、其余」保留前 `max_items` 项。
+    /// `dock` 停靠面板表头：放不下时按「进行中、待确认、失败、等待、已暂停、已完成、其余」保留前 `max_items` 项。
     pub(super) fn dock_stats(&self, max_items: usize) -> Vec<StatItem> {
         let mut items = self.collect_nonzero(&[
             StatKind::Active,
-            StatKind::Failed,
             StatKind::NeedsAnswer,
+            StatKind::Failed,
             StatKind::Waiting,
             StatKind::Paused,
             StatKind::Done,
@@ -413,9 +430,23 @@ impl QueueCounts {
         items
     }
 
-    /// 左侧窄边栏表头：只写进行中和失败。
+    /// 左侧窄边栏表头：依次取 进行中、待确认、失败 里不为 0 的；三个都是 0 时，显示第一个不为 0 的状态。
     pub(super) fn narrow_stats(&self) -> Vec<StatItem> {
-        self.collect_nonzero(&[StatKind::Active, StatKind::Failed])
+        let primary =
+            self.collect_nonzero(&[StatKind::Active, StatKind::NeedsAnswer, StatKind::Failed]);
+        if !primary.is_empty() {
+            return primary;
+        }
+        self.collect_nonzero(&[
+            StatKind::Waiting,
+            StatKind::Paused,
+            StatKind::Done,
+            StatKind::Cancelled,
+            StatKind::Skipped,
+        ])
+        .into_iter()
+        .take(1)
+        .collect()
     }
 
     /// 历史行计数摘要：宽版「已完成 8 · 已取消 1 · 已跳过 1」，窄版只写「已完成 8」（若已完成为 0 则退到第一项非零历史）。
@@ -453,12 +484,12 @@ pub(super) fn recent_done_text(name: &str) -> String {
 
 /// 展开后的历史记录行上「跳过 N 个」标记。
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn row_skipped_label(skipped_notes: usize) -> Option<String> {
-    if skipped_notes == 0 {
+pub(super) fn row_skipped_label(skipped_count: usize) -> Option<String> {
+    if skipped_count == 0 {
         return None;
     }
     Some(format!(
-        "{}{skipped_notes}{}",
+        "{}{skipped_count}{}",
         t(QueueMsg::RowSkippedPrefix),
         t(QueueMsg::RowSkippedSuffix)
     ))
@@ -478,8 +509,7 @@ pub(super) fn elapsed_compact(elapsed: Option<Duration>) -> String {
     }
 }
 
-/// 队列摘要："2 个任务进行中 45%"；没有进行中的任务返回 `None`。
-/// 返回 (进行中的个数, 百分比, 文字)。
+/// 队列摘要（将在 S3 切换表头后移除）。
 pub(super) fn queue_summary(rows: &[RowFacts<'_>]) -> Option<(usize, u32, String)> {
     let active: Vec<&RowFacts<'_>> = rows.iter().filter(|r| !r.state.is_terminal()).collect();
     if active.is_empty() {
@@ -540,8 +570,8 @@ pub(super) fn eta_text(seconds: Option<u64>) -> String {
     }
 }
 
-/// 传完之后的对账一句话：几个文件、多少字节、和源是否一致、用时和平均速度。
-/// 只在“已完成”的行上给；字节数对不上（引擎说完成了但数目不同）要明说。
+/// 传完之后的对账一句话：几个文件、多少字节、和源是否一致（有跳过文件时分别写明传了多少、跳过几个）、
+/// 用时和平均速度。只在“已完成”的行上给；扣掉跳过字节后仍对不上要明说。
 pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -> Option<String> {
     if !matches!(row.state, TransferState::Done) {
         return None;
@@ -560,8 +590,34 @@ pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -
             )
         });
     }
-    let bytes_ok = row.total_bytes == 0 || row.done_bytes == row.total_bytes;
-    parts.push(if bytes_ok {
+    let accounted = row.done_bytes.saturating_add(row.skipped_bytes);
+    let bytes_ok = row.total_bytes == 0 || accounted == row.total_bytes;
+    let skipped_files_text = (row.skipped_files > 0).then(|| {
+        let files = crate::i18n::count(
+            row.skipped_files,
+            t(QueueMsg::ReconcileSkippedFileSuffix),
+            "file",
+            "files",
+        );
+        format!("{}{files}", t(QueueMsg::ReconcileSkippedMiddle))
+    });
+    parts.push(if let Some(skipped_tail) = skipped_files_text {
+        if bytes_ok {
+            format!(
+                "{}{}{skipped_tail}",
+                t(QueueMsg::ReconcileTransferredPrefix),
+                size_long(row.done_bytes)
+            )
+        } else {
+            format!(
+                "{}{}{}{}{skipped_tail}",
+                t(super::SftpMsg::QueueBytesMismatchPrefix),
+                size_long(row.done_bytes),
+                t(super::SftpMsg::QueueBytesMismatchMiddle),
+                size_long(row.total_bytes)
+            )
+        }
+    } else if bytes_ok {
         format!(
             "{}{}",
             size_long(row.done_bytes.max(row.total_bytes)),
@@ -604,11 +660,13 @@ pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -
     ))
 }
 
-/// 对账有没有出问题（界面用警示色画）。
+/// 对账有没有出问题（界面用警示色画）。有跳过的文件时按 `done_bytes + skipped_bytes == total_bytes` 核对；
+/// 扣掉跳过字节后仍对不上照样算异常。
 pub(super) fn reconcile_is_mismatch(row: &RowFacts<'_>) -> bool {
     matches!(row.state, TransferState::Done)
         && ((row.total_files > 1 && row.done_files != row.total_files)
-            || (row.total_bytes > 0 && row.done_bytes != row.total_bytes))
+            || (row.total_bytes > 0
+                && row.done_bytes.saturating_add(row.skipped_bytes) != row.total_bytes))
 }
 
 #[cfg(test)]
@@ -620,9 +678,9 @@ mod tests {
 
     use super::{
         QueueCounts, QueueGroup, RowFacts, StatKind, StatTone, count_skipped_notes,
-        elapsed_compact, eta_text, group_rows, is_history_row, queue_summary, recent_done_text,
-        reconcile_is_mismatch, reconcile_summary, row_group, row_percent, row_skipped_label,
-        speed_text,
+        elapsed_compact, eta_text, group_rows, is_history_row, recent_done_text,
+        reconcile_is_mismatch, reconcile_summary, row_group, row_percent, row_skipped_count,
+        row_skipped_label, speed_text,
     };
 
     fn facts(state: &TransferState, files: (u64, u64), bytes: (u64, u64)) -> RowFacts<'_> {
@@ -630,34 +688,14 @@ mod tests {
             state,
             done_files: files.0,
             total_files: files.1,
+            skipped_files: 0,
+            skipped_bytes: 0,
             done_bytes: bytes.0,
             total_bytes: bytes.1,
             speed_bps: 0,
             finished: None,
             skipped_notes: 0,
         }
-    }
-
-    #[test]
-    fn the_summary_covers_only_unfinished_tasks() {
-        let run = TransferState::Running;
-        let queued = TransferState::Queued;
-        let done = TransferState::Done;
-        let rows = [
-            facts(&run, (0, 1), (50, 100)),
-            facts(&queued, (0, 1), (0, 100)),
-            facts(&done, (1, 1), (500, 500)),
-        ];
-        let (active, percent, text) = queue_summary(&rows).expect("有进行中的");
-        assert_eq!((active, percent), (2, 25));
-        assert_eq!(text, "2 个任务进行中 25%");
-        assert!(queue_summary(&[facts(&done, (1, 1), (5, 5))]).is_none());
-        assert!(queue_summary(&[]).is_none());
-        // 总量还不知道：0%，不除零。
-        assert_eq!(
-            queue_summary(&[facts(&run, (0, 0), (0, 0))]).map(|s| s.1),
-            Some(0)
-        );
     }
 
     #[test]
@@ -691,6 +729,29 @@ mod tests {
         );
         assert!(text.contains("用时 8 秒，平均 8.0 MB/s"), "{text}");
         assert!(!reconcile_is_mismatch(&row));
+    }
+
+    #[test]
+    fn partial_skip_reconciles_cleanly_and_still_catches_real_mismatch() {
+        let done = TransferState::Done;
+        // 2 个文件共 6 B：1 个跳过（3 B）、1 个传完（3 B）→ 核对通过，不归进失败。
+        let mut partial_ok = facts(&done, (2, 2), (3, 6));
+        partial_ok.skipped_files = 1;
+        partial_ok.skipped_bytes = 3;
+        assert!(!reconcile_is_mismatch(&partial_ok));
+        assert_eq!(row_group(&partial_ok), QueueGroup::History);
+        let text = reconcile_summary(&partial_ok, None).expect("完成才有");
+        assert!(text.contains("传了 3 B，跳过 1 个文件"), "{text}");
+        assert!(!text.contains("字节数与源一致"), "{text}");
+
+        // 扣掉跳过字节仍然对不上（2 + 3 != 6）：照样算核对不一致、计入失败。
+        let mut partial_bad = facts(&done, (2, 2), (2, 6));
+        partial_bad.skipped_files = 1;
+        partial_bad.skipped_bytes = 3;
+        assert!(reconcile_is_mismatch(&partial_bad));
+        assert_eq!(row_group(&partial_bad), QueueGroup::Attention);
+        let bad_text = reconcile_summary(&partial_bad, None).expect("完成才有");
+        assert!(bad_text.contains("字节数对不上"), "{bad_text}");
     }
 
     #[test]
@@ -753,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_orders_by_priority_and_history_by_finish_time_desc() {
+    fn grouping_orders_by_priority_and_sorts_history_only_when_expanded() {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
         let t2 = t0 + Duration::from_secs(2);
@@ -795,13 +856,19 @@ mod tests {
             c_new,                                // 11: History (t3, Cancelled)
         ];
 
-        let grouped = group_rows(&rows);
-        // Attention (4, 6, 10) -> Active (2, 7) -> PausedOrReconnect (3, 8) -> Queued (0)
-        assert_eq!(grouped.visible, vec![4, 6, 10, 2, 7, 3, 8, 0]);
-        // History 按完成时间倒序：11 (t3) -> 9 (t2) -> 5 (t1) -> 1 (t0)
-        assert_eq!(grouped.history, vec![11, 9, 5, 1]);
-        // 最近结束的 Done 是 9（11 是 Cancelled，不算最近完成）
-        assert_eq!(grouped.latest_done, Some(9));
+        // 收起时：历史不排序（history 为空），但条数与最近完成一条准确给出。
+        let collapsed = group_rows(&rows, false);
+        assert_eq!(collapsed.visible, vec![4, 6, 10, 2, 7, 3, 8, 0]);
+        assert_eq!(collapsed.history_count, 4);
+        assert!(collapsed.history.is_empty());
+        assert_eq!(collapsed.latest_done, Some(9));
+
+        // 展开时：按完成时间倒序排好。
+        let expanded = group_rows(&rows, true);
+        assert_eq!(expanded.visible, vec![4, 6, 10, 2, 7, 3, 8, 0]);
+        assert_eq!(expanded.history_count, 4);
+        assert_eq!(expanded.history, vec![11, 9, 5, 1]);
+        assert_eq!(expanded.latest_done, Some(9));
     }
 
     #[test]
@@ -849,8 +916,6 @@ mod tests {
         assert_eq!(c.cancelled, 1);
         assert_eq!(c.skipped, 1);
         assert_eq!(c.running_speed_bps, 3_500);
-        // 未结束 7 行总字节 600，已完成 110 -> floor(110/600*100) = 18%
-        assert_eq!(c.unfinished_percent, Some(18));
         assert!(!c.is_all_done());
         assert_eq!(c.all_done_text(), None);
 
@@ -873,13 +938,34 @@ mod tests {
             ]
         );
 
-        let dock_top3: Vec<StatKind> = c.dock_stats(3).into_iter().map(|s| s.kind).collect();
+        // dock 先后：进行中、待确认、失败、等待、已暂停、已完成、其余
+        let dock_top4: Vec<StatKind> = c.dock_stats(4).into_iter().map(|s| s.kind).collect();
         assert_eq!(
-            dock_top3,
-            vec![StatKind::Active, StatKind::Failed, StatKind::NeedsAnswer]
+            dock_top4,
+            vec![
+                StatKind::Active,
+                StatKind::NeedsAnswer,
+                StatKind::Failed,
+                StatKind::Waiting,
+            ]
         );
+        // 窄栏表头：依次取 进行中、待确认、失败 里不为 0 的
         let narrow: Vec<StatKind> = c.narrow_stats().into_iter().map(|s| s.kind).collect();
-        assert_eq!(narrow, vec![StatKind::Active, StatKind::Failed]);
+        assert_eq!(
+            narrow,
+            vec![StatKind::Active, StatKind::NeedsAnswer, StatKind::Failed]
+        );
+        // 三个都是 0 时，窄栏显示第一个不为 0 的状态
+        let fallback_narrow: Vec<StatKind> = QueueCounts::from_rows(&[
+            facts(&paused, (0, 1), (0, 10)),
+            facts(&done, (1, 1), (10, 10)),
+        ])
+        .narrow_stats()
+        .into_iter()
+        .map(|s| s.kind)
+        .collect();
+        assert_eq!(fallback_narrow, vec![StatKind::Paused]);
+
         assert_eq!(
             c.history_summary_text(false),
             "已完成 1 · 已取消 1 · 已跳过 1"
@@ -906,9 +992,13 @@ mod tests {
         let bad_reconcile = facts(&done, (1, 1), (500, 1024));
         assert!(!QueueCounts::from_rows(&[ok1.clone(), bad_reconcile]).is_all_done());
 
-        // 只要有一条是 Done 但有跳过内容，就不算全部完成。
+        // 只要有一条是 Done 但有跳过内容（skipped_notes 或 skipped_files），就不算全部完成。
         let mut with_skip = ok1.clone();
+        with_skip.skipped_files = 1;
+        with_skip.skipped_bytes = 512;
+        with_skip.done_bytes = 512;
         with_skip.skipped_notes = 2;
+        assert_eq!(row_skipped_count(&with_skip), 3);
         let c_skip = QueueCounts::from_rows(&[ok1.clone(), with_skip]);
         assert!(!c_skip.is_all_done());
         assert_eq!(c_skip.done, 2);
@@ -917,7 +1007,7 @@ mod tests {
             c_skip.history_skipped_text().as_deref(),
             Some("1 项有跳过的内容")
         );
-        assert_eq!(row_skipped_label(2).as_deref(), Some("跳过 2 个"));
+        assert_eq!(row_skipped_label(3).as_deref(), Some("跳过 3 个"));
 
         // 有取消 / 跳过 / 失败 / 进行中都不算全部完成。
         for other in [
@@ -933,15 +1023,18 @@ mod tests {
     }
 
     #[test]
-    fn skipped_notes_are_counted_strictly_by_reason_key() {
+    fn skipped_notes_exclude_skip_existing_to_avoid_double_counting() {
         let notes = vec![
             Reason::new(reason_keys::XFER_NOTE_SKIPPED_LINK, "任意文字"),
             Reason::new(reason_keys::XFER_NOTE_SKIPPED_SYMLINK, "任意文字"),
             Reason::new(reason_keys::XFER_NOTE_SKIPPED_NON_UTF8, "任意文字"),
-            Reason::new(reason_keys::XFER_NOTE_SKIP_EXISTING, "任意文字"),
+            Reason::new(
+                reason_keys::XFER_NOTE_SKIP_EXISTING,
+                "已由 skipped_files 计数",
+            ),
             Reason::new(reason_keys::XFER_NOTE_RENAMED_TO, "跳过两个字不算"),
             Reason::new(reason_keys::XFER_NOTE_RECONNECT, "重连不算"),
         ];
-        assert_eq!(count_skipped_notes(&notes), 4);
+        assert_eq!(count_skipped_notes(&notes), 3);
     }
 }
