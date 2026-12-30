@@ -2025,7 +2025,11 @@ mod tests {
     async fn shared_home_directory_with_different_boot_id_is_rejected() {
         let cancel = AtomicBool::new(false);
         let a = FakeHost::linux("ops@a:22", "boot-a", None);
-        let b = FakeHost::linux("ops@b:22", "boot-real-b", Some("1.2.3.4 5555 10.0.0.9 22"));
+        let b = FakeHost::linux(
+            "ops@b:22",
+            "boot-real-b",
+            Some("192.0.2.1 5555 10.0.0.9 22"),
+        );
         // 另一台内网重名机器 C：与 B 挂载了同一个 NFS 家目录（能读到一模一样的随机 token 文件），但 boot_id 不同！
         let impostor_c = FakeHost {
             key: "ops@c:22".to_owned(),
@@ -2210,8 +2214,8 @@ mod tests {
     #[tokio::test]
     async fn total_budget_stops_early_and_marks_untried_candidates_not_checked() {
         let cancel = AtomicBool::new(false);
-        let a = FakeHost::linux("ops@a:22", "boot-a", Some("1.1.1.1 1000 10.0.0.1 22"));
-        let b = FakeHost::linux("ops@b:22", "boot-b", Some("1.1.1.1 1001 10.0.0.2 22"));
+        let a = FakeHost::linux("ops@a:22", "boot-a", Some("192.0.2.1 1000 10.0.0.1 22"));
+        let b = FakeHost::linux("ops@b:22", "boot-b", Some("192.0.2.1 1001 10.0.0.2 22"));
         let spec_a = spec("srv-a", "198.51.100.1", 22, "ops");
         let spec_b = spec("srv-b", "198.51.100.2", 22, "ops");
 
