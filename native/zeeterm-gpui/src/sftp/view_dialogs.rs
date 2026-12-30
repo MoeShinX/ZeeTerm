@@ -1195,7 +1195,14 @@ impl SftpDemo {
                     .child(dir_box(push_head, &d.push_lines))
                     .child(dir_box(pull_head, &d.pull_lines)),
             )
-            .child(note(t(DirectUiMsg::UnavailableNoTransferNote), tokens))
+            .child(note(
+                if d.is_retry_after_attempt {
+                    t(DirectUiMsg::UnavailableRetryNote)
+                } else {
+                    t(DirectUiMsg::UnavailableNoTransferNote)
+                },
+                tokens,
+            ))
             .child(buttons(vec![
                 text_button(
                     "sftp-direct-unavail-cancel",

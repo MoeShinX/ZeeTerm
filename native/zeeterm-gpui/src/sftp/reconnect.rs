@@ -135,7 +135,7 @@ impl SftpDemo {
             return;
         }
         self.phase = Phase::Disconnected;
-        self.handle_direct_disconnect();
+        self.handle_direct_disconnect(cx);
         self.stop_engine_failing_transfers();
         self.channel = None;
         self.factory = None;

@@ -984,12 +984,12 @@ impl Connection {
 
     /// 边跑边回调输出块的 POSIX sh 脚本执行（不带 PTY），内存中只保留最后 `tail_bytes` 字节。
     ///
-    /// 给 `rsync --info=progress2` 这类持续刷新的长时间任务用：输出直接挂在 exec 通道上（通道断开远端立即感知），
-    /// 每收到一块 stdout / stderr 立即调 `on_chunk`，同时环形保留尾部供出错诊断，内存不会随传输时长增长。
+    /// - `idle_timeout = Some(d)`：以「多久没有新输出」判超时（每收到新的 stdout / stderr 数据块就重置空闲计时器，持续有输出时不超时，H12.1）；
+    /// - `idle_timeout = None`：不设总墙钟上限（长时间大传输的链路卡死由 `rsync --timeout` 自身负责，H13.4）。
     pub async fn exec_script_streaming(
         &self,
         script: &str,
-        wait: Duration,
+        idle_timeout: Option<Duration>,
         tail_bytes: usize,
         cancel: &std::sync::atomic::AtomicBool,
         on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
@@ -1007,7 +1007,7 @@ impl Connection {
             channel,
             SCRIPT_EXEC_COMMAND,
             Some(&script_stdin(script)),
-            wait,
+            idle_timeout,
             tail_bytes,
             Some(&stopped),
             on_chunk,
@@ -1324,7 +1324,7 @@ async fn run_exec_streaming(
     mut channel: Channel<client::Msg>,
     command: &str,
     stdin: Option<&[u8]>,
-    wait: Duration,
+    idle_timeout: Option<Duration>,
     tail_cap: usize,
     stopped: Option<&(dyn Fn() -> bool + Sync)>,
     on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
@@ -1336,6 +1336,7 @@ async fn run_exec_streaming(
     }
 
     let started = Instant::now();
+    let mut last_activity = started;
     let mut stdout_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
     let mut stderr_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
     let mut stdout_total = 0u64;
@@ -1347,25 +1348,42 @@ async fn run_exec_streaming(
             cancelled = true;
             break false;
         }
-        let remaining = wait.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            break true;
-        }
-        let slice = if stopped.is_some() {
-            remaining.min(Duration::from_millis(100))
-        } else {
-            remaining
+        let slice = match idle_timeout {
+            Some(idle) => {
+                let remaining = idle.saturating_sub(last_activity.elapsed());
+                if remaining.is_zero() {
+                    break true;
+                }
+                if stopped.is_some() {
+                    remaining.min(Duration::from_millis(100))
+                } else {
+                    remaining
+                }
+            }
+            None => {
+                if stopped.is_some() {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(3600)
+                }
+            }
         };
         match timeout(slice, channel.wait()).await {
-            Err(_) if stopped.is_some() => continue,
+            Err(_) if stopped.is_some() || idle_timeout.is_none() => continue,
             Err(_) => break true,
             Ok(Some(event)) => match event {
                 russh::ChannelMsg::Data { ref data } => {
+                    if !data.is_empty() {
+                        last_activity = Instant::now();
+                    }
                     stdout_total = stdout_total.saturating_add(data.len() as u64);
                     append_tail(&mut stdout_tail, data, tail_cap);
                     on_chunk(ExecStreamKind::Stdout, data);
                 }
                 russh::ChannelMsg::ExtendedData { ref data, .. } => {
+                    if !data.is_empty() {
+                        last_activity = Instant::now();
+                    }
                     stderr_total = stderr_total.saturating_add(data.len() as u64);
                     append_tail(&mut stderr_tail, data, tail_cap);
                     on_chunk(ExecStreamKind::Stderr, data);

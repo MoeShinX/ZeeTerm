@@ -1167,14 +1167,16 @@ impl SftpDemo {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         use std::time::{Duration, Instant};
-        use zeeterm_core::error::{Reason, reason_keys as rk};
         use zeeterm_core::sftp::direct_copy::{
-            DirectDirection, DirectJobState, verified_count_and_size_summary,
+            DirectDirection, DirectJobState, DirectionAttempt, classify_ssh_probe_error,
+            validate_address, verified_count_and_size_summary,
         };
         use zeeterm_core::sftp::transfer::{Direction, TransferState};
 
         use super::clip::{self, ClipContent, ClipItem, ClipSource};
-        use super::direct_ui::{DirectRowMeta, DirectUiMsg, DirectUnavailableDialog};
+        use super::direct_ui::{
+            DirectRowMeta, DirectUiMsg, DirectUnavailableDialog, format_attempts_lines,
+        };
         use crate::error_text::reason_text;
         use crate::i18n::t;
 
@@ -1316,35 +1318,42 @@ impl SftpDemo {
             }
             "unavailable" => {
                 self.queue_open = false;
-                let push_reason_1 = reason_text(
-                    &Reason::new(
-                        rk::DIRECT_HOST_KEY_UNCONFIRMED,
-                        "web-1 上尚未记录目标主机指纹，请在 web-1 的终端里手动执行一次 ssh deploy@10.20.1.12 -p 22 确认",
-                    )
-                    .with("runner", "web-1")
-                    .with("target", "10.20.1.12:22")
-                    .with("ssh_hint", "deploy@10.20.1.12"),
-                );
-                let pull_reason_1 = reason_text(
-                    &Reason::new(
-                        rk::DIRECT_AUTH_FAILED,
-                        "db-1 到 web-1 未配置免密登录（需要密码或公钥被拒绝）",
-                    )
-                    .with("runner", "db-1")
-                    .with("target", "10.20.1.11:22"),
-                );
+                // H13.7：使用与真实探测完全一致的 `classify_ssh_probe_error` + `format_attempts_lines` 生成推/拉原因，不手写假文字
+                let push_addr = validate_address("db-1", "10.20.1.12").expect("valid push ip");
+                let pull_addr = validate_address("web-1", "10.20.1.11").expect("valid pull ip");
+                let push_attempts = [DirectionAttempt {
+                    target: Some(push_addr.display_host_port(22)),
+                    reason: classify_ssh_probe_error(
+                        "web-1",
+                        &push_addr,
+                        22,
+                        "deploy",
+                        "Host key verification failed.\r\n",
+                    ),
+                }];
+                let pull_attempts = [DirectionAttempt {
+                    target: Some(pull_addr.display_host_port(22)),
+                    reason: classify_ssh_probe_error(
+                        "db-1",
+                        &pull_addr,
+                        22,
+                        "deploy",
+                        "deploy@10.20.1.11: Permission denied (publickey,password).\r\n",
+                    ),
+                }];
                 self.dialog = Some(Dialog::DirectUnavailable(DirectUnavailableDialog {
                     job_id: 9502,
                     source_host: "web-1".to_owned(),
                     target_host: "db-1".to_owned(),
-                    push_lines: vec![format!("10.20.1.12 (22): {push_reason_1}")],
-                    pull_lines: vec![format!("10.20.1.11 (22): {pull_reason_1}")],
+                    push_lines: format_attempts_lines(&push_attempts),
+                    pull_lines: format_attempts_lines(&pull_attempts),
                     items: vec![ClipItem {
                         path: "/srv/www/app.tar.gz".to_owned(),
                         is_dir: false,
                     }],
                     target_dir: "/srv/data".to_owned(),
                     source_clip: clip_source,
+                    is_retry_after_attempt: false,
                 }));
                 window.focus(&self.dialog_focus, cx);
             }

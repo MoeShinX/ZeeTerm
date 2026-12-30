@@ -22,7 +22,7 @@ use zeeterm_core::ssh::connection::{ExecCapture, ExecStreamCapture, ExecStreamKi
 
 use super::dialogs::Dialog;
 use super::direct_ui::{
-    DirectClipMenuInfo, DirectRowMeta, DirectUiConflictAction, direct_route_cache,
+    DirectClipMenuInfo, DirectRowMeta, DirectUiConflictAction, DirectUiMsg, direct_route_cache,
 };
 use super::menu::{
     ArchiveMenuState, ConnectionState, MenuAction, MenuContext, MenuFeatures, MenuNode,
@@ -449,6 +449,8 @@ struct UiFakeDirectHost {
     internal_ip: String,
     closed: AtomicBool,
     refuse_stop_task: AtomicBool,
+    hold_verify_scan: AtomicBool,
+    arm_peer_verify_hold_after_rsync: AtomicBool,
     mode: Mutex<UiFakeMode>,
     fs: Mutex<BTreeMap<String, MemNode>>,
     write_clock: std::sync::atomic::AtomicI64,
@@ -485,6 +487,8 @@ impl UiFakeDirectHost {
             internal_ip: internal_ip.to_owned(),
             closed: AtomicBool::new(false),
             refuse_stop_task: AtomicBool::new(false),
+            hold_verify_scan: AtomicBool::new(false),
+            arm_peer_verify_hold_after_rsync: AtomicBool::new(false),
             mode: Mutex::new(UiFakeMode::Normal),
             fs: Mutex::new(fs),
             write_clock: std::sync::atomic::AtomicI64::new(100),
@@ -881,7 +885,7 @@ impl DirectHost for UiFakeDirectHost {
     fn exec_script_streaming<'a>(
         &'a self,
         script: &'a str,
-        _wait: Duration,
+        _idle_timeout: Option<Duration>,
         _tail_bytes: usize,
         cancel: &'a AtomicBool,
         on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
@@ -894,6 +898,12 @@ impl DirectHost for UiFakeDirectHost {
                 )));
             }
             if script.starts_with("# zt-op: scan-tree\n") {
+                while self.hold_verify_scan.load(Ordering::SeqCst)
+                    && !cancel.load(Ordering::SeqCst)
+                    && !self.is_closed()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let root = remote_path::normalize(&unquote_var(script, "root=").unwrap());
                 let tops_line = script
                     .lines()
@@ -1065,6 +1075,12 @@ impl DirectHost for UiFakeDirectHost {
             }
             self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
             peer.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+            if self
+                .arm_peer_verify_hold_after_rsync
+                .swap(false, Ordering::SeqCst)
+            {
+                peer.hold_verify_scan.store(true, Ordering::SeqCst);
+            }
             Ok(ExecStreamCapture {
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
@@ -1388,7 +1404,7 @@ fn cancelling_cancelled_status_unknown_and_abandon_tracking_flow(cx: &mut TestAp
 
     h.host_right.closed.store(true, Ordering::SeqCst);
     h.cx.update(|_, cx| {
-        right.update(cx, |v, _| v.handle_direct_disconnect());
+        right.update(cx, |v, cx| v.handle_direct_disconnect(cx));
     });
     h.read(|r, _| {
         let m = r.transfers[1].direct.as_ref().unwrap();
@@ -1770,7 +1786,7 @@ fn review_h1_ui_reconnect_without_cancel_finishes(cx: &mut TestAppContext) {
     });
     h.host_right.closed.store(true, Ordering::SeqCst);
     let right = h.right.clone();
-    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.handle_direct_disconnect(cx)));
     h.wait("状态未知", |r, _| {
         review_state(r) == Some(DirectJobState::StatusUnknown)
     });
@@ -1858,7 +1874,7 @@ fn review_h1b_ui_disconnect_while_probing_recovers(cx: &mut TestAppContext) {
     );
     h.host_right.closed.store(true, Ordering::SeqCst);
     let right = h.right.clone();
-    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.handle_direct_disconnect(cx)));
     std::thread::sleep(Duration::from_millis(300));
     review_reconnect_right(&mut h);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1904,7 +1920,7 @@ fn h4_ui_rechoosing_on_nested_dir_change_completes(cx: &mut TestAppContext) {
     // 断线期间目标目录里被外部放进了同名 cfg/app.toml
     h.host_right.put_file("/cfg/app.toml", b"foreign-app");
     h.host_right.closed.store(true, Ordering::SeqCst);
-    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.handle_direct_disconnect(cx)));
     h.wait("进入状态未知", |r, _| {
         review_state(r) == Some(DirectJobState::StatusUnknown)
     });
@@ -1936,4 +1952,339 @@ fn h4_ui_rechoosing_on_nested_dir_change_completes(cx: &mut TestAppContext) {
         h.host_right.read_file("/cfg/existing.toml").as_deref(),
         Some(&b"keep-me"[..])
     );
+}
+
+/// H16（界面）：传输一开始就要有总大小和方向，不能等传完才出现。
+#[::gpui::test]
+fn review_h16_ui_total_and_direction_are_known_while_transferring(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-rv16-l"),
+        InProcServer::start("u80-rv16-r"),
+    );
+    s_left.root.write("rv16.bin", b"part1");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.host_left.put_file("/rv16.bin", b"part1");
+    h.click_direct_to_right("rv16.bin");
+    h.wait("传输中", |r, _| {
+        review_state(r) == Some(DirectJobState::Transferring)
+    });
+    let (total, has_direction) = h.read(|r, _| {
+        let row = &r.transfers[0];
+        (
+            row.total_bytes,
+            row.direct.as_ref().unwrap().direction_used.is_some(),
+        )
+    });
+    // 先收尾再断言：两个直传名额是全进程共用的，挂着不放会拖垮别的测试
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            let id = v.transfers[0].id;
+            v.cancel_transfer(id, cx);
+        })
+    });
+    h.wait("已取消", |r, _| {
+        review_state(r) == Some(DirectJobState::Cancelled)
+    });
+    assert_eq!((total, has_direction), (5, true));
+}
+
+/// H16 补充（界面）：rsync 退出码 0 后进入收尾核对时，界面能够真实看到「核对中」状态，核对通过后才进入「已完成」。
+#[::gpui::test]
+fn h16_ui_verifying_state_is_visible_before_done(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-h16v-l"),
+        InProcServer::start("u80-h16v-r"),
+    );
+    s_left.root.write("verify_me.bin", b"12345678");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/verify_me.bin", b"12345678");
+    // 准备阶段扫描照常放行；等 rsync 退出 0 的那一刻挂住目标端的收尾核对扫描（零竞态）！
+    h.host_left
+        .arm_peer_verify_hold_after_rsync
+        .store(true, Ordering::SeqCst);
+
+    h.click_direct_to_right("verify_me.bin");
+    h.wait("界面真实停在核对中", |r, _| {
+        review_state(r) == Some(DirectJobState::Verifying)
+    });
+    h.read(|r, _| {
+        let row = &r.transfers[0];
+        let meta = row.direct.as_ref().unwrap();
+        assert_eq!(meta.state, DirectJobState::Verifying);
+        assert_eq!(
+            meta.state_label(),
+            crate::i18n::t(DirectUiMsg::StateVerifying)
+        );
+        assert_eq!(row.total_bytes, 8);
+        assert!(meta.direction_used.is_some());
+    });
+
+    // 放行收尾核对扫描 -> 进入 Done 并生成人类可读大小摘要
+    h.host_right.hold_verify_scan.store(false, Ordering::SeqCst);
+    h.wait("核对通过后进入已完成", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    h.read(|r, _| {
+        let sum = r.transfers[0]
+            .direct
+            .as_ref()
+            .and_then(|m| m.verified_summary.as_deref())
+            .expect("verified summary");
+        assert!(sum.contains("8 B"), "摘要应包含人类可读字节数: {sum}");
+    });
+}
+
+/// H12.3（界面）：两个完全独立的标签页之间「复制 -> 直传粘贴」，源标签断线与重连时必须自动通知目标标签暂停为 StatusUnknown 并在重连后恢复完成！
+#[::gpui::test]
+fn h12_3_ui_independent_tabs_direct_paste_source_disconnect_and_reconnect_resumes(
+    cx: &mut TestAppContext,
+) {
+    let _serial = DIRECT_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (s_src, s_dst) = (
+        InProcServer::start("u80-h123-src"),
+        InProcServer::start("u80-h123-dst"),
+    );
+    s_src.root.write("indep.bin", b"across-tabs");
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let f_src = s_src.factory();
+    let f_dst = s_dst.factory();
+    let key_src = "deploy@10.20.9.11:22";
+    let key_dst = "deploy@10.20.9.12:22";
+    direct_route_cache().invalidate_host(key_src);
+    direct_route_cache().invalidate_host(key_dst);
+
+    let host_src = UiFakeDirectHost::new(
+        key_src,
+        "boot-tab-src",
+        "10.20.9.11",
+        Some(s_src.root.path().to_path_buf()),
+    );
+    let host_dst = UiFakeDirectHost::new(
+        key_dst,
+        "boot-tab-dst",
+        "10.20.9.12",
+        Some(s_dst.root.path().to_path_buf()),
+    );
+    UiFakeDirectHost::link(&host_src, &host_dst);
+    host_src.put_file("/indep.bin", b"across-tabs");
+
+    // 打开两个完全独立的顶级 SftpDemo 视图（既没有 parent_peer，也没有 left_remote 关系！）
+    let (tab_src, cx_src) = cx.add_window_view(|window, cx| {
+        let mut v = SftpDemo::new_embedded(window, cx, 912_301, Some(f_src), false);
+        v.host_label = "tab-src".to_owned();
+        v
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let t = tab_src.clone();
+        let ready = cx_src.update(|window, cx| {
+            t.update(cx, |v, cx| v.poll_events(window, cx));
+            t.read(cx).phase == Phase::Ready
+        });
+        cx_src.run_until_parked();
+        if ready {
+            break;
+        }
+        assert!(Instant::now() <= deadline, "tab_src 未就绪");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let hs = Arc::clone(&host_src);
+    cx_src.update(|_, cx| {
+        tab_src.update(cx, |v, _| {
+            v.set_test_direct_endpoint(
+                hs,
+                DirectEndpointSpec {
+                    label: "tab-src".to_owned(),
+                    saved_host: "10.20.9.11".to_owned(),
+                    saved_port: 22,
+                    username: "deploy".to_owned(),
+                },
+            );
+        });
+    });
+
+    // 在同一个窗口上下文新建第二个独立顶级实体 tab_dst（模拟主窗口里的另一个独立 SFTP 标签！）
+    let tab_dst = cx_src.update(|window, cx| {
+        cx.new(|cx| {
+            let mut v = SftpDemo::new_embedded(window, cx, 912_302, Some(f_dst), false);
+            v.host_label = "tab-dst".to_owned();
+            v
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let td = tab_dst.clone();
+        let ready = cx_src.update(|window, cx| {
+            td.update(cx, |v, cx| v.poll_events(window, cx));
+            td.read(cx).phase == Phase::Ready
+        });
+        cx_src.run_until_parked();
+        if ready {
+            break;
+        }
+        assert!(Instant::now() <= deadline, "tab_dst 未就绪");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let hd = Arc::clone(&host_dst);
+    cx_src.update(|_, cx| {
+        tab_dst.update(cx, |v, _| {
+            v.set_test_direct_endpoint(
+                hd,
+                DirectEndpointSpec {
+                    label: "tab-dst".to_owned(),
+                    saved_host: "10.20.9.12".to_owned(),
+                    saved_port: 22,
+                    username: "deploy".to_owned(),
+                },
+            );
+        });
+    });
+
+    // 1. 在独立源标签 tab_src 上点「复制」，在独立目标标签 tab_dst 上点「直传粘贴」
+    *host_src.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    cx_src.update(|window, cx| {
+        tab_src.update(cx, |v, cx| {
+            let entry = v
+                .remote
+                .rows
+                .iter()
+                .find(|e| e.name == "indep.bin")
+                .expect("indep.bin")
+                .clone();
+            v.run_menu_action(
+                Side::Remote,
+                MenuAction::Copy,
+                vec![entry],
+                false,
+                window,
+                cx,
+            );
+        });
+        tab_dst.update(cx, |v, cx| {
+            v.run_menu_action(
+                Side::Remote,
+                MenuAction::DirectPaste,
+                Vec::new(),
+                true,
+                window,
+                cx,
+            );
+        });
+    });
+
+    let wait_dst = |cx_ref: &mut VisualTestContext, what: &str, pred: fn(&SftpDemo) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let ts = tab_src.clone();
+            let td = tab_dst.clone();
+            let ok = cx_ref.update(|window, cx| {
+                ts.update(cx, |v, cx| v.poll_events(window, cx));
+                td.update(cx, |v, cx| v.poll_events(window, cx));
+                pred(td.read(cx))
+            });
+            cx_ref.run_until_parked();
+            if ok {
+                return;
+            }
+            assert!(Instant::now() <= deadline, "等待超时：{what}");
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    };
+
+    wait_dst(cx_src, "tab_dst 进入传输中", |d| {
+        review_state(d) == Some(DirectJobState::Transferring)
+    });
+
+    // 2. 只断开独立源标签 tab_src -> 目标标签 tab_dst 里的任务必须立刻收到通知进入 StatusUnknown！
+    host_src.closed.store(true, Ordering::SeqCst);
+    cx_src.update(|_, cx| {
+        tab_src.update(cx, |v, cx| v.handle_direct_disconnect(cx));
+    });
+    wait_dst(
+        cx_src,
+        "源标签断线后 tab_dst 进入状态未知",
+        |d| review_state(d) == Some(DirectJobState::StatusUnknown),
+    );
+
+    // 3. 只重连独立源标签 tab_src（完全不直接调用 tab_dst）-> tab_dst 里的任务必须被通知自动恢复并完成！
+    *host_src.mode.lock().unwrap() = UiFakeMode::Normal;
+    host_src.closed.store(false, Ordering::SeqCst);
+    let hs2 = Arc::clone(&host_src);
+    cx_src.update(|_, cx| {
+        tab_src.update(cx, |v, cx| {
+            v.set_test_direct_endpoint(
+                hs2,
+                DirectEndpointSpec {
+                    label: "tab-src".to_owned(),
+                    saved_host: "10.20.9.11".to_owned(),
+                    saved_port: 22,
+                    username: "deploy".to_owned(),
+                },
+            );
+            v.notify_direct_endpoint_reconnected(cx);
+        });
+    });
+    wait_dst(
+        cx_src,
+        "源标签重连后 tab_dst 自动续传完成",
+        |d| review_state(d) == Some(DirectJobState::Done),
+    );
+    assert_eq!(
+        host_dst.read_file("/indep.bin").as_deref(),
+        Some(&b"across-tabs"[..])
+    );
+}
+
+/// H13.3（界面）：传输中途失败后点「重试直传」，若此时检测不通过，必须和首次一样弹出列出推/拉两个方向完整原因的对话框（而非只显示第一条原因），且关闭弹窗不会丢掉失败记录。
+#[::gpui::test]
+fn h13_3_ui_retry_probe_failure_opens_two_direction_unavailable_dialog(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-h133-l"),
+        InProcServer::start("u80-h133-r"),
+    );
+    s_left.root.write("retry_unavail.bin", b"payload");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/retry_unavail.bin", b"payload");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+
+    h.click_direct_to_right("retry_unavail.bin");
+    h.wait("中途传输失败进入需要处理", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    let job_id = h.read(|r, _| r.transfers[0].id);
+
+    // 令双方向免密登录均失效，模拟重试时直传检测不通过
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::AuthDenied;
+    *h.host_right.mode.lock().unwrap() = UiFakeMode::AuthDenied;
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.retry_direct_transfer(job_id, cx));
+    });
+    h.wait(
+        "重试检测失败弹出双向无法直传对话框",
+        |r, _| matches!(r.dialog, Some(Dialog::DirectUnavailable(_))),
+    );
+    h.read(|r, _| {
+        let Some(Dialog::DirectUnavailable(d)) = &r.dialog else {
+            panic!("必须打开 DirectUnavailable 对话框");
+        };
+        assert!(d.is_retry_after_attempt);
+        assert!(!d.push_lines.is_empty(), "推方向原因不能为空");
+        assert!(!d.pull_lines.is_empty(), "拉方向原因不能为空");
+    });
+
+    // 关闭对话框后，原先的失败记录仍然保留在队列里，不会静默消失
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| v.close_dialog(window, cx));
+    });
+    h.read(|r, _| {
+        assert!(r.dialog.is_none());
+        assert_eq!(r.transfers.len(), 1);
+    });
 }

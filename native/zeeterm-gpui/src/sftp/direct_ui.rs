@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use ::gpui::{App, Window};
+use ::gpui::{App, Entity, EntityId, Global, WeakEntity, Window};
 use gpui_kit::*;
 use tokio::sync::{Notify, Semaphore};
 use zeeterm_core::error::{Reason, reason_keys as rk};
@@ -51,12 +51,46 @@ pub(super) fn next_direct_row_id() -> TransferId {
 static DIRECT_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static DIRECT_ROUTE_CACHE: OnceLock<Arc<DirectRouteCache>> = OnceLock::new();
 
+#[derive(Default)]
+struct LiveSftpDemos(Vec<WeakEntity<SftpDemo>>);
+
+impl Global for LiveSftpDemos {}
+
 pub(super) fn direct_semaphore() -> &'static Arc<Semaphore> {
     DIRECT_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(DIRECT_MAX_CONCURRENCY)))
 }
 
 pub(super) fn direct_route_cache() -> &'static Arc<DirectRouteCache> {
     DIRECT_ROUTE_CACHE.get_or_init(|| Arc::new(DirectRouteCache::new()))
+}
+
+/// 在当前 GPUI `App` 上登记存活的 `SftpDemo` 弱引用（H12.3：独立标签作为直传粘贴源端断线/重连时，通知同 `App` 内所有以它为源的目标标签）。
+pub(super) fn register_live_sftp_demo(weak: WeakEntity<SftpDemo>, cx: &mut App) {
+    let mut list = cx
+        .try_global::<LiveSftpDemos>()
+        .map(|g| g.0.clone())
+        .unwrap_or_default();
+    list.retain(|w| w.upgrade().is_some());
+    list.push(weak);
+    cx.set_global(LiveSftpDemos(list));
+}
+
+fn snapshot_other_live_sftp_demos(my_id: EntityId, cx: &mut App) -> Vec<Entity<SftpDemo>> {
+    let Some(existing) = cx.try_global::<LiveSftpDemos>().map(|g| g.0.clone()) else {
+        return Vec::new();
+    };
+    let mut kept = Vec::with_capacity(existing.len());
+    let mut peers = Vec::with_capacity(existing.len());
+    for w in existing {
+        if let Some(ent) = w.upgrade() {
+            if ent.entity_id() != my_id {
+                peers.push(ent);
+            }
+            kept.push(w);
+        }
+    }
+    cx.set_global(LiveSftpDemos(kept));
+    peers
 }
 
 fn direct_journal() -> Arc<DirectCopyJournal> {
@@ -130,6 +164,7 @@ pub(super) enum DirectUiMsg {
     UnavailableDirPushPrefix,
     UnavailableDirPullPrefix,
     UnavailableNoTransferNote,
+    UnavailableRetryNote,
     UseLocalRelayBtn,
     // ---- 不再跟踪确认框 ----
     AbandonTitle,
@@ -215,6 +250,9 @@ impl Msg for DirectUiMsg {
             Self::UnavailableDirPullPrefix => "拉方向（",
             Self::UnavailableNoTransferNote => {
                 "尚未开始传输任何文件。你可以改用本机中转，或取消本次操作。"
+            }
+            Self::UnavailableRetryNote => {
+                "本次重试未能建立直传通道。你可以改用本机中转（会先清理直传临时文件），或关闭窗口留在队列中稍后再试。"
             }
             Self::UseLocalRelayBtn => "改用本机中转",
             Self::AbandonTitle => "不再跟踪这条直传任务？",
@@ -306,6 +344,9 @@ impl Msg for DirectUiMsg {
             Self::UnavailableDirPullPrefix => "Pull (",
             Self::UnavailableNoTransferNote => {
                 "No files were transferred. You can relay through this computer instead, or cancel."
+            }
+            Self::UnavailableRetryNote => {
+                "Direct transfer could not be established on retry. You can switch to local relay (temporary files will be cleaned first), or close this dialog and retry later."
             }
             Self::UseLocalRelayBtn => "Use Local Relay",
             Self::AbandonTitle => "Stop tracking this direct transfer?",
@@ -569,6 +610,7 @@ pub(super) struct DirectUnavailableDialog {
     pub(super) items: Vec<ClipItem>,
     pub(super) target_dir: String,
     pub(super) source_clip: ClipSource,
+    pub(super) is_retry_after_attempt: bool,
 }
 
 /// `StatusUnknown` 期间「不再跟踪」的二次确认对话框数据（P2「断线和重连」第 2 条）。
@@ -605,9 +647,11 @@ pub(super) enum DirectEvent {
         id: TransferId,
         run_gen: u64,
         report: DirectProbeReport,
+        temp_dir_prepared: bool,
     },
     ReadyToSwitchToRelay {
         id: TransferId,
+        warning: Option<Reason>,
     },
     SwitchToRelayBlocked {
         id: TransferId,
@@ -698,7 +742,7 @@ fn parse_server_key_parts(server_key: &str) -> (String, String, u16) {
     (user, host_port.to_owned(), 22)
 }
 
-fn format_attempts_lines(attempts: &[DirectionAttempt]) -> Vec<String> {
+pub(super) fn format_attempts_lines(attempts: &[DirectionAttempt]) -> Vec<String> {
     if attempts.is_empty() {
         return vec![t(DirectUiMsg::NotCheckedLine).to_owned()];
     }
@@ -796,7 +840,7 @@ impl SftpDemo {
             })
     }
 
-    /// 远端栏连接建立（或重连）时刷新本视图的直传端点槽位，并检查是否有停在 `StatusUnknown` 的直传任务可以走重连恢复。
+    /// 远端栏连接建立（或重连）时刷新本视图的直传端点槽位，并检查本视图及所有以本视图为源的独立标签/左右栏是否有停在 `StatusUnknown` 的直传任务可恢复（H12.3）。
     pub(super) fn refresh_direct_endpoint_on_ready(&mut self, cx: &mut Context<Self>) {
         if let Some(factory) = &self.factory {
             let conn = factory.connection();
@@ -820,6 +864,11 @@ impl SftpDemo {
                 direct_route_cache().invalidate_host(&server_key);
             }
         }
+        self.notify_direct_endpoint_reconnected(cx);
+    }
+
+    /// H12.3：本视图直传端点就绪/重连后，通知自身、左右栏及所有独立标签视图检查并恢复以本机为源或目标的 `StatusUnknown` 任务。
+    pub(super) fn notify_direct_endpoint_reconnected(&mut self, cx: &mut Context<Self>) {
         self.resume_unknown_direct_jobs_if_connected(cx);
         if let Some(parent) = self.parent_peer.as_ref().and_then(|w| w.upgrade()) {
             parent.update(cx, |p, cx| p.resume_unknown_direct_jobs_if_connected(cx));
@@ -827,10 +876,14 @@ impl SftpDemo {
         if let Some(left) = self.left_remote_entity() {
             left.update(cx, |l, cx| l.resume_unknown_direct_jobs_if_connected(cx));
         }
+        for peer in snapshot_other_live_sftp_demos(cx.entity_id(), cx) {
+            peer.update(cx, |p, cx| p.resume_unknown_direct_jobs_if_connected(cx));
+        }
     }
 
-    /// 远端栏断线时清空直传端点、使直传缓存失效，并把涉及本机的活跃直传任务立即置为 `StatusUnknown`（绝不写成失败或已取消！）。
-    pub(super) fn handle_direct_disconnect(&mut self) {
+    /// 远端栏断线时清空直传端点、使直传缓存失效，并把本视图及所有以本视图为源的独立标签里的活跃直传任务立即置为 `StatusUnknown`（H12.3）。
+    pub(super) fn handle_direct_disconnect(&mut self, cx: &mut Context<Self>) {
+        let my_slot_weak = Arc::downgrade(&self.direct_endpoint);
         let old_key = {
             let mut guard = self
                 .direct_endpoint
@@ -842,9 +895,37 @@ impl SftpDemo {
             direct_route_cache().invalidate_host(key);
         }
         self.transition_live_direct_jobs_to_unknown();
+        for peer in snapshot_other_live_sftp_demos(cx.entity_id(), cx) {
+            peer.update(cx, |p, cx| {
+                if p.transition_direct_jobs_from_source_to_unknown(
+                    &my_slot_weak,
+                    old_key.as_deref(),
+                ) {
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(super) fn transition_live_direct_jobs_to_unknown(&mut self) {
+        let _ = self.transition_matching_direct_jobs_to_unknown(|_| true);
+    }
+
+    fn transition_direct_jobs_from_source_to_unknown(
+        &mut self,
+        source_slot: &Weak<Mutex<Option<DirectLiveEndpoint>>>,
+        source_key: Option<&str>,
+    ) -> bool {
+        self.transition_matching_direct_jobs_to_unknown(|ctrl| {
+            Weak::ptr_eq(&ctrl.source_slot, source_slot)
+                || source_key.is_some_and(|k| ctrl.source_server_key == k)
+        })
+    }
+
+    fn transition_matching_direct_jobs_to_unknown(
+        &mut self,
+        matches_job: impl Fn(&DirectJobControl) -> bool,
+    ) -> bool {
         let mut changed = false;
         for row in &mut self.transfers {
             let Some(meta) = row.direct.as_mut() else {
@@ -858,6 +939,10 @@ impl SftpDemo {
                     | DirectJobState::Verifying
                     | DirectJobState::Cancelling
             ) {
+                let matched = self.direct_jobs.get(&row.id).is_some_and(&matches_job);
+                if !matched {
+                    continue;
+                }
                 if let Some(ctrl) = self.direct_jobs.get_mut(&row.id) {
                     ctrl.run_gen += 1;
                     ctrl.attempt_abort.store(true, Ordering::SeqCst);
@@ -878,6 +963,7 @@ impl SftpDemo {
                 meta.state = DirectJobState::StatusUnknown;
                 meta.waiting_conflict = false;
                 meta.scan_progress = None;
+                row.state = TransferState::WaitingReconnect;
                 row.speed_bps = 0;
                 row.eta_secs = None;
                 row.cancelling = false;
@@ -887,6 +973,7 @@ impl SftpDemo {
         if changed {
             self.sync_install_state();
         }
+        changed
     }
 
     // ---- 入口动作：直传粘贴 / Ctrl+Shift+V / 直传到左侧或右侧 ----
@@ -1292,11 +1379,13 @@ impl SftpDemo {
                                     is_resuming: false,
                                 }));
                             } else {
+                                let temp_prepared = session_arc.lock().await.temp_dir_prepared();
                                 let _ = sender.send(SftpEvent::Direct(
                                     DirectEvent::InitialProbeUnavailable {
                                         id: row_id,
                                         run_gen,
                                         report,
+                                        temp_dir_prepared: temp_prepared,
                                     },
                                 ));
                             }
@@ -1323,6 +1412,7 @@ impl SftpDemo {
 
             let progress_tx = sender.clone();
             let scan_tx = sender.clone();
+            let state_tx = sender.clone();
             let abort_watch = Arc::clone(&attempt_abort);
             let slot_for_progress = Arc::clone(&session_chan_slot);
 
@@ -1347,44 +1437,56 @@ impl SftpDemo {
                     progress: prog,
                 }));
             };
+            let on_state_change = move |snapshot: DirectJobSnapshot| {
+                let _ = state_tx.send(SftpEvent::Direct(DirectEvent::StateUpdated {
+                    id: row_id,
+                    run_gen,
+                    snapshot,
+                    pending_conflicts: Vec::new(),
+                    is_resuming,
+                }));
+            };
 
-            // `run_with_scan_progress` 和 `retry` 内部会换一个新的 `channel_cancel`：并发启动一个轻量监控协程，
-            // 一旦界面点下 `cancel_flag`（通过 `cancel_notify` 触发），立刻中断会话通道！
             let mut run_fut = Box::pin(async {
                 match run_kind {
                     RunKind::Initial | RunKind::ResumeAfterConflict => {
                         let _ = s
-                            .run_with_scan_progress(
+                            .run_with_callbacks(
                                 direct_route_cache(),
                                 source_ep.host.as_ref(),
                                 &source_ep.spec,
                                 target_ep.host.as_ref(),
                                 &target_ep.spec,
                                 Some(&on_scan),
+                                Some(&on_state_change),
                                 &on_progress,
                             )
                             .await;
                     }
                     RunKind::Retry => {
                         let _ = s
-                            .retry(
+                            .retry_with_callbacks(
                                 direct_route_cache(),
                                 source_ep.host.as_ref(),
                                 &source_ep.spec,
                                 target_ep.host.as_ref(),
                                 &target_ep.spec,
+                                Some(&on_scan),
+                                Some(&on_state_change),
                                 &on_progress,
                             )
                             .await;
                     }
                     RunKind::Reconnected => {
                         let _ = s
-                            .handle_reconnected(
+                            .handle_reconnected_with_callbacks(
                                 direct_route_cache(),
                                 source_ep.host.as_ref(),
                                 &source_ep.spec,
                                 target_ep.host.as_ref(),
                                 &target_ep.spec,
+                                Some(&on_scan),
+                                Some(&on_state_change),
                                 &on_progress,
                             )
                             .await;
@@ -1405,6 +1507,17 @@ impl SftpDemo {
             *session_chan_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = s.channel_cancel_handle();
+            // H13.3：重试或缓存失效后检测不通过时，和首次启动一样弹出包含推/拉两个方向完整原因的对话框！
+            if let Some(report) = s.take_last_unavailable_report() {
+                let temp_prepared = s.temp_dir_prepared();
+                let _ = sender.send(SftpEvent::Direct(DirectEvent::InitialProbeUnavailable {
+                    id: row_id,
+                    run_gen,
+                    report,
+                    temp_dir_prepared: temp_prepared,
+                }));
+                return;
+            }
             let pending = s.pending_top_conflicts().to_vec();
             let final_snap = s.snapshot();
             let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
@@ -1480,6 +1593,7 @@ impl SftpDemo {
                 id,
                 run_gen,
                 report,
+                temp_dir_prepared,
             } => {
                 let Some(ctrl) = self.direct_jobs.get(&id) else {
                     return;
@@ -1487,12 +1601,21 @@ impl SftpDemo {
                 if ctrl.run_gen != run_gen {
                     return;
                 }
+                let is_retry_after_attempt = ctrl.has_attempted_transfer
+                    || temp_dir_prepared
+                    || self
+                        .transfers
+                        .iter()
+                        .find(|r| r.id == id)
+                        .and_then(|r| r.direct.as_ref())
+                        .is_some_and(|m| m.remote_started || m.temp_dir_prepared);
                 let source_host = ctrl.source_host_label.clone();
                 let target_host = self.host_label.clone();
                 let push_lines = format_attempts_lines(&report.push_attempts);
                 let pull_lines = format_attempts_lines(&report.pull_attempts);
                 let first_reason = push_lines
                     .first()
+                    .or_else(|| pull_lines.first())
                     .cloned()
                     .unwrap_or_else(|| t(DirectUiMsg::UnavailableTitle).to_owned());
 
@@ -1505,6 +1628,7 @@ impl SftpDemo {
                     items: ctrl.items.clone(),
                     target_dir: ctrl.target_dir.clone(),
                     source_clip: ctrl.source_clip.clone(),
+                    is_retry_after_attempt,
                 };
 
                 if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
@@ -1514,6 +1638,8 @@ impl SftpDemo {
                         rk::DIRECT_EXEC_FAILED,
                         first_reason.clone(),
                     ));
+                    meta.temp_dir_prepared |= temp_dir_prepared;
+                    meta.process_stop_unconfirmed = false;
                     meta.waiting_conflict = false;
                     meta.scan_progress = None;
                     row.state = TransferState::Failed(first_reason.clone());
@@ -1601,7 +1727,19 @@ impl SftpDemo {
                         meta.scan_progress = None;
                     }
 
-                    row.total_files = snapshot.total_files.max(row.total_files);
+                    if snapshot.total_files > 0
+                        || matches!(
+                            snapshot.state,
+                            DirectJobState::Transferring
+                                | DirectJobState::Verifying
+                                | DirectJobState::Done
+                                | DirectJobState::Skipped
+                        )
+                    {
+                        row.total_files = snapshot.total_files;
+                    } else {
+                        row.total_files = snapshot.total_files.max(row.total_files);
+                    }
                     row.done_files = snapshot.done_files;
                     row.skipped_files = snapshot.skipped_files;
                     row.total_bytes = snapshot.total_bytes;
@@ -1714,14 +1852,17 @@ impl SftpDemo {
                     self.tick_auto_refresh(cx);
                 }
             }
-            DirectEvent::ReadyToSwitchToRelay { id } => {
+            DirectEvent::ReadyToSwitchToRelay { id, warning } => {
                 let Some(ctrl) = self.direct_jobs.remove(&id) else {
                     return;
                 };
                 self.transfers.retain(|r| r.id != id);
                 self.queue_expanded_history.remove(&id);
                 self.sync_install_state();
-                self.say(t(DirectUiMsg::StatusSwitchedToRelay));
+                match warning {
+                    Some(w) => self.warn(reason_text(&w)),
+                    None => self.say(t(DirectUiMsg::StatusSwitchedToRelay)),
+                }
                 self.start_paste(
                     ctrl.items,
                     Side::Remote,
@@ -2051,9 +2192,11 @@ impl SftpDemo {
                     )
                     .await
                 {
-                    Ok(_) => {
-                        let _ = sender
-                            .send(SftpEvent::Direct(DirectEvent::ReadyToSwitchToRelay { id }));
+                    Ok(warning) => {
+                        let _ = sender.send(SftpEvent::Direct(DirectEvent::ReadyToSwitchToRelay {
+                            id,
+                            warning,
+                        }));
                     }
                     Err(_) => {
                         let _ = sender.send(SftpEvent::Direct(DirectEvent::SwitchToRelayBlocked {
@@ -2076,17 +2219,35 @@ impl SftpDemo {
         let Some(Dialog::DirectUnavailable(d)) = self.dialog.take() else {
             return;
         };
+        self.focus_pane(Side::Remote, window, cx);
+        if d.is_retry_after_attempt && self.direct_jobs.contains_key(&d.job_id) {
+            self.switch_direct_to_relay(d.job_id, cx);
+            return;
+        }
         self.direct_jobs.remove(&d.job_id);
         self.transfers.retain(|r| r.id != d.job_id);
         self.queue_expanded_history.remove(&d.job_id);
         self.sync_install_state();
-        self.focus_pane(Side::Remote, window, cx);
         self.start_paste(d.items, Side::Remote, d.target_dir, d.source_clip, true, cx);
         cx.notify();
     }
 
-    /// 「无法直传」弹窗里用户点了「取消」（或按 Esc / 点遮罩）：绝不发起中转，清掉未开始的探测行。
+    /// 「无法直传」弹窗里用户点了「取消」（或按 Esc / 点遮罩）：绝不发起中转；
+    /// 首次探测未启动过远端操作时清掉探测行，若是失败后重试触发的弹窗则保留队列中的失败记录供用户后续处理。
     pub(super) fn cancel_direct_unavailable(&mut self, job_id: TransferId) {
+        let keep_failed_row = self
+            .direct_jobs
+            .get(&job_id)
+            .is_some_and(|c| c.has_attempted_transfer)
+            || self
+                .transfers
+                .iter()
+                .find(|r| r.id == job_id)
+                .and_then(|r| r.direct.as_ref())
+                .is_some_and(|m| m.remote_started || m.temp_dir_prepared);
+        if keep_failed_row {
+            return;
+        }
         self.direct_jobs.remove(&job_id);
         self.transfers.retain(|r| r.id != job_id);
         self.queue_expanded_history.remove(&job_id);

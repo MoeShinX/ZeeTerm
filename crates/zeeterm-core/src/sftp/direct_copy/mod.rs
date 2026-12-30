@@ -42,10 +42,11 @@ pub use command::{
     DEFAULT_RSYNC_IO_TIMEOUT_SECS,
 };
 pub use conflict::{
-    ensure_direct_not_into_self, nested_type_conflicts_reason, suggest_free_top_name,
-    type_conflict_reason, validate_renamed_top_name, verified_count_and_size_summary,
-    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
-    DirectTopConflict, DirectTopConflictDecision, NulScanStreamParser,
+    ensure_direct_not_into_self, format_human_bytes, nested_type_conflicts_reason,
+    suggest_free_top_name, type_conflict_reason, validate_renamed_top_name,
+    verified_count_and_size_summary, DirectDirConflictChoice, DirectFileConflictChoice,
+    DirectScanProgress, DirectScanStage, DirectTopConflict, DirectTopConflictDecision,
+    NulScanStreamParser,
 };
 pub use journal::{DirectCopyJournal, JournalRecord, STALE_TEMP_MAX_AGE_SECS};
 pub use ledger::{
@@ -100,16 +101,19 @@ pub trait DirectHost: Send + Sync {
     ) -> BoxFuture<'a, Result<ExecCapture, ZeetermError>>;
 
     /// 边跑边回调输出块的 `sh -s` 流式执行（内存中只留最后 `tail_bytes` 字节）。
+    /// - `idle_timeout = Some(d)`：按「多久没有新输出」判超时；
+    /// - `idle_timeout = None`：不设总时限。
     fn exec_script_streaming<'a>(
         &'a self,
         script: &'a str,
-        wait: Duration,
+        idle_timeout: Option<Duration>,
         tail_bytes: usize,
         cancel: &'a AtomicBool,
         on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
     ) -> BoxFuture<'a, Result<ExecStreamCapture, ZeetermError>> {
         Box::pin(async move {
-            let cap = self.exec_script(script, wait, cancel).await?;
+            let fallback_wait = idle_timeout.unwrap_or(Duration::from_secs(3600));
+            let cap = self.exec_script(script, fallback_wait, cancel).await?;
             if !cap.stdout.is_empty() {
                 on_chunk(ExecStreamKind::Stdout, cap.stdout.as_bytes());
             }
@@ -165,14 +169,21 @@ impl DirectHost for Connection {
     fn exec_script_streaming<'a>(
         &'a self,
         script: &'a str,
-        wait: Duration,
+        idle_timeout: Option<Duration>,
         tail_bytes: usize,
         cancel: &'a AtomicBool,
         on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
     ) -> BoxFuture<'a, Result<ExecStreamCapture, ZeetermError>> {
         Box::pin(async move {
-            Connection::exec_script_streaming(self, script, wait, tail_bytes, cancel, on_chunk)
-                .await
+            Connection::exec_script_streaming(
+                self,
+                script,
+                idle_timeout,
+                tail_bytes,
+                cancel,
+                on_chunk,
+            )
+            .await
         })
     }
 }

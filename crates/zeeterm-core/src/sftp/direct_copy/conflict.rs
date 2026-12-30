@@ -368,12 +368,34 @@ fn build_entry_from_six(fields: &[Vec<u8>]) -> Result<RemoteTreeEntry, Reason> {
     })
 }
 
-/// 生成收尾核对完成摘要（P3 第 8 条：只写核对过数量和大小，**绝不写「内容已校验」**）。
+/// 与 SFTP 列表/属性一致的人类可读字节数写法（H13.6：不到 1 KB 写 `B`，其余一位小数、100 以上取整，例如 `48_234_496` -> `46.0 MB`）。
+pub fn format_human_bytes(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let mut value = size as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if value >= 100.0 {
+        format!("{} {unit}", value.round() as u64)
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+/// 生成收尾核对完成摘要（P3 第 8 条 & H13.6：只写核对过数量和人类可读总大小，**绝不写「内容已校验」**）。
 pub fn verified_count_and_size_summary(files: u64, bytes: u64) -> Reason {
+    let size = format_human_bytes(bytes);
     Reason::new(
         rk::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
-        format!("已核对文件数量（{files}）与总大小（{bytes} 字节）"),
+        format!("已核对文件数量（{files}）与总大小（{size}）"),
     )
     .with("files", files)
-    .with("bytes", bytes)
+    .with("size", size)
 }

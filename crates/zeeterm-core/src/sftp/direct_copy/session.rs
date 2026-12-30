@@ -3,7 +3,7 @@
 //! - P3：顶层同名冲突（文件 3 种 / 目录 4 种选择）、类型冲突拦截、新目录 `mkdir` 与新/改名文件 `ln` 独占无覆盖落盘、防复制进自身、万级文件流式扫描与收尾数量/大小核对。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,11 +28,12 @@ use crate::sftp::direct_copy::ops::{
     chmod_top_dirs_batch, exclusive_link_staged_files_batch, exclusive_mkdir_top_dirs_batch,
     replace_verified_staged_file, resolve_remote_realpath_and_boot_id,
     resolve_remote_realpaths_and_boot_id_batch, scan_remote_entries_streaming,
-    ExclusiveLinkRequest, ExclusiveMkdirRequest,
+    step_timeout_or_disconnected, ExclusiveLinkRequest, ExclusiveMkdirRequest,
+    DEFAULT_SCAN_IDLE_TIMEOUT,
 };
 use crate::sftp::direct_copy::probe::{
-    resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome, DirectRoute,
-    DirectRouteCache, DIRECT_PROBE_BUDGET,
+    resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome,
+    DirectProbeReport, DirectRoute, DirectRouteCache, DIRECT_PROBE_BUDGET,
 };
 use crate::sftp::direct_copy::progress::{
     classify_rsync_exit, ProgressFrame, ProgressStreamEvent, ProgressStreamParser,
@@ -397,7 +398,12 @@ pub(crate) async fn ensure_no_symlink_dirs_on_target(
             return Err(SessionStepError::Cancelled);
         }
         if cap.timed_out {
-            return Err(SessionStepError::Disconnected);
+            return Err(step_timeout_or_disconnected(
+                target_host,
+                target_label,
+                "检查目标目录符号链接",
+                "checking target directories for symbolic links",
+            ));
         }
         for line in cap.stdout.lines() {
             if let Some(bad_path) = line.strip_prefix("SYMLINK=") {
@@ -743,12 +749,14 @@ pub struct DirectCopySession {
     locked_paths: HashSet<String>,
     journal: Option<Arc<DirectCopyJournal>>,
     term_grace: Duration,
+    scan_idle_timeout: Duration,
 
     state: DirectJobState,
     /// P2「取消」第 4 条：粘性取消标记——断线、重连、状态变化绝不清掉它；只有用户之后显式点「重试」才清除。
     cancel_requested: bool,
     channel_cancel: Arc<AtomicBool>,
     route: Option<DirectRoute>,
+    last_unavailable_report: Option<DirectProbeReport>,
     runner_pid: Option<u32>,
     remote_started: bool,
     ever_remote_started: bool,
@@ -775,6 +783,7 @@ pub struct DirectCopySession {
     ledger: CompletionLedger,
 
     /// H2 / H3：当前轮次开始写之前的目标文件快照与源快照，以及 `--out-format` 实际碰过的目标相对路径。
+    attempt_source_label: String,
     attempt_target_label: String,
     attempt_scan_tops: Vec<String>,
     attempt_ordered_dst_files: Vec<String>,
@@ -790,6 +799,7 @@ pub struct DirectCopySession {
     done_bytes: u64,
     skipped_bytes: u64,
     percent: Option<u8>,
+    max_reported_percent: AtomicU8,
     speed_bps: Option<u64>,
     eta_secs: Option<u64>,
     landed_target: Option<String>,
@@ -817,10 +827,12 @@ impl DirectCopySession {
             locked_paths: HashSet::new(),
             journal,
             term_grace: DEFAULT_TERM_GRACE,
+            scan_idle_timeout: DEFAULT_SCAN_IDLE_TIMEOUT,
             state: DirectJobState::Queued,
             cancel_requested: false,
             channel_cancel: Arc::new(AtomicBool::new(false)),
             route: None,
+            last_unavailable_report: None,
             runner_pid: None,
             remote_started: false,
             ever_remote_started: false,
@@ -837,6 +849,7 @@ impl DirectCopySession {
             prompted_target_snapshots: HashMap::new(),
             verify_unchanged_before_overwrite: HashMap::new(),
             ledger: CompletionLedger::new(),
+            attempt_source_label: String::new(),
             attempt_target_label: String::new(),
             attempt_scan_tops: Vec::new(),
             attempt_ordered_dst_files: Vec::new(),
@@ -851,6 +864,7 @@ impl DirectCopySession {
             done_bytes: 0,
             skipped_bytes: 0,
             percent: None,
+            max_reported_percent: AtomicU8::new(0),
             speed_bps: None,
             eta_secs: None,
             landed_target: None,
@@ -862,6 +876,16 @@ impl DirectCopySession {
     /// 调整 `TERM -> KILL` 宽限时间（生产默认 5 秒；单测可设几十毫秒加速）。
     pub fn set_term_grace(&mut self, grace: Duration) {
         self.term_grace = grace;
+    }
+
+    /// 调整目录树流式扫描的「无新输出」空闲超时时长（生产默认 120 秒；单测可缩短验证）。
+    pub fn set_scan_idle_timeout(&mut self, idle_timeout: Duration) {
+        self.scan_idle_timeout = idle_timeout;
+    }
+
+    /// 取出最近一次因检测未通过而停下的完整双向诊断报告（H13.3：供重试检测失败时和首次一样弹窗列出两个方向原因）。
+    pub fn take_last_unavailable_report(&mut self) -> Option<DirectProbeReport> {
+        self.last_unavailable_report.take()
     }
 
     /// 记录用户对某个顶层同名条目的决定（文件 3 种 / 目录 4 种选择）。
@@ -1172,7 +1196,11 @@ impl DirectCopySession {
             self.state = DirectJobState::StatusUnknown;
         } else {
             let bad_host = if self.last_unconfirmed_is_source {
-                "source".to_owned()
+                if self.attempt_source_label.is_empty() {
+                    "source".to_owned()
+                } else {
+                    self.attempt_source_label.clone()
+                }
             } else if self.attempt_target_label.is_empty() {
                 "target".to_owned()
             } else {
@@ -1197,6 +1225,32 @@ impl DirectCopySession {
         source_spec: &DirectEndpointSpec,
         target_host: &dyn DirectHost,
         target_spec: &DirectEndpointSpec,
+        on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
+    ) -> DirectJobState {
+        self.handle_reconnected_with_callbacks(
+            cache,
+            source_host,
+            source_spec,
+            target_host,
+            target_spec,
+            None,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    /// 带状态变更与扫描进度回调的重连恢复流程（H16：进入传输前与核对前同步完整快照给界面）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_reconnected_with_callbacks(
+        &mut self,
+        cache: &DirectRouteCache,
+        source_host: &dyn DirectHost,
+        source_spec: &DirectEndpointSpec,
+        target_host: &dyn DirectHost,
+        target_spec: &DirectEndpointSpec,
+        on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
+        on_state_change: Option<&(dyn Fn(DirectJobSnapshot) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> DirectJobState {
         if !matches!(self.state, DirectJobState::StatusUnknown) {
@@ -1245,7 +1299,8 @@ impl DirectCopySession {
             target_host,
             target_spec,
             is_resume,
-            None,
+            on_scan_progress,
+            on_state_change,
             on_progress,
         )
         .await
@@ -1259,6 +1314,32 @@ impl DirectCopySession {
         source_spec: &DirectEndpointSpec,
         target_host: &dyn DirectHost,
         target_spec: &DirectEndpointSpec,
+        on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
+    ) -> Result<DirectJobState, Reason> {
+        self.retry_with_callbacks(
+            cache,
+            source_host,
+            source_spec,
+            target_host,
+            target_spec,
+            None,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    /// 带状态变更与扫描进度回调的重试入口（H16 & H13.3）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retry_with_callbacks(
+        &mut self,
+        cache: &DirectRouteCache,
+        source_host: &dyn DirectHost,
+        source_spec: &DirectEndpointSpec,
+        target_host: &dyn DirectHost,
+        target_spec: &DirectEndpointSpec,
+        on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
+        on_state_change: Option<&(dyn Fn(DirectJobSnapshot) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> Result<DirectJobState, Reason> {
         if !self.state.can_retry() && !self.process_stop_unconfirmed {
@@ -1308,7 +1389,8 @@ impl DirectCopySession {
                 target_host,
                 target_spec,
                 is_resume,
-                None,
+                on_scan_progress,
+                on_state_change,
                 on_progress,
             )
             .await)
@@ -1348,6 +1430,32 @@ impl DirectCopySession {
         on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> DirectJobState {
+        self.run_with_callbacks(
+            cache,
+            source_host,
+            source_spec,
+            target_host,
+            target_spec,
+            on_scan_progress,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    /// 带状态变更与扫描进度回调的完整执行入口（H16：扫描完开传前、以及进入核对时均同步快照给界面）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_callbacks(
+        &mut self,
+        cache: &DirectRouteCache,
+        source_host: &dyn DirectHost,
+        source_spec: &DirectEndpointSpec,
+        target_host: &dyn DirectHost,
+        target_spec: &DirectEndpointSpec,
+        on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
+        on_state_change: Option<&(dyn Fn(DirectJobSnapshot) + Send + Sync)>,
+        on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
+    ) -> DirectJobState {
         if self.channel_cancel.load(Ordering::SeqCst) {
             self.channel_cancel = Arc::new(AtomicBool::new(false));
         }
@@ -1359,6 +1467,7 @@ impl DirectCopySession {
             target_spec,
             false,
             on_scan_progress,
+            on_state_change,
             on_progress,
         )
         .await
@@ -1575,8 +1684,12 @@ impl DirectCopySession {
         target_spec: &DirectEndpointSpec,
         is_resume: bool,
         on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
+        on_state_change: Option<&(dyn Fn(DirectJobSnapshot) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> DirectJobState {
+        self.last_unavailable_report = None;
+        self.attempt_source_label = source_spec.label.clone();
+        self.attempt_target_label = target_spec.label.clone();
         if self.cancel_requested {
             return self.cancel(source_host, target_host).await;
         }
@@ -1650,6 +1763,7 @@ impl DirectCopySession {
                     .or_else(|| rep.pull_attempts.first())
                     .map(|a| a.reason.clone())
                     .unwrap_or_else(|| Reason::new(rk::DIRECT_PROBE_TIMEOUT, "直传检测未通过"));
+                self.last_unavailable_report = Some(rep);
                 self.release_locks_after_confirmed_stop();
                 self.state = DirectJobState::NeedsAttention(reason);
                 return self.state.clone();
@@ -1659,12 +1773,17 @@ impl DirectCopySession {
 
         // 2. 流式扫描源目录树（万级文件不截断、带进度回调、可随时取消）
         self.state = DirectJobState::Preparing;
+        if let Some(cb) = on_state_change {
+            cb(self.snapshot());
+        }
+        let scan_idle = self.scan_idle_timeout;
         let src_entries = match scan_remote_entries_streaming(
             source_host,
             &source_spec.label,
             &self.input.source_root,
             &self.input.top_entries,
             DirectScanStage::PreparingSource,
+            scan_idle,
             cancel_flag.as_ref(),
             on_scan_progress,
         )
@@ -1794,6 +1913,7 @@ impl DirectCopySession {
             &self.input.target_root,
             &target_scan_tops,
             DirectScanStage::PreparingTarget,
+            scan_idle,
             cancel_flag.as_ref(),
             on_scan_progress,
         )
@@ -2544,6 +2664,18 @@ impl DirectCopySession {
         self.state = DirectJobState::Transferring;
         self.remote_started = true;
         self.ever_remote_started = true;
+        let payable_total = self.total_bytes.saturating_sub(self.skipped_bytes);
+        let init_pct = if self.done_bytes == 0 || payable_total == 0 {
+            0u8
+        } else {
+            ((self.done_bytes.min(payable_total) as u128 * 100) / (payable_total as u128)).min(100)
+                as u8
+        };
+        self.max_reported_percent.store(init_pct, Ordering::SeqCst);
+        self.percent = (self.done_bytes > 0 && payable_total > 0).then_some(init_pct);
+        if let Some(cb) = on_state_change {
+            cb(self.snapshot());
+        }
         let mut cumulative_done = self.done_bytes;
 
         let mut final_scan_tops = target_scan_tops.clone();
@@ -2592,6 +2724,7 @@ impl DirectCopySession {
                 &self.input.target_root,
                 &target_scan_tops,
                 DirectScanStage::PreparingTarget,
+                scan_idle,
                 cancel_flag.as_ref(),
                 None,
             )
@@ -2893,6 +3026,7 @@ impl DirectCopySession {
                     &self.input.target_root,
                     &final_scan_tops,
                     DirectScanStage::PreparingTarget,
+                    scan_idle,
                     cancel_flag.as_ref(),
                     None,
                 )
@@ -3038,6 +3172,15 @@ impl DirectCopySession {
                 {
                     return self.handle_step_error(err, source_host, target_host).await;
                 }
+                let sub_bytes: u64 = sub_items
+                    .iter()
+                    .filter(|i| !i.is_dir)
+                    .filter_map(|i| {
+                        let full_dst_rel = format!("{dst_name}/{}", i.rel_path);
+                        source_stamps_by_dst.get(&full_dst_rel).map(|s| s.size)
+                    })
+                    .sum();
+                cumulative_done = cumulative_done.saturating_add(sub_bytes);
             }
         }
 
@@ -3107,6 +3250,7 @@ impl DirectCopySession {
                             &self.input.target_root,
                             std::slice::from_ref(dst_name),
                             DirectScanStage::VerifyingTarget,
+                            scan_idle,
                             cancel_flag.as_ref(),
                             None,
                         )
@@ -3160,8 +3304,14 @@ impl DirectCopySession {
             }
         }
 
-        // 7. 收尾核对（P3 第 8、9 条 & H3：流式核对文件数和总字节数，且要求重传的文件目标必须变过；源中途有变化如实说明，绝不写「内容已校验」）
+        // 7. 收尾核对（P3 第 8、9 条 & H3 & H16：进入核对时先同步一次快照给界面，再流式核对文件数和总字节数）
         self.state = DirectJobState::Verifying;
+        self.done_bytes = self.total_bytes.saturating_sub(self.skipped_bytes);
+        self.speed_bps = None;
+        self.eta_secs = None;
+        if let Some(cb) = on_state_change {
+            cb(self.snapshot());
+        }
 
         let verify_result = self
             .verify_and_update_ledger(
@@ -3246,7 +3396,12 @@ impl DirectCopySession {
             return Err(SessionStepError::Cancelled);
         }
         if cap.timed_out {
-            return Err(SessionStepError::Disconnected);
+            return Err(step_timeout_or_disconnected(
+                target_host,
+                target_label,
+                "创建目标端临时目录",
+                "creating the temporary directory on the target",
+            ));
         }
         if cap.exit_code == Some(3) {
             return Err(SessionStepError::Failed(
@@ -3299,6 +3454,7 @@ impl DirectCopySession {
             &self.input.target_root,
             scan_tops,
             DirectScanStage::PreparingTarget,
+            self.scan_idle_timeout,
             &never_cancel,
             None,
         )
@@ -3489,10 +3645,33 @@ impl DirectCopySession {
             }
         };
 
+        let payable_total = self.total_bytes.saturating_sub(self.skipped_bytes);
+        let max_pct_ref = &self.max_reported_percent;
+        let normalize_job_frame = |mut frame: ProgressFrame| -> ProgressFrame {
+            frame.transferred_bytes = base_done_bytes.saturating_add(frame.transferred_bytes);
+            if frame.total_known {
+                let raw_pct = if payable_total == 0 {
+                    100u8
+                } else {
+                    let capped = frame.transferred_bytes.min(payable_total);
+                    ((capped as u128 * 100) / (payable_total as u128)).min(100) as u8
+                };
+                let prev = max_pct_ref.load(Ordering::SeqCst);
+                let mono = raw_pct.max(prev);
+                max_pct_ref.store(mono, Ordering::SeqCst);
+                frame.percent = Some(mono);
+            } else {
+                frame.percent = None;
+            }
+            frame
+        };
+
+        // H13.4 & H16：不设 24 小时总时限（`idle_timeout = None`，卡死由 rsync 自身的 `--timeout` 负责），
+        // 百分比按整个任务算且单调不倒退，总量未算完（`ir-chk`）时不显示百分比。
         let stream_res = runner
             .exec_script_streaming(
                 &run_script,
-                Duration::from_secs(24 * 3600),
+                None,
                 DIRECT_STREAM_TAIL_BYTES,
                 cancel_flag.as_ref(),
                 &|kind, bytes| {
@@ -3509,9 +3688,8 @@ impl DirectCopySession {
                                 ProgressStreamEvent::TouchedPath(rel) => {
                                     record_stream_touch(rel);
                                 }
-                                ProgressStreamEvent::Progress(mut frame) => {
-                                    frame.transferred_bytes =
-                                        base_done_bytes.saturating_add(frame.transferred_bytes);
+                                ProgressStreamEvent::Progress(raw_frame) => {
+                                    let frame = normalize_job_frame(raw_frame);
                                     *latest_frame.lock().unwrap_or_else(|p| p.into_inner()) =
                                         Some(frame.clone());
                                     on_progress(frame);
@@ -3531,9 +3709,8 @@ impl DirectCopySession {
                 ProgressStreamEvent::TouchedPath(rel) => {
                     record_stream_touch(rel);
                 }
-                ProgressStreamEvent::Progress(mut frame) => {
-                    frame.transferred_bytes =
-                        base_done_bytes.saturating_add(frame.transferred_bytes);
+                ProgressStreamEvent::Progress(raw_frame) => {
+                    let frame = normalize_job_frame(raw_frame);
                     *latest_frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
                 }
             }
@@ -3622,6 +3799,7 @@ impl DirectCopySession {
             &self.input.target_root,
             &self.attempt_scan_tops,
             DirectScanStage::VerifyingTarget,
+            self.scan_idle_timeout,
             &never_cancel,
             None,
         )
@@ -3673,12 +3851,14 @@ impl DirectCopySession {
         cancel: &AtomicBool,
         on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
     ) -> Result<(), SessionStepError> {
+        let scan_idle = self.scan_idle_timeout;
         let dst_entries = scan_remote_entries_streaming(
             target_host,
             target_label,
             &self.input.target_root,
             target_scan_tops,
             DirectScanStage::VerifyingTarget,
+            scan_idle,
             cancel,
             on_scan_progress,
         )
@@ -3689,6 +3869,7 @@ impl DirectCopySession {
             &self.input.source_root,
             &self.input.top_entries,
             DirectScanStage::VerifyingSource,
+            scan_idle,
             cancel,
             on_scan_progress,
         )
@@ -3827,7 +4008,11 @@ impl DirectCopySession {
                         self.state = DirectJobState::StatusUnknown;
                     } else {
                         let bad_host = if self.last_unconfirmed_is_source {
-                            "source".to_owned()
+                            if self.attempt_source_label.is_empty() {
+                                "source".to_owned()
+                            } else {
+                                self.attempt_source_label.clone()
+                            }
                         } else if self.attempt_target_label.is_empty() {
                             "target".to_owned()
                         } else {
@@ -3888,6 +4073,14 @@ async fn query_runner_home(
         })?;
     if cap.cancelled || cancel.load(Ordering::SeqCst) {
         return Err(SessionStepError::Cancelled);
+    }
+    if cap.timed_out {
+        return Err(step_timeout_or_disconnected(
+            runner,
+            runner_label,
+            "读取登录目录",
+            "querying the login directory",
+        ));
     }
     let home = cap
         .stdout
@@ -4011,6 +4204,12 @@ mod tests {
         rsync_behavior: Mutex<RsyncBehavior>,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
         race_mkdir_target: Mutex<Option<String>>,
+        /// 模拟指定 `# zt-op: <name>` 命令在线超时（`timed_out = true` 而连接不断）。
+        timeout_op_marker: Mutex<Option<String>>,
+        /// 模拟 `remove-temp-dir` 删除失败（H13.2）。
+        fail_remove_temp_dir: AtomicBool,
+        /// 记录最近一次 `run-rsync` 传给 `exec_script_streaming` 的 `idle_timeout`（H13.4：必须是 `None`）。
+        last_rsync_idle_timeout: Mutex<Option<Option<Duration>>>,
         pub exec_calls: std::sync::atomic::AtomicUsize,
         pub rsync_invocations: Mutex<Vec<String>>,
         pub last_files_from: Mutex<Vec<String>>,
@@ -4037,6 +4236,9 @@ mod tests {
                 peer: Mutex::new(None),
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 race_mkdir_target: Mutex::new(None),
+                timeout_op_marker: Mutex::new(None),
+                fail_remove_temp_dir: AtomicBool::new(false),
+                last_rsync_idle_timeout: Mutex::new(None),
                 exec_calls: std::sync::atomic::AtomicUsize::new(0),
                 rsync_invocations: Mutex::new(Vec::new()),
                 last_files_from: Mutex::new(Vec::new()),
@@ -4217,6 +4419,20 @@ mod tests {
                         cancelled: true,
                         duration_ms: 0,
                     });
+                }
+                if let Some(marker) = self.timeout_op_marker.lock().unwrap().clone() {
+                    if script.starts_with(&marker) {
+                        return Ok(ExecCapture {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            stdout_truncated_bytes: 0,
+                            stderr_truncated_bytes: 0,
+                            exit_code: None,
+                            timed_out: true,
+                            cancelled: false,
+                            duration_ms: 10,
+                        });
+                    }
                 }
 
                 if script.starts_with("# zt-op: host-prereq\n") {
@@ -4507,6 +4723,13 @@ mod tests {
                 }
 
                 if script.starts_with("# zt-op: remove-temp-dir\n") {
+                    if self.fail_remove_temp_dir.load(Ordering::SeqCst) {
+                        return Ok(ExecCapture {
+                            exit_code: Some(3),
+                            stderr: "Permission denied".to_owned(),
+                            ..ok_cap("")
+                        });
+                    }
                     let d = remote_path::normalize(&extract_quoted_var(script, "d=").unwrap());
                     if self
                         .node(&d)
@@ -4565,7 +4788,7 @@ mod tests {
         fn exec_script_streaming<'a>(
             &'a self,
             script: &'a str,
-            _wait: Duration,
+            idle_timeout: Option<Duration>,
             _tail_bytes: usize,
             cancel: &'a AtomicBool,
             on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
@@ -4589,6 +4812,20 @@ mod tests {
                         cancelled: true,
                         duration_ms: 0,
                     });
+                }
+                if let Some(marker) = self.timeout_op_marker.lock().unwrap().clone() {
+                    if script.starts_with(&marker) {
+                        return Ok(ExecStreamCapture {
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                            stdout_total_bytes: 0,
+                            stderr_total_bytes: 0,
+                            exit_code: None,
+                            timed_out: true,
+                            cancelled: false,
+                            duration_ms: 10,
+                        });
+                    }
                 }
 
                 if script.starts_with("# zt-op: scan-tree\n") {
@@ -4678,6 +4915,7 @@ mod tests {
                 }
 
                 assert!(script.starts_with("# zt-op: run-rsync\n"));
+                *self.last_rsync_idle_timeout.lock().unwrap() = Some(idle_timeout);
                 let tag = extract_quoted_var(script, "ZT_TASK=").unwrap();
                 let raw_list = decode_files_from_write_script(script)
                     .expect("decode printf '%b' files-from script");
@@ -5916,7 +6154,7 @@ mod tests {
             assert_eq!(snap.done_files, 10_500);
             assert_eq!(snap.done_bytes, 105_000);
             let summary = snap.verified_summary.expect("verified summary");
-            assert!(summary.zh().contains("10500") && summary.zh().contains("105000"));
+            assert!(summary.zh().contains("10500") && summary.zh().contains("103 KB"));
             assert!(!summary.zh().contains("内容已校验"));
         }
     }
@@ -7087,6 +7325,289 @@ mod tests {
                 elapsed < Duration::from_secs(3),
                 "10000 个顶层文件准备与执行不应卡顿，实际耗时 {elapsed:?}"
             );
+        }
+    }
+
+    /// H16：分几趟传时，百分比要按整个任务算。
+    #[tokio::test]
+    async fn review_h16_percent_covers_the_whole_job() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/d1/1.txt", b"1111", 0o644, 10, 10);
+        a.put_file("/srv/src/d2/2.txt", b"2222", 0o644, 10, 10);
+        b.put_dir("/data/dst/d1", 0o755, "ops:ops", 5);
+        b.put_dir("/data/dst/d2", 0o755, "ops:ops", 5);
+        let mut s = review_session("zt_h16", &["d1", "d2"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "d1",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+        );
+        s.set_top_decision(
+            "d2",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeSkipExisting),
+        );
+        let frames: Mutex<Vec<(u64, Option<u8>)>> = Mutex::new(Vec::new());
+        let state_events: Mutex<Vec<(DirectJobState, u64, bool)>> = Mutex::new(Vec::new());
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let st = s
+            .run_with_callbacks(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                None,
+                Some(&|snap| {
+                    state_events.lock().unwrap().push((
+                        snap.state,
+                        snap.total_bytes,
+                        snap.route.is_some(),
+                    ));
+                }),
+                &|f| {
+                    frames
+                        .lock()
+                        .unwrap()
+                        .push((f.transferred_bytes, f.percent));
+                },
+            )
+            .await;
+        assert_eq!(st, DirectJobState::Done);
+        assert_eq!(*frames.lock().unwrap(), [(4, Some(50)), (8, Some(100))]);
+
+        let events = state_events.lock().unwrap();
+        assert!(
+            events.contains(&(DirectJobState::Transferring, 8, true)),
+            "开传前必须先把总大小与方向发给界面: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(st, total, has_route)| *st == DirectJobState::Verifying
+                    && *total == 8
+                    && *has_route),
+            "进入核对时必须先把 Verifying 状态发给界面: {events:?}"
+        );
+    }
+
+    /// H12.1 & H12.2：连接仍在线时，扫描超时与普通命令超时必须报失败并写明哪一步超时（绝不转「状态未知」）；
+    /// 传输失败后在线停不掉进程也必须进「需要处理 · 进程状态未确认」而非「状态未知」。
+    #[tokio::test]
+    async fn h12_1_and_h12_2_connected_timeouts_and_unstopped_procs_never_enter_status_unknown() {
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+
+        // 1. 扫描阶段超时（两边连接仍在线）-> NeedsAttention(DIRECT_STEP_TIMEOUT)，写明扫描步骤，绝不是 StatusUnknown
+        {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/f.txt", b"hello", 0o644, 10, 10);
+            *a.timeout_op_marker.lock().unwrap() = Some("# zt-op: scan-tree\n".to_owned());
+            let mut s = review_session(
+                "zt_h12_scan_to",
+                &["f.txt"],
+                RsyncPreserveOptions::default(),
+            );
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert_ne!(st, DirectJobState::StatusUnknown);
+            match st {
+                DirectJobState::NeedsAttention(r) => {
+                    assert_eq!(r.key(), rk::DIRECT_STEP_TIMEOUT);
+                    assert!(
+                        r.zh().contains("srv-a") && r.zh().contains("扫描文件列表"),
+                        "应写明哪台主机、哪一步超时: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!("expected NeedsAttention(DIRECT_STEP_TIMEOUT), got {other:?}"),
+            }
+        }
+
+        // 2. 普通命令超时（例如创建目标端临时目录超时，连接仍在线）-> NeedsAttention(DIRECT_STEP_TIMEOUT)，写明创建临时目录
+        {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/f.txt", b"hello", 0o644, 10, 10);
+            *b.timeout_op_marker.lock().unwrap() = Some("# zt-op: prepare-temp-dir\n".to_owned());
+            let mut s =
+                review_session("zt_h12_cmd_to", &["f.txt"], RsyncPreserveOptions::default());
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert_ne!(st, DirectJobState::StatusUnknown);
+            match st {
+                DirectJobState::NeedsAttention(r) => {
+                    assert_eq!(r.key(), rk::DIRECT_STEP_TIMEOUT);
+                    assert!(
+                        r.zh().contains("srv-b") && r.zh().contains("创建目标端临时目录"),
+                        "应写明哪一步超时: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!("expected NeedsAttention(DIRECT_STEP_TIMEOUT), got {other:?}"),
+            }
+        }
+
+        // 3. H12.2：传输失败后停不掉进程，但两边连接仍在线 -> NeedsAttention(DIRECT_PROCESS_STOP_UNCONFIRMED)，写明真实主机名，绝不是 StatusUnknown
+        {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/1.txt", b"111", 0o644, 10, 10);
+            a.put_file("/srv/src/dir/2.txt", b"222", 0o644, 10, 10);
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+                exit_code: 23,
+                stderr: "read error".to_owned(),
+            };
+            a.refuse_stop_task.store(true, Ordering::SeqCst);
+            let mut s = review_session("zt_h12_unconf", &["dir"], RsyncPreserveOptions::default());
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert_ne!(st, DirectJobState::StatusUnknown);
+            assert!(s.process_stop_unconfirmed());
+            match st {
+                DirectJobState::NeedsAttention(r) => {
+                    assert_eq!(r.key(), rk::DIRECT_PROCESS_STOP_UNCONFIRMED);
+                    assert!(
+                        r.zh().contains("srv-a"),
+                        "应指明未确认停进程的主机名: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!("expected DIRECT_PROCESS_STOP_UNCONFIRMED, got {other:?}"),
+            }
+        }
+    }
+
+    /// H13.1、H13.2、H13.4、H13.6：
+    /// - H13.1：建好临时目录、尚未开始 rsync 时失败或取消，临时目录立即清理；若当时未清掉，移除记录时也会清；
+    /// - H13.2：移除记录时，仅源端断开但目标端在线能正常清掉目标临时目录且不误报「目标服务器未连接」；删除失败时明确返回 `DIRECT_TEMP_CLEANUP_FAILED` 提示；
+    /// - H13.4：`run-rsync` 流式通道不设 24 小时总时限（`idle_timeout == None`）；
+    /// - H13.6：`48_234_496` 字节的完成核对摘要格式化为 `"46.0 MB"`。
+    #[tokio::test]
+    async fn h13_1_h13_2_h13_4_h13_6_temp_cleanup_remove_messages_no_24h_cap_and_human_bytes() {
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+
+        // H13.6：48_234_496 字节 -> 46.0 MB
+        let sum = verified_count_and_size_summary(1, 48_234_496);
+        assert!(
+            sum.zh().contains("46.0 MB") && !sum.zh().contains("48234496"),
+            "完成核对摘要应使用人类可读大小: {}",
+            sum.zh()
+        );
+
+        // H13.4：正常完成一次传输后，`last_rsync_idle_timeout` 必须是 `Some(None)`（无 24 小时硬上限）
+        {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/ok.bin", b"data", 0o644, 10, 10);
+            let mut s = review_session("zt_h13_4", &["ok.bin"], RsyncPreserveOptions::default());
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert_eq!(st, DirectJobState::Done);
+            assert_eq!(
+                *a.last_rsync_idle_timeout.lock().unwrap(),
+                Some(None),
+                "rsync 流式执行不能再传 24 小时总时限"
+            );
+        }
+
+        // H13.1a：建好临时目录后、尚未启动 rsync 前失败（例如 exclusive-mkdir 撞上抢先目录 TAKEN）-> 临时目录必须被清掉！
+        {
+            let (a, b) = review_pair();
+            a.put_dir("/srv/src/newdir", 0o755, "ops:ops", 10);
+            a.put_file("/srv/src/newdir/a.txt", b"a", 0o644, 10, 10);
+            *b.race_mkdir_target.lock().unwrap() = Some("/data/dst/newdir".to_owned());
+            let mut s = review_session("zt_h13_1a", &["newdir"], RsyncPreserveOptions::default());
+            let tmp_path = s.snapshot().temp_dir;
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+            assert!(
+                b.node(&tmp_path).is_none(),
+                "尚未开始 rsync 就失败时，已建好的临时目录必须立即清掉"
+            );
+            assert!(!s.temp_dir_prepared());
+        }
+
+        // H13.1b & H13.2：建好临时目录后尚未开始 rsync，当时目标清理暂未成功（`temp_dir_prepared == true`）：
+        // 1) 移除记录时即使源服务器已断开、只要目标服务器在线，就能清掉目标临时目录，绝不误报「目标未连接」；
+        // 2) 若目标端 `rm -rf` 失败，必须返回 `Some(Reason(DIRECT_TEMP_CLEANUP_FAILED))` 提示用户！
+        {
+            let (a, b) = review_pair();
+            a.put_dir("/srv/src/newdir", 0o755, "ops:ops", 10);
+            a.put_file("/srv/src/newdir/a.txt", b"a", 0o644, 10, 10);
+            *b.race_mkdir_target.lock().unwrap() = Some("/data/dst/newdir".to_owned());
+            b.fail_remove_temp_dir.store(true, Ordering::SeqCst);
+            let mut s = review_session("zt_h13_1b", &["newdir"], RsyncPreserveOptions::default());
+            let tmp_path = s.snapshot().temp_dir;
+            let _ = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert!(
+                b.node(&tmp_path).is_some() && s.temp_dir_prepared(),
+                "清理失败时 temp_dir_prepared 必须保持 true 以便移除时继续清"
+            );
+
+            // 源端已断开，目标端仍拒绝删除 -> 移除时返回 DIRECT_TEMP_CLEANUP_FAILED 提示，绝不误报目标未连接
+            a.disconnect();
+            let warn = s
+                .cleanup_before_remove_or_relay(None, "srv-a", Some(b.as_ref()), "srv-b")
+                .await
+                .expect("进程未启动时应允许移除并提示清理失败")
+                .expect("删除临时目录失败必须给出明确提示");
+            assert_eq!(warn.key(), rk::DIRECT_TEMP_CLEANUP_FAILED);
+            assert!(warn.zh().contains("srv-b"));
+
+            // 目标端恢复可删、源端依然断开 -> 再次清理成功返回 Ok(None) 且目标临时目录彻底删除！
+            s.temp_dir_prepared = true;
+            b.fail_remove_temp_dir.store(false, Ordering::SeqCst);
+            let clean_ok = s
+                .cleanup_before_remove_or_relay(None, "srv-a", Some(b.as_ref()), "srv-b")
+                .await
+                .expect("源端未连、目标在线时清理应成功");
+            assert!(clean_ok.is_none());
+            assert!(b.node(&tmp_path).is_none());
         }
     }
 }

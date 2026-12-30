@@ -307,7 +307,7 @@ impl DirectHost for RealLocalShHost {
     fn exec_script_streaming<'a>(
         &'a self,
         script: &'a str,
-        wait: Duration,
+        idle_timeout: Option<Duration>,
         tail_bytes: usize,
         cancel: &'a AtomicBool,
         on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
@@ -327,66 +327,90 @@ impl DirectHost for RealLocalShHost {
             let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
             let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
 
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(ExecStreamKind, Vec<u8>)>();
+            let tx_out = tx.clone();
             let out_handle = std::thread::spawn(move || {
-                let mut all = Vec::new();
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stdout_pipe.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    all.extend_from_slice(&buf[..n]);
+                    let _ = tx_out.send((ExecStreamKind::Stdout, buf[..n].to_vec()));
                 }
-                all
             });
             let err_handle = std::thread::spawn(move || {
-                let mut all = Vec::new();
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stderr_pipe.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    all.extend_from_slice(&buf[..n]);
+                    let _ = tx.send((ExecStreamKind::Stderr, buf[..n].to_vec()));
                 }
-                all
             });
 
+            let mut last_activity = Instant::now();
+            let mut out_bytes: Vec<u8> = Vec::new();
+            let mut err_bytes: Vec<u8> = Vec::new();
+
             loop {
+                while let Ok((kind, chunk)) = rx.try_recv() {
+                    if !chunk.is_empty() {
+                        last_activity = Instant::now();
+                    }
+                    on_chunk(kind, &chunk);
+                    match kind {
+                        ExecStreamKind::Stdout => out_bytes.extend_from_slice(&chunk),
+                        ExecStreamKind::Stderr => err_bytes.extend_from_slice(&chunk),
+                    }
+                }
+
                 if cancel.load(Ordering::SeqCst) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(ExecStreamCapture {
                         stdout_tail: String::new(),
                         stderr_tail: String::new(),
-                        stdout_total_bytes: 0,
-                        stderr_total_bytes: 0,
+                        stdout_total_bytes: out_bytes.len() as u64,
+                        stderr_total_bytes: err_bytes.len() as u64,
                         exit_code: None,
                         timed_out: false,
                         cancelled: true,
                         duration_ms: started.elapsed().as_millis() as u64,
                     });
                 }
-                if started.elapsed() >= wait {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(ExecStreamCapture {
-                        stdout_tail: String::new(),
-                        stderr_tail: String::new(),
-                        stdout_total_bytes: 0,
-                        stderr_total_bytes: 0,
-                        exit_code: None,
-                        timed_out: true,
-                        cancelled: false,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    });
+                if let Some(idle) = idle_timeout {
+                    if last_activity.elapsed() >= idle {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let tail_of = |b: &[u8]| -> String {
+                            let slice = if b.len() <= tail_bytes {
+                                b
+                            } else {
+                                &b[b.len() - tail_bytes..]
+                            };
+                            String::from_utf8_lossy(slice).into_owned()
+                        };
+                        return Ok(ExecStreamCapture {
+                            stdout_tail: tail_of(&out_bytes),
+                            stderr_tail: tail_of(&err_bytes),
+                            stdout_total_bytes: out_bytes.len() as u64,
+                            stderr_total_bytes: err_bytes.len() as u64,
+                            exit_code: None,
+                            timed_out: true,
+                            cancelled: false,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
                 }
                 if let Some(status) = child.try_wait().ok().flatten() {
-                    let out_bytes = out_handle.join().unwrap_or_default();
-                    let err_bytes = err_handle.join().unwrap_or_default();
-                    if !out_bytes.is_empty() {
-                        on_chunk(ExecStreamKind::Stdout, &out_bytes);
-                    }
-                    if !err_bytes.is_empty() {
-                        on_chunk(ExecStreamKind::Stderr, &err_bytes);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    while let Ok((kind, chunk)) = rx.try_recv() {
+                        on_chunk(kind, &chunk);
+                        match kind {
+                            ExecStreamKind::Stdout => out_bytes.extend_from_slice(&chunk),
+                            ExecStreamKind::Stderr => err_bytes.extend_from_slice(&chunk),
+                        }
                     }
                     let tail_of = |b: &[u8]| -> String {
                         let slice = if b.len() <= tail_bytes {

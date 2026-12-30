@@ -15,15 +15,42 @@ use crate::sftp::direct_copy::{DirectHost, DIRECT_STREAM_TAIL_BYTES};
 use crate::sftp::server_copy::shell_quote;
 use crate::ssh::connection::ExecStreamKind;
 
-/// 流式扫描 `root` 下的 `top_entries`，每扫满 250 条回调一次 `on_scan_progress`（P3 第 9 条）。
+/// 默认的目录树流式扫描「无新输出」空闲超时时长（120 秒，持续有输出时不超时，H12.1）。
+pub(crate) const DEFAULT_SCAN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// H12.1：连接仍在线时的步骤超时一律按失败处理并写明是哪一步超时；仅当连接确实已断开时才按断线转 `StatusUnknown`。
+pub(crate) fn step_timeout_or_disconnected(
+    host: &dyn DirectHost,
+    host_label: &str,
+    step_zh: &str,
+    step_en: &'static str,
+) -> SessionStepError {
+    if host.is_closed() {
+        SessionStepError::Disconnected
+    } else {
+        SessionStepError::Failed(
+            Reason::new(
+                rk::DIRECT_STEP_TIMEOUT,
+                format!("在 {host_label} 上{step_zh}超时无响应"),
+            )
+            .with("host", host_label)
+            .with("step_en", step_en),
+        )
+    }
+}
+
+/// 流式扫描 `root` 下的 `top_entries`，每扫满 250 条回调一次 `on_scan_progress`（P3 第 9 条 & H12.1）。
 ///
-/// 采用 `exec_script_streaming` + [`NulScanStreamParser`] 增量解析，1 万个以上文件也不会截断或重复占内存，且随时可取消。
+/// 采用 `exec_script_streaming`（按「多久没有新输出」判空闲超时）+ [`NulScanStreamParser`] 增量解析，
+/// 1 万个以上文件也不会截断或重复占内存，持续输出超过 120 秒也不会误判超时，且随时可取消。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_remote_entries_streaming(
     host: &dyn DirectHost,
     host_label: &str,
     root: &str,
     top_entries: &[String],
     stage: DirectScanStage,
+    idle_timeout: Duration,
     cancel: &AtomicBool,
     on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
 ) -> Result<Vec<RemoteTreeEntry>, SessionStepError> {
@@ -89,7 +116,7 @@ pub(crate) async fn scan_remote_entries_streaming(
     let cap = host
         .exec_script_streaming(
             &script,
-            Duration::from_secs(120),
+            Some(idle_timeout),
             DIRECT_STREAM_TAIL_BYTES,
             cancel,
             &|kind, bytes| {
@@ -138,7 +165,12 @@ pub(crate) async fn scan_remote_entries_streaming(
         return Err(SessionStepError::Cancelled);
     }
     if cap.timed_out {
-        return Err(SessionStepError::Disconnected);
+        return Err(step_timeout_or_disconnected(
+            host,
+            host_label,
+            "扫描文件列表",
+            "scanning the file list",
+        ));
     }
     if cap.exit_code != Some(0) {
         return Err(SessionStepError::Failed(
@@ -410,7 +442,15 @@ pub(crate) async fn exclusive_mkdir_top_dirs_batch(
         if cap.timed_out {
             return (
                 created_dirs,
-                Some((String::new(), SessionStepError::Disconnected)),
+                Some((
+                    String::new(),
+                    step_timeout_or_disconnected(
+                        target_host,
+                        target_label,
+                        "创建目标目录",
+                        "creating target directories",
+                    ),
+                )),
             );
         }
 
@@ -561,7 +601,12 @@ pub(crate) async fn chmod_top_dirs_batch(
             return Err(SessionStepError::Cancelled);
         }
         if cap.timed_out {
-            return Err(SessionStepError::Disconnected);
+            return Err(step_timeout_or_disconnected(
+                target_host,
+                target_label,
+                "设置新建顶层目录权限",
+                "setting permissions on new top-level directories",
+            ));
         }
         if cap.exit_code != Some(0) {
             return Err(SessionStepError::Failed(
@@ -679,7 +724,15 @@ pub(crate) async fn exclusive_link_staged_files_batch(
         if cap.timed_out {
             return (
                 linked,
-                Some((String::new(), SessionStepError::Disconnected)),
+                Some((
+                    String::new(),
+                    step_timeout_or_disconnected(
+                        target_host,
+                        target_label,
+                        "原子落盘文件",
+                        "landing staged files",
+                    ),
+                )),
             );
         }
 
@@ -913,7 +966,12 @@ pub(crate) async fn replace_verified_staged_file(
         return Err(SessionStepError::Cancelled);
     }
     if cap.timed_out {
-        return Err(SessionStepError::Disconnected);
+        return Err(step_timeout_or_disconnected(
+            target_host,
+            target_label,
+            "原子替换目标副本",
+            "replacing verified staged target file",
+        ));
     }
     if cap.stdout.contains("RESULT=REPLACED") {
         return Ok(());
@@ -1203,6 +1261,7 @@ mod tests {
             root,
             &tops,
             DirectScanStage::PreparingSource,
+            DEFAULT_SCAN_IDLE_TIMEOUT,
             &cancel,
             None,
         )
@@ -1252,6 +1311,7 @@ mod tests {
                         root,
                         &["bad_first".to_owned(), "good_second".to_owned()],
                         DirectScanStage::PreparingSource,
+                        DEFAULT_SCAN_IDLE_TIMEOUT,
                         &cancel,
                         None,
                     )
@@ -1304,6 +1364,7 @@ mod tests {
                 root,
                 &["first_unreadable".to_owned(), "second_ok".to_owned()],
                 DirectScanStage::PreparingSource,
+                DEFAULT_SCAN_IDLE_TIMEOUT,
                 &cancel,
                 None,
             )
@@ -1347,6 +1408,7 @@ mod tests {
                 root,
                 &["ok-dir".to_owned()],
                 DirectScanStage::PreparingSource,
+                DEFAULT_SCAN_IDLE_TIMEOUT,
                 &cancel,
                 None,
             )
@@ -1389,6 +1451,7 @@ mod tests {
                 root,
                 &["ok-dir".to_owned()],
                 DirectScanStage::PreparingSource,
+                DEFAULT_SCAN_IDLE_TIMEOUT,
                 &cancel,
                 None,
             )
@@ -1397,6 +1460,101 @@ mod tests {
                 matches!(res, Err(SessionStepError::Failed(_))),
                 "异常扫描输出 {bad_printf} 必须报扫描失败"
             );
+        }
+    }
+
+    /// H12.1 真跑脚本：持续有输出且总耗时超过 `idle_timeout` 时不算超时；真正卡死无新输出时必须报 `DIRECT_STEP_TIMEOUT` 失败（写明扫描超时），绝不误报断线！
+    #[tokio::test]
+    async fn h12_1_real_sh_streaming_scan_resets_idle_timeout_on_chunks_and_reports_step_timeout() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let root = &tmp.posix_path;
+        let _ = tmp
+            .host()
+            .run_sync(&format!("mkdir -p -- {}/d", shell_quote(root)));
+        let cancel = AtomicBool::new(false);
+
+        // 1. 持续输出（每 ~80ms 输出一条、共 5 条 > 220ms 空闲阈值）：每次新输出重置空闲计时，顺利扫完！
+        {
+            let wrap_dir = tempfile::tempdir().expect("tempdir");
+            let wrap_find = wrap_dir.path().join("find");
+            std::fs::write(
+                &wrap_find,
+                concat!(
+                    "#!/bin/sh\n",
+                    "for i in 1 2 3 4 5; do\n",
+                    "  printf '%b' \"F\\0000./d/f$i.txt\\00003\\000010.0\\000010.0\\0000644\\0000\"\n",
+                    "  sleep 0.08 2>/dev/null || true\n",
+                    "done\n",
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&wrap_find).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&wrap_find, perms).unwrap();
+            }
+            let host = RealLocalShHost::try_new()
+                .unwrap()
+                .with_prepended_bin_dir(wrap_dir.path().to_path_buf());
+            let entries = scan_remote_entries_streaming(
+                &host,
+                "srv-a",
+                root,
+                &["d".to_owned()],
+                DirectScanStage::PreparingSource,
+                Duration::from_millis(250),
+                &cancel,
+                None,
+            )
+            .await
+            .expect("持续有新输出的扫描绝不应被判为超时");
+            assert_eq!(entries.len(), 5);
+        }
+
+        // 2. 静默卡死无新输出超过 idle_timeout：连接未断时必须返回 Failed(DIRECT_STEP_TIMEOUT)，绝不返回 Disconnected！
+        {
+            let wrap_dir = tempfile::tempdir().expect("tempdir");
+            let wrap_find = wrap_dir.path().join("find");
+            std::fs::write(&wrap_find, "#!/bin/sh\nsleep 2\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&wrap_find).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&wrap_find, perms).unwrap();
+            }
+            let host = RealLocalShHost::try_new()
+                .unwrap()
+                .with_prepended_bin_dir(wrap_dir.path().to_path_buf());
+            match scan_remote_entries_streaming(
+                &host,
+                "srv-a",
+                root,
+                &["d".to_owned()],
+                DirectScanStage::PreparingSource,
+                Duration::from_millis(150),
+                &cancel,
+                None,
+            )
+            .await
+            {
+                Err(SessionStepError::Failed(r)) => {
+                    assert_eq!(r.key(), rk::DIRECT_STEP_TIMEOUT);
+                    assert!(
+                        r.zh().contains("srv-a") && r.zh().contains("扫描文件列表"),
+                        "必须写明是哪一步超时: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!(
+                    "在线扫描卡死必须报 DIRECT_STEP_TIMEOUT 失败而非断线: {:?}",
+                    other.is_ok()
+                ),
+            }
         }
     }
 }

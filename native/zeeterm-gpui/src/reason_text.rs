@@ -1155,7 +1155,7 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "Source file changed while the transfer was running: {path}"
         }
         "direct.verify_count_size_summary" => {
-            "Verified file count ({files}) and total size ({bytes} bytes)"
+            "Verified file count ({files}) and total size ({size})"
         }
         "direct.unauthorized_target" => {
             "Refusing to start rsync: target path {path} is outside the user-confirmed destination scope"
@@ -1175,6 +1175,7 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.runner_prep_failed" => {
             "Failed to {step_en} on the runner server (its home directory may be out of disk space or not writable)"
         }
+        "direct.step_timeout" => "Timed out waiting for a response from {host} while {step_en}",
         _ => return None,
     })
 }
@@ -1583,7 +1584,7 @@ mod opencode_v2_tests {
             ),
             (
                 reason_keys::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
-                &[("files", "10500"), ("bytes", "43008000")],
+                &[("files", "10500"), ("size", "46.0 MB")],
             ),
             (
                 reason_keys::DIRECT_UNAUTHORIZED_TARGET,
@@ -1612,6 +1613,10 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_RUNNER_PREP_FAILED,
                 &[("code", "93"), ("step_en", "write the transfer file list")],
+            ),
+            (
+                reason_keys::DIRECT_STEP_TIMEOUT,
+                &[("host", "srv-a"), ("step_en", "scanning the file list")],
             ),
         ];
 

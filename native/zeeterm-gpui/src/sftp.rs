@@ -2561,6 +2561,8 @@ impl SftpDemo {
             this.status = format!("{} · {message}", this.status);
         }
         this._tick = this.spawn_tick(window, cx);
+        let my_weak = cx.entity().downgrade();
+        direct_ui::register_live_sftp_demo(my_weak, cx);
         if let Some(dir) = fixture_dir {
             let rows = fixture::entries(&dir);
             this.set_remote_listing(dir, rows, NavMode::Visit, None);
