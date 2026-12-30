@@ -120,31 +120,46 @@ pub(super) struct ResubmitPlan {
     pub(super) refreshed_peer: Option<super::paste::PeerRef>,
 }
 
-/// 由一个失败的行重建任务。行记着跨主机复制的源端就带上它（`peer` 用同一个登记名）：
-/// - 原数据面弱引用还活着 → 直接用；
-/// - 原数据面失效（源断线重连换了新的）→ 查源视图槽位：源仍开着、已连上且 `server_key` 没变就换新数据面；
-///   `server_key` 变了或源已关/断开则拒绝，绝不退回成 `peer: None`。
+/// 重试跨主机复制前，找出源主机现在该用的数据面，返回它和更新过的 [`PeerRef`]。
+///
+/// 源视图还开着就只认它的槽位：旧数据面的弱引用不能当「还能用」的依据，目标引擎的登记表一直
+/// 强引用着它，源断线以后照样升得上去，拿它重试只会一直报连接已断。
+/// - 源没连上、`server_key` 变了 → 拒绝；
+/// - 源视图已关 → 旧数据面还有人持有就接着用，没有就拒绝。
+///
+/// 任何一种都不退回成 `peer: None`，那会从目标主机上读文件。
+fn resolve_peer(
+    peer: &super::paste::PeerRef,
+) -> Result<(Arc<dyn TransferChannelProvider>, super::paste::PeerRef), String> {
+    let provider = match peer.source_slot.as_ref().and_then(|slot| slot.upgrade()) {
+        Some(slot) => {
+            let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(live) = guard.as_ref() else {
+                return Err(t(SftpMsg::PasteSourceNotConnected).to_owned());
+            };
+            if live.server_key != peer.server_key {
+                return Err(t(SftpMsg::PasteSourceChanged).to_owned());
+            }
+            Arc::clone(&live.provider)
+        }
+        None => peer
+            .provider
+            .upgrade()
+            .ok_or_else(|| t(SftpMsg::PasteSourceClosed).to_owned())?,
+    };
+    let mut updated = peer.clone();
+    updated.provider = Arc::downgrade(&provider);
+    Ok((provider, updated))
+}
+
+/// 由一个失败的行重建任务。行记着跨主机复制的源端就带上它（`peer` 用同一个登记名），
+/// 源的数据面按 [`resolve_peer`] 的规则取。
 pub(super) fn plan_resubmit(row: &TransferRow) -> Result<ResubmitPlan, String> {
     let (peer_provider, refreshed_peer) = match &row.peer {
         None => (None, None),
         Some(peer) => {
-            if let Some(provider) = peer.provider.upgrade() {
-                (Some((peer.name.clone(), provider)), Some(peer.clone()))
-            } else if let Some(slot) = peer.source_slot.as_ref().and_then(|w| w.upgrade()) {
-                let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(live) = guard.as_ref() else {
-                    return Err(t(SftpMsg::PasteSourceClosed).to_owned());
-                };
-                if live.server_key != peer.server_key {
-                    return Err(t(SftpMsg::PasteSourceChanged).to_owned());
-                }
-                let provider = Arc::clone(&live.provider);
-                let mut updated = peer.clone();
-                updated.provider = Arc::downgrade(&provider);
-                (Some((peer.name.clone(), provider)), Some(updated))
-            } else {
-                return Err(t(SftpMsg::PasteSourceClosed).to_owned());
-            }
+            let (provider, updated) = resolve_peer(peer)?;
+            (Some((peer.name.clone(), provider)), Some(updated))
         }
     };
     Ok(ResubmitPlan {
@@ -976,6 +991,12 @@ impl SftpDemo {
             cx.notify();
             return;
         }
+        // 引擎里登记的还是任务建立时的源数据面：源断线重连过就已经作废，重试前先换成现在的。
+        if let Err(message) = self.refresh_row_peer(id) {
+            self.warn(message);
+            cx.notify();
+            return;
+        }
         // `retry` 里面会 `tokio::spawn`：和 `submit` 一样要在 runtime 上下文里调。
         let Ok(runtime) = runtime() else {
             self.warn(t(SftpMsg::OpsNoRuntime));
@@ -998,6 +1019,22 @@ impl SftpDemo {
             }
         }
         cx.notify();
+    }
+
+    /// 跨主机复制的行：把源主机现在的数据面登记进当前引擎，并记回这一行。其余的行什么也不做。
+    fn refresh_row_peer(&mut self, id: TransferId) -> Result<(), String> {
+        let Some(row) = find_row(&mut self.transfers, id) else {
+            return Ok(());
+        };
+        let Some(peer) = &row.peer else {
+            return Ok(());
+        };
+        let (provider, updated) = resolve_peer(peer)?;
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.register_peer(&updated.name, provider);
+        }
+        row.peer = Some(updated);
+        Ok(())
     }
 
     /// 失败的行在当前引擎里已经没有对应的任务（旧引擎在断线时停了）：按它的方向 / 来源 / 目标重新提交，

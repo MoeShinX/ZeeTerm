@@ -435,6 +435,7 @@ enum SftpMsg {
     PasteAlreadyExistsSuffix,
     PasteSourceClosed,
     PasteSourceChanged,
+    PasteSourceNotConnected,
     PasteTargetUnavailablePrefix,
     PasteNotAFolderSuffix,
     PasteIntoSelfLinkSuffix,
@@ -947,6 +948,7 @@ impl Msg for SftpMsg {
             Self::PasteAlreadyExistsSuffix => "」也已经存在",
             Self::PasteSourceClosed => "复制的源所在的连接已经关闭，请重新打开那个标签再复制",
             Self::PasteSourceChanged => "源主机连接已变化，无法重试，请重新发起复制",
+            Self::PasteSourceNotConnected => "源服务器还没有连上，连上以后再重试",
             Self::PasteTargetUnavailablePrefix => "目标文件夹不可用：",
             Self::PasteNotAFolderSuffix => " 不是文件夹",
             Self::PasteIntoSelfLinkSuffix => {
@@ -1511,6 +1513,9 @@ impl Msg for SftpMsg {
             }
             Self::PasteSourceChanged => {
                 "The source host changed; cannot retry — start the copy again"
+            }
+            Self::PasteSourceNotConnected => {
+                "The source server is not connected; retry after it reconnects"
             }
             Self::PasteTargetUnavailablePrefix => "The target folder is unavailable: ",
             Self::PasteNotAFolderSuffix => " is not a folder",
@@ -3444,6 +3449,8 @@ impl SftpDemo {
 
 #[cfg(test)]
 mod auto_refresh_tests;
+#[cfg(test)]
+mod dual_server_tests;
 #[cfg(test)]
 mod local_listing_tests;
 #[cfg(test)]

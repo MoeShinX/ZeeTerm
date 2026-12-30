@@ -165,6 +165,47 @@ fn retrying_succeeds_after_source_reconnects_with_same_server_key() {
     );
 }
 
+/// 真实情况里旧数据面不会消失：目标引擎的登记表一直强引用着它。重试仍要换成源现在的那份；
+/// 源没连上、换了服务器时一样要拒绝，不能因为旧的还升得上去就拿它用。
+#[test]
+fn a_stale_provider_held_by_the_target_is_never_reused_while_the_source_view_is_open() {
+    let old: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-old"));
+    let target: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("target"));
+    let endpoints = SftpEndpoints::new(target);
+    endpoints.register_peer("view-3", Arc::clone(&old));
+    let slot: LivePeerSlot = Arc::new(std::sync::Mutex::new(None));
+    let row = failed_row(Some(PeerRef {
+        name: "view-3".to_owned(),
+        server_key: "u@src:22".to_owned(),
+        provider: Arc::downgrade(&old),
+        source_slot: Some(Arc::downgrade(&slot)),
+    }));
+
+    let Err(message) = plan_resubmit(&row) else {
+        panic!("源没连上，不能重试");
+    };
+    assert!(message.contains("还没有连上"), "{message}");
+
+    let set = |key: &str, provider: &Arc<dyn TransferChannelProvider>| {
+        *slot.lock().unwrap() = Some(LivePeer {
+            server_key: key.to_owned(),
+            provider: Arc::clone(provider),
+        });
+    };
+    let other: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-other"));
+    set("u@other:22", &other);
+    let Err(message) = plan_resubmit(&row) else {
+        panic!("源换了服务器，不能重试");
+    };
+    assert!(message.contains("已变化"), "{message}");
+
+    let fresh: Arc<dyn TransferChannelProvider> = Arc::new(Labelled("source-fresh"));
+    set("u@src:22", &fresh);
+    let plan = plan_resubmit(&row).expect("源连回同一台，可以重试");
+    let (_, provider) = plan.peer_provider.expect("要有源数据面");
+    assert!(Arc::ptr_eq(&provider, &fresh), "要用源现在的数据面");
+}
+
 /// U79 N1a：源视图换成了另一台服务器（`server_key` 变了）必须拒绝重试，绝不退回成 `peer: None`。
 #[test]
 fn retrying_is_refused_when_source_server_key_changed() {

@@ -116,9 +116,8 @@ pub(super) type LivePeerSlot = Arc<std::sync::Mutex<Option<LivePeer>>>;
 ///
 /// 传输行要把它存下来：断线重建引擎后，重试要按它重新 `register_peer`，否则新引擎的
 /// `provider_for(None)` 会拿**目标**主机当源，目标机碰巧有同路径时就复制错内容还报成功。
-/// 如果源那台断线重连换了新数据面，原 `provider` 弱引用会失效；此时若源视图仍开着、已连上且
-/// `server_key` 没变，就从 `source_slot` 取新数据面重新登记；`server_key` 变了或已关/断开则拒绝，
-/// 绝不退回成 `peer: None`。
+/// 源那台断线重连会换新数据面，所以源视图还开着时只认 `source_slot` 里的那份；规则见
+/// `transfer.rs` 的 `resolve_peer`，绝不退回成 `peer: None`。
 #[derive(Clone)]
 pub(super) struct PeerRef {
     pub(super) name: String,
