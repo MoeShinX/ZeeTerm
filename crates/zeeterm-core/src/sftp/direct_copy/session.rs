@@ -4449,6 +4449,8 @@ mod tests {
         },
         /// 连接没断，但开不了跑 rsync 的通道。
         StreamChannelFails,
+        /// 照常传完，但一行进度都不给。
+        NoProgressLines,
     }
 
     struct FakeExecHost {
@@ -5262,6 +5264,7 @@ mod tests {
                             0
                         }
                         RsyncBehavior::StreamChannelFails => 6,
+                        RsyncBehavior::NoProgressLines => 7,
                     }
                 };
 
@@ -5370,7 +5373,10 @@ mod tests {
                             sent_bytes += src_node.bytes.len() as u64;
                             files_written += 1;
 
-                            if files_written == entries.len() || files_written.is_multiple_of(500) {
+                            if behavior != 7
+                                && (files_written == entries.len()
+                                    || files_written.is_multiple_of(500))
+                            {
                                 let prog = format!(
                                     "  {sent_bytes} 100%   10.00MB/s    0:00:00 (xfr#{files_written}, to-chk=0/{})\r",
                                     entries.len()
@@ -7010,38 +7016,44 @@ mod tests {
     /// 进入核对时显示已传的数量。
     #[tokio::test]
     async fn file_count_accumulates_across_passes_and_shows_while_verifying() {
-        let (a, b) = review_pair();
-        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
-        a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
-        a.put_file("/srv/src/top.txt", b"top", 0o644, 10, 10);
-        b.put_dir("/data/dst", 0o755, "ops:ops", 5);
-        let mut s = review_session(
-            "zt_count",
-            &["dir", "top.txt"],
-            RsyncPreserveOptions::default(),
-        );
-        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
-        let frames = Mutex::new(Vec::new());
-        let verifying = Mutex::new(None);
-        let st = s
-            .run_with_callbacks(
-                &DirectRouteCache::new(),
-                a.as_ref(),
-                &ea,
-                b.as_ref(),
-                &eb,
-                None,
-                Some(&|snap: DirectJobSnapshot| {
-                    if snap.state == DirectJobState::Verifying {
-                        *verifying.lock().unwrap() = Some((snap.done_files, snap.total_files));
-                    }
-                }),
-                &|frame: ProgressFrame| frames.lock().unwrap().extend(frame.xfr_done),
-            )
-            .await;
-        assert_eq!(st, DirectJobState::Done);
-        assert_eq!(*frames.lock().unwrap(), vec![2, 3]);
-        assert_eq!(*verifying.lock().unwrap(), Some((3, 3)));
+        for progress_lines in [true, false] {
+            let (a, b) = review_pair();
+            if !progress_lines {
+                *a.rsync_behavior.lock().unwrap() = RsyncBehavior::NoProgressLines;
+            }
+            a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+            a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+            a.put_file("/srv/src/top.txt", b"top", 0o644, 10, 10);
+            b.put_dir("/data/dst", 0o755, "ops:ops", 5);
+            let mut s = review_session(
+                "zt_count",
+                &["dir", "top.txt"],
+                RsyncPreserveOptions::default(),
+            );
+            let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+            let frames = Mutex::new(Vec::new());
+            let verifying = Mutex::new(None);
+            let st = s
+                .run_with_callbacks(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    None,
+                    Some(&|snap: DirectJobSnapshot| {
+                        if snap.state == DirectJobState::Verifying {
+                            *verifying.lock().unwrap() = Some((snap.done_files, snap.total_files));
+                        }
+                    }),
+                    &|frame: ProgressFrame| frames.lock().unwrap().extend(frame.xfr_done),
+                )
+                .await;
+            assert_eq!(st, DirectJobState::Done);
+            let expected: &[u64] = if progress_lines { &[2, 3] } else { &[] };
+            assert_eq!(*frames.lock().unwrap(), expected);
+            assert_eq!(*verifying.lock().unwrap(), Some((3, 3)));
+        }
     }
 
     /// 停在「需要处理」时不能把只在进度里报过、没落位的文件算成完成。
