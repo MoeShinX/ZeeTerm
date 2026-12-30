@@ -212,6 +212,8 @@ pub(super) enum ChatMsg {
     ImageBadgeSuffix,
     RemoveImage,
     QueueWithImagesHint,
+    ImagesLoading,
+    WaitForImages,
 }
 
 impl Msg for ChatMsg {
@@ -407,6 +409,8 @@ impl Msg for ChatMsg {
             Self::ImageBadgeSuffix => "]",
             Self::RemoveImage => "移除图片",
             Self::QueueWithImagesHint => "当前回合进行中，请等待结束后再发送带图片的消息",
+            Self::ImagesLoading => "正在读取图片…",
+            Self::WaitForImages => "图片还在读取，读完再发送",
         }
     }
 
@@ -622,6 +626,8 @@ impl Msg for ChatMsg {
             Self::QueueWithImagesHint => {
                 "A turn is in progress; wait for it to finish before sending images"
             }
+            Self::ImagesLoading => "Loading images…",
+            Self::WaitForImages => "Images are still loading; send once they are ready",
         }
     }
 }

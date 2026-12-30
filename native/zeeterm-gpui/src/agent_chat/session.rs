@@ -362,6 +362,12 @@ impl AgentChatDemo {
     /// 发送输入框里的内容；内容为空且无附件图片时什么也不做。回合进行中（真实模式）改成放进待发送队列：
     /// 驱动在回合里会回 Busy，所以等这一回合结束后再合并发出（见 `queue`）。
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 贴的图片还在后台读：现在发出去就没有图，读完后还会跟着下一条走。文字留着，等读完再发。
+        if self.loading_image_slots > 0 {
+            self.footer_error = Some(t(ChatMsg::WaitForImages).to_owned());
+            cx.notify();
+            return;
+        }
         if self.chat.is_running() {
             if !self.pending_images.is_empty() {
                 self.footer_error = Some(t(ChatMsg::QueueWithImagesHint).to_owned());

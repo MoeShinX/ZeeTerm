@@ -2871,6 +2871,7 @@ fn pasting_ten_images_with_four_pending_reads_only_one_and_reports_overflow(
     window
         .update(cx, |demo, _window, cx| {
             assert!(demo.handle_clipboard_paste(&item, cx));
+            assert_eq!(demo.loading_image_slots, 1);
             // 读文件在后台做：同步返回那一刻还没变成 5 张。
             assert_eq!(
                 demo.pending_images.len(),
@@ -3188,4 +3189,80 @@ fn clearing_history_from_settings_ends_active_conversation_and_blocks_rewrites(
         store.load(AgentKind::Claude.id(), &id).is_err(),
         "清空后旧记录不能重新出现"
     );
+}
+
+/// 图片还在后台读时不能发送：不然这条消息没有图，图会跟着下一条走。读完、读失败、换对话之后都不再拦。
+#[gpui::test]
+fn sending_waits_until_pasted_images_are_loaded(cx: &mut gpui::TestAppContext) {
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+
+    let dir = tempfile::Builder::new()
+        .prefix("zeeterm-u79-g4-")
+        .tempdir()
+        .expect("tempdir");
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+    let good = dir.path().join("good.png");
+    image::DynamicImage::ImageRgba8(img).save(&good).unwrap();
+    let bad = dir.path().join("bad.png");
+    std::fs::write(&bad, b"").unwrap();
+    let paste = |path: &std::path::Path| ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![path.to_path_buf()].into(),
+        ))],
+    };
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::settings_store::AppSettings::init_for_test(cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut demo = crate::agent_chat::AgentChatDemo::new(window, cx);
+        demo.real = false;
+        demo
+    });
+    let sent = |demo: &crate::agent_chat::AgentChatDemo| demo.chat.messages.len();
+
+    let before = window
+        .update(cx, |demo, window, cx| {
+            let before = sent(demo);
+            demo.input
+                .update(cx, |input, cx| input.set_value("看这张图", window, cx));
+            assert!(demo.handle_clipboard_paste(&paste(&good), cx));
+            demo.send(window, cx);
+            assert_eq!(sent(demo), before, "图片没读完不能发出去");
+            assert_eq!(demo.input.read(cx).value().to_string(), "看这张图");
+            assert!(demo.footer_error.is_some(), "要说明为什么没发");
+            before
+        })
+        .expect("window");
+    cx.run_until_parked();
+    window
+        .update(cx, |demo, window, cx| {
+            assert_eq!(demo.pending_images.len(), 1);
+            assert!(demo.footer_error.is_none(), "读完后提示要收掉");
+            demo.send(window, cx);
+            assert!(sent(demo) > before);
+            assert!(demo.pending_images.is_empty(), "图片跟着这条发出去了");
+
+            // 换对话：没读完的那张作废，不再拦。
+            demo.new_conversation(cx);
+            assert!(demo.handle_clipboard_paste(&paste(&good), cx));
+            demo.new_conversation(cx);
+            assert_eq!(demo.loading_image_slots, 0);
+            // 读失败：同样不再拦。
+            assert!(demo.handle_clipboard_paste(&paste(&bad), cx));
+        })
+        .expect("window");
+    cx.run_until_parked();
+    window
+        .update(cx, |demo, window, cx| {
+            assert_eq!(demo.loading_image_slots, 0);
+            assert!(demo.pending_images.is_empty());
+            let before = sent(demo);
+            demo.input
+                .update(cx, |input, cx| input.set_value("没有图也能发", window, cx));
+            demo.send(window, cx);
+            assert!(sent(demo) > before);
+        })
+        .expect("window");
 }
