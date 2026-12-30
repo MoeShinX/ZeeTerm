@@ -206,14 +206,16 @@ pub struct DirectScanProgress {
     pub entries_scanned: u64,
 }
 
-/// 流式解析 `find -printf 'K\0path\0size\0mtime\0ctime\0'` 的增量状态机。
+/// 流式解析 `find -printf 'K\0path\0size\0mtime\0ctime\0mode\0'` 的增量状态机（H8 / H10）。
 ///
-/// 无论目录里有 1 万个还是 10 万个文件，每个 chunk 到达时边收边吐出 [`RemoteTreeEntry`]，
-/// 不受单次 `exec_script` 64 KiB 缓冲限制，也不在内存里存第二份原始大字符串。
+/// - 严格校验原始 UTF-8 字节，发现非 UTF-8 文件名立即记错拒绝（绝不用 `` 静默替换后照常传输，H8.5）；
+/// - 大小、带小数秒的时间（`%T@` / `%C@` -> `*_nsec`，H8.4）、八进制权限（`%m` -> `mode`，H10）任何一项解析失败均报错（H8.6）；
+/// - 流结束时调用 [`Self::finish`] 检查尾部是否残留半截记录（H8.6）。
 #[derive(Default)]
 pub struct NulScanStreamParser {
     current_field: Vec<u8>,
-    fields: Vec<String>,
+    fields: Vec<Vec<u8>>,
+    error: Option<Reason>,
 }
 
 impl NulScanStreamParser {
@@ -222,17 +224,23 @@ impl NulScanStreamParser {
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<RemoteTreeEntry> {
+        if self.error.is_some() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for &b in chunk {
             if b == 0 {
-                let text = String::from_utf8_lossy(&self.current_field).into_owned();
-                self.current_field.clear();
-                self.fields.push(text);
-                if self.fields.len() == 5 {
-                    if let Some(entry) = build_entry_from_five(&self.fields) {
-                        out.push(entry);
+                let field = std::mem::take(&mut self.current_field);
+                self.fields.push(field);
+                if self.fields.len() == 6 {
+                    let raw_fields = std::mem::take(&mut self.fields);
+                    match build_entry_from_six(&raw_fields) {
+                        Ok(entry) => out.push(entry),
+                        Err(err) => {
+                            self.error = Some(err);
+                            break;
+                        }
                     }
-                    self.fields.clear();
                 }
             } else {
                 self.current_field.push(b);
@@ -240,37 +248,123 @@ impl NulScanStreamParser {
         }
         out
     }
+
+    pub fn finish(&mut self, host_label: &str) -> Result<(), Reason> {
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        if !self.current_field.is_empty() || !self.fields.is_empty() {
+            self.current_field.clear();
+            self.fields.clear();
+            return Err(Reason::new(
+                rk::DIRECT_EXEC_FAILED,
+                format!("在 {host_label} 上读取文件列表失败：扫描输出在结尾处不完整"),
+            )
+            .with("host", host_label)
+            .with("detail", "truncated scan record at end of stream"));
+        }
+        Ok(())
+    }
 }
 
-fn build_entry_from_five(fields: &[String]) -> Option<RemoteTreeEntry> {
-    let kind_code = fields[0].trim_matches(|c| c == '\n' || c == '\r');
-    if kind_code.is_empty() {
-        return None;
-    }
-    let rel = fields[1].trim_start_matches("./").to_owned();
-    if rel.is_empty() {
-        return None;
-    }
-    let size: u64 = fields[2].trim().parse().unwrap_or(0);
-    let mtime_sec: i64 = fields[3].trim().parse().unwrap_or(0);
-    let ctime_sec: i64 = fields[4].trim().parse().unwrap_or(0);
+fn bad_scan_field(detail_zh: impl Into<String>, detail_en: &'static str) -> Reason {
+    let zh = detail_zh.into();
+    Reason::new(
+        rk::DIRECT_EXEC_FAILED,
+        format!("读取远端文件列表失败：{zh}"),
+    )
+    .with("host", "remote")
+    .with("detail", detail_en)
+}
+
+fn build_entry_from_six(fields: &[Vec<u8>]) -> Result<RemoteTreeEntry, Reason> {
+    let kind_raw = std::str::from_utf8(&fields[0])
+        .map_err(|_| bad_scan_field("条目类型非 UTF-8", "non-UTF-8 entry kind"))?;
+    let kind_code = kind_raw.trim_matches(|c| c == '\n' || c == '\r');
     let kind = match kind_code {
         "F" => EntryKindTag::File,
         "D" => EntryKindTag::Dir,
         "L" => EntryKindTag::Symlink,
-        _ => EntryKindTag::Special,
+        "S" => EntryKindTag::Special,
+        other => {
+            return Err(bad_scan_field(
+                format!("未知的条目类型标识 {other:?}"),
+                "unknown scan entry kind",
+            ));
+        }
     };
+
+    let path_str = match std::str::from_utf8(&fields[1]) {
+        Ok(s) => s,
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(&fields[1]);
+            let preview = lossy.strip_prefix("./").unwrap_or(&lossy).to_owned();
+            return Err(Reason::new(
+                rk::DIRECT_UNSAFE_FILENAME,
+                format!("文件名或路径包含非 UTF-8 字节（{preview}），已拒绝开始传输"),
+            )
+            .with("detail", format!("non-UTF-8 file name: {preview}")));
+        }
+    };
+    let rel = path_str.strip_prefix("./").unwrap_or(path_str);
+    if rel.is_empty() || rel == "." {
+        return Err(bad_scan_field(
+            "扫描到空的相对路径",
+            "empty relative path in scan",
+        ));
+    }
+
+    let size_str = std::str::from_utf8(&fields[2])
+        .map_err(|_| bad_scan_field("文件大小非 UTF-8", "non-UTF-8 file size"))?;
+    let size: u64 = size_str.trim().parse().map_err(|_| {
+        bad_scan_field(
+            format!("无法解析 {rel} 的文件大小 {size_str:?}"),
+            "unparseable file size in scan",
+        )
+    })?;
+
+    let mtime_str = std::str::from_utf8(&fields[3])
+        .map_err(|_| bad_scan_field("修改时间非 UTF-8", "non-UTF-8 mtime"))?;
+    let (mtime_sec, mtime_nsec) = crate::sftp::direct_copy::ops::parse_sec_nsec(mtime_str)
+        .ok_or_else(|| {
+            bad_scan_field(
+                format!("无法解析 {rel} 的修改时间 {mtime_str:?}"),
+                "unparseable mtime in scan",
+            )
+        })?;
+
+    let ctime_str = std::str::from_utf8(&fields[4])
+        .map_err(|_| bad_scan_field("状态时间非 UTF-8", "non-UTF-8 ctime"))?;
+    let (ctime_sec, ctime_nsec) = crate::sftp::direct_copy::ops::parse_sec_nsec(ctime_str)
+        .ok_or_else(|| {
+            bad_scan_field(
+                format!("无法解析 {rel} 的状态时间 {ctime_str:?}"),
+                "unparseable ctime in scan",
+            )
+        })?;
+
+    let mode_str = std::str::from_utf8(&fields[5])
+        .map_err(|_| bad_scan_field("权限字段非 UTF-8", "non-UTF-8 mode"))?;
+    let raw_mode = u32::from_str_radix(mode_str.trim(), 8).map_err(|_| {
+        bad_scan_field(
+            format!("无法解析 {rel} 的八进制权限 {mode_str:?}"),
+            "unparseable octal mode in scan",
+        )
+    })?;
+    let mode = matches!(kind, EntryKindTag::File | EntryKindTag::Dir).then_some(raw_mode);
+
     let stamp = (kind == EntryKindTag::File).then_some(FileStamp {
         size,
         mtime_sec,
-        mtime_nsec: 0,
+        mtime_nsec,
         ctime_sec,
-        ctime_nsec: 0,
+        ctime_nsec,
     });
-    Some(RemoteTreeEntry {
-        rel_path: rel,
+    Ok(RemoteTreeEntry {
+        rel_path: rel.to_owned(),
         kind,
         stamp,
+        mode,
     })
 }
 

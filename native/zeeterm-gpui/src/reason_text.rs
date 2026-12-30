@@ -1172,6 +1172,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.temp_cleanup_failed" => {
             "Failed to automatically remove temporary directory {path} on {host}; please check it manually"
         }
+        "direct.runner_prep_failed" => {
+            "Failed to {step_en} on the runner server (its home directory may be out of disk space or not writable)"
+        }
         _ => return None,
     })
 }
@@ -1605,6 +1608,10 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_TEMP_CLEANUP_FAILED,
                 &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
+            ),
+            (
+                reason_keys::DIRECT_RUNNER_PREP_FAILED,
+                &[("code", "93"), ("step_en", "write the transfer file list")],
             ),
         ];
 

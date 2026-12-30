@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::command::{
-    build_rsync_command, encode_files_from_zero, filter_files_from_entries, temp_dir_for_task,
-    validate_absolute_remote_path, validate_task_tag, PlannedSourceItem, RsyncCommandParams,
-    RsyncPassMode, RsyncPreserveOptions,
+    build_files_from_write_script, build_rsync_command, encode_files_from_zero,
+    filter_files_from_entries, temp_dir_for_task, validate_absolute_remote_path, validate_task_tag,
+    PlannedSourceItem, RsyncCommandParams, RsyncPassMode, RsyncPreserveOptions,
 };
 use crate::sftp::direct_copy::conflict::{
     ensure_direct_not_into_self, nested_type_conflicts_reason, suggest_free_top_name,
@@ -25,8 +25,10 @@ use crate::sftp::direct_copy::ledger::{
     CompletionLedger, EntryKindTag, ExistingFilePolicy, FileStamp, PreTargetRecord,
 };
 use crate::sftp::direct_copy::ops::{
-    exclusive_link_staged_file, exclusive_mkdir_top_dir, replace_verified_staged_file,
-    resolve_remote_realpath_and_boot_id, scan_remote_entries_streaming,
+    chmod_top_dirs_batch, exclusive_link_staged_files_batch, exclusive_mkdir_top_dirs_batch,
+    replace_verified_staged_file, resolve_remote_realpath_and_boot_id,
+    resolve_remote_realpaths_and_boot_id_batch, scan_remote_entries_streaming,
+    ExclusiveLinkRequest, ExclusiveMkdirRequest,
 };
 use crate::sftp::direct_copy::probe::{
     resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome, DirectRoute,
@@ -126,6 +128,8 @@ pub struct RemoteTreeEntry {
     pub rel_path: String,
     pub kind: EntryKindTag,
     pub stamp: Option<FileStamp>,
+    /// H10：普通文件或目录的八进制权限位（如 `0o700`、`0o755`）。
+    pub mode: Option<u32>,
 }
 
 /// 发起一次直传任务的输入规格。
@@ -485,11 +489,16 @@ struct PlannedJobRoutes {
     authorized_target_paths: HashSet<String>,
 }
 
+fn top_segment_of(rel: &str) -> &str {
+    let clean = rel.trim_matches('/');
+    clean.split('/').next().unwrap_or(clean)
+}
+
 impl PlannedJobRoutes {
-    fn build(
+    fn build<'a>(
         target_root: &str,
         work_units: &[TopWorkUnit],
-        src_entries: &[RemoteTreeEntry],
+        src_by_top: &HashMap<&'a str, Vec<&'a RemoteTreeEntry>>,
     ) -> Self {
         let mut top_skipped_files = 0u64;
         let mut top_skipped_bytes = 0u64;
@@ -502,6 +511,7 @@ impl PlannedJobRoutes {
         let mut source_stamps_by_dst = HashMap::new();
         let mut delivery_by_dst = HashMap::new();
         let mut authorized_top_targets = Vec::new();
+        let mut seen_auth_tops: HashSet<String> = HashSet::new();
         let mut authorized_target_paths = HashSet::new();
 
         for unit in work_units {
@@ -518,14 +528,13 @@ impl PlannedJobRoutes {
                     ..
                 } => {
                     let top_abs = remote_path::normalize(&remote_path::join(target_root, top_name));
-                    if !authorized_top_targets.contains(&top_abs) {
+                    if seen_auth_tops.insert(top_abs.clone()) {
                         authorized_top_targets.push(top_abs.clone());
                     }
                     authorized_target_paths.insert(top_abs);
 
-                    let top_prefix = format!("{top_name}/");
-                    for entry in src_entries {
-                        if entry.rel_path == *top_name || entry.rel_path.starts_with(&top_prefix) {
+                    if let Some(group) = src_by_top.get(top_name.as_str()) {
+                        for &entry in group {
                             let dst_abs = remote_path::normalize(&remote_path::join(
                                 target_root,
                                 &entry.rel_path,
@@ -572,14 +581,14 @@ impl PlannedJobRoutes {
                     is_dir,
                 } => {
                     let top_abs = remote_path::normalize(&remote_path::join(target_root, dst_name));
-                    if !authorized_top_targets.contains(&top_abs) {
+                    if seen_auth_tops.insert(top_abs.clone()) {
                         authorized_top_targets.push(top_abs.clone());
                     }
                     authorized_target_paths.insert(top_abs);
 
                     let src_prefix = format!("{src_name}/");
-                    for entry in src_entries {
-                        if entry.rel_path == *src_name || entry.rel_path.starts_with(&src_prefix) {
+                    if let Some(group) = src_by_top.get(src_name.as_str()) {
+                        for &entry in group {
                             let dst_rel =
                                 map_src_rel_to_dst_rel(&entry.rel_path, src_name, dst_name);
                             let dst_abs =
@@ -1020,6 +1029,7 @@ impl DirectCopySession {
     /// 在 `TargetLocks` 里占住本次任务的所有顶层目标路径（含改名后的新目标路径）。
     pub fn acquire_target_locks(&mut self) -> Result<(), SftpError> {
         let mut desired: Vec<String> = Vec::new();
+        let mut seen_desired: HashSet<String> = HashSet::new();
         for top in &self.input.top_entries {
             let clean = top.trim_matches('/');
             let dest_name = match self.top_decisions.get(clean) {
@@ -1035,7 +1045,8 @@ impl DirectCopySession {
             };
             let full_target =
                 remote_path::normalize(&remote_path::join(&self.input.target_root, &dest_name));
-            if !self.locked_paths.contains(&full_target) && !desired.contains(&full_target) {
+            if !self.locked_paths.contains(&full_target) && seen_desired.insert(full_target.clone())
+            {
                 desired.push(full_target);
             }
         }
@@ -1062,9 +1073,10 @@ impl DirectCopySession {
 
     fn acquire_exact_target_locks(&mut self, exact_tops: &[String]) -> Result<(), SftpError> {
         let mut desired: Vec<String> = Vec::new();
+        let mut seen_desired: HashSet<String> = HashSet::new();
         for full_target in exact_tops {
             let norm = remote_path::normalize(full_target);
-            if !self.locked_paths.contains(&norm) && !desired.contains(&norm) {
+            if !self.locked_paths.contains(&norm) && seen_desired.insert(norm.clone()) {
                 desired.push(norm);
             }
         }
@@ -1662,22 +1674,30 @@ impl DirectCopySession {
             Err(err) => return self.handle_step_error(err, source_host, target_host).await,
         };
 
-        // 验证顶层源条目存在且在重连/重试时类型未变
-        let mut seen_tops: HashMap<String, (EntryKindTag, Option<FileStamp>)> = HashMap::new();
+        // H11：按顶层名先一次性分组（O(entries + tops)，彻底消除所有「顶层条目数 × 文件数」循环与反复拼串）
+        let wanted_top_set: HashSet<&str> = self
+            .input
+            .top_entries
+            .iter()
+            .map(|t| t.trim_matches('/'))
+            .collect();
+        let mut src_by_top: HashMap<&str, Vec<&RemoteTreeEntry>> =
+            HashMap::with_capacity(wanted_top_set.len());
+        let mut seen_tops: HashMap<String, (EntryKindTag, Option<FileStamp>, Option<u32>)> =
+            HashMap::with_capacity(wanted_top_set.len());
         for entry in &src_entries {
-            let clean_top = entry.rel_path.trim_matches('/');
-            if self
-                .input
-                .top_entries
-                .iter()
-                .any(|t| t.trim_matches('/') == clean_top)
-            {
-                seen_tops.insert(clean_top.to_owned(), (entry.kind, entry.stamp));
+            let clean_rel = entry.rel_path.trim_matches('/');
+            let top_seg = top_segment_of(clean_rel);
+            if wanted_top_set.contains(top_seg) {
+                src_by_top.entry(top_seg).or_default().push(entry);
+                if clean_rel == top_seg {
+                    seen_tops.insert(clean_rel.to_owned(), (entry.kind, entry.stamp, entry.mode));
+                }
             }
         }
         for top in &self.input.top_entries {
             let clean = top.trim_matches('/');
-            let Some(&(kind_now, _)) = seen_tops.get(clean) else {
+            let Some(&(kind_now, _, _)) = seen_tops.get(clean) else {
                 let full_src = remote_path::join(&self.input.source_root, clean);
                 self.release_locks_after_confirmed_stop();
                 self.state = DirectJobState::NeedsAttention(
@@ -1707,29 +1727,37 @@ impl DirectCopySession {
             }
         }
 
-        // P3 第 7 条：防把目录复制进它自己或它的子目录里（同 boot_id / 同机别名连接时用 realpath 拦截）
-        if let Some((dst_real, dst_boot)) = resolve_remote_realpath_and_boot_id(
-            target_host,
-            &self.input.target_root,
-            cancel_flag.as_ref(),
-        )
-        .await
-        {
-            for top in &self.input.top_entries {
+        // P3 第 7 条 & H11：仅在存在顶层目录时批量查真实路径，防止把目录复制进它自己或它的子目录里
+        let src_dir_full_paths: Vec<String> = self
+            .input
+            .top_entries
+            .iter()
+            .filter_map(|top| {
                 let clean = top.trim_matches('/');
-                if seen_tops.get(clean).map(|(k, _)| *k) == Some(EntryKindTag::Dir) {
-                    let full_src = remote_path::join(&self.input.source_root, clean);
-                    if let Some((src_real, src_boot)) = resolve_remote_realpath_and_boot_id(
-                        source_host,
-                        &full_src,
-                        cancel_flag.as_ref(),
-                    )
-                    .await
-                    {
-                        let same_machine = (!src_boot.is_empty() && src_boot == dst_boot)
-                            || source_host.server_key() == target_host.server_key();
+                (seen_tops.get(clean).map(|(k, _, _)| *k) == Some(EntryKindTag::Dir))
+                    .then(|| remote_path::join(&self.input.source_root, clean))
+            })
+            .collect();
+        if !src_dir_full_paths.is_empty() {
+            if let Some((dst_real, dst_boot)) = resolve_remote_realpath_and_boot_id(
+                target_host,
+                &self.input.target_root,
+                cancel_flag.as_ref(),
+            )
+            .await
+            {
+                if let Some((src_reals, src_boot)) = resolve_remote_realpaths_and_boot_id_batch(
+                    source_host,
+                    &src_dir_full_paths,
+                    cancel_flag.as_ref(),
+                )
+                .await
+                {
+                    let same_machine = (!src_boot.is_empty() && src_boot == dst_boot)
+                        || source_host.server_key() == target_host.server_key();
+                    for src_real in &src_reals {
                         if let Err(into_self) =
-                            ensure_direct_not_into_self(same_machine, &src_real, &dst_real)
+                            ensure_direct_not_into_self(same_machine, src_real, &dst_real)
                         {
                             self.release_locks_after_confirmed_stop();
                             self.state = DirectJobState::NeedsAttention(into_self);
@@ -1742,9 +1770,10 @@ impl DirectCopySession {
 
         // 扫描目标端顶层与需检查的子树
         let mut target_scan_tops: Vec<String> = Vec::new();
+        let mut seen_target_scan: HashSet<String> = HashSet::new();
         for top in &self.input.top_entries {
             let clean = top.trim_matches('/').to_owned();
-            if !target_scan_tops.contains(&clean) {
+            if seen_target_scan.insert(clean.clone()) {
                 target_scan_tops.push(clean.clone());
             }
             if let Some(
@@ -1753,7 +1782,7 @@ impl DirectCopySession {
             ) = self.top_decisions.get(&clean)
             {
                 let rn = n.trim().to_owned();
-                if !target_scan_tops.contains(&rn) {
+                if seen_target_scan.insert(rn.clone()) {
                     target_scan_tops.push(rn);
                 }
             }
@@ -1789,20 +1818,22 @@ impl DirectCopySession {
 
         for top in &self.input.top_entries {
             let clean = top.trim_matches('/');
-            let (src_kind, src_top_stamp) = seen_tops[clean];
+            let (src_kind, src_top_stamp, _) = seen_tops[clean];
             let full_src = remote_path::join(&self.input.source_root, clean);
             let full_dst = remote_path::join(&self.input.target_root, clean);
 
-            // 计算该顶层条目下的源普通文件数与总字节数（用于「跳过整个目录」或「跳过文件」的统计）
-            let (unit_files, unit_bytes): (u64, u64) = src_entries
-                .iter()
-                .filter(|e| {
-                    e.kind == EntryKindTag::File
-                        && (e.rel_path == clean || e.rel_path.starts_with(&format!("{clean}/")))
+            // 计算该顶层条目下的源普通文件数与总字节数（直接查预先按顶层名分好的组，O(1) 定位）
+            let (unit_files, unit_bytes): (u64, u64) = src_by_top
+                .get(clean)
+                .map(|group| {
+                    group
+                        .iter()
+                        .filter(|e| e.kind == EntryKindTag::File)
+                        .fold((0, 0), |(fc, bc), e| {
+                            (fc + 1, bc + e.stamp.map_or(0, |s| s.size))
+                        })
                 })
-                .fold((0, 0), |(fc, bc), e| {
-                    (fc + 1, bc + e.stamp.map_or(0, |s| s.size))
-                });
+                .unwrap_or((0, 0));
 
             let dst_top = dst_by_rel.get(clean).copied();
             // 若这个顶层目录是上一轮由本任务自己独占创建的，重试时不把它当成外部同名冲突！
@@ -2090,7 +2121,7 @@ impl DirectCopySession {
         }
 
         // H14：在用户选定后，「源路径 → 目标路径」只在这里计算一次，加锁、对账、重传、传输、核对全部共用这份 `planned`！
-        let planned = PlannedJobRoutes::build(&self.input.target_root, &work_units, &src_entries);
+        let planned = PlannedJobRoutes::build(&self.input.target_root, &work_units, &src_by_top);
         self.authorized_target_paths = planned.authorized_target_paths.clone();
 
         // 确保唯一确定的所有顶层目标路径（含改名后的新目标路径）均已加锁
@@ -2318,7 +2349,7 @@ impl DirectCopySession {
                 let Some(changed_list) = anomalies_by_src_top.get(clean) else {
                     continue;
                 };
-                let (src_kind, src_top_stamp) = seen_tops[clean];
+                let (src_kind, src_top_stamp, _) = seen_tops[clean];
                 let is_dir = src_kind == EntryKindTag::Dir;
                 let dst_top_name = match self.top_decisions.get(clean) {
                     Some(DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(n)))
@@ -2437,7 +2468,11 @@ impl DirectCopySession {
             return self.handle_step_error(err, source_host, target_host).await;
         }
 
-        // 5. P3 第 4 条：先对所有新顶层目录 / 改名顶层目录执行独占原子 `mkdir`，创建成功立刻记入 `created_top_dirs`！
+        // 5. P3 第 4 条 + H10 + H11：先批量对所有新顶层目录 / 改名顶层目录执行独占原子 `mkdir`（开保留权限时先建为 0700，
+        // 避免写文件期间暴露给其它用户或因源目录 0500 不可写而写不进去；传完文件后再批量改成源目录去特殊位后的权限）！
+        let preserve_perms = self.input.preserve.preserve_permissions;
+        let mut mkdir_requests: Vec<ExclusiveMkdirRequest> = Vec::new();
+        let mut post_chmod_top_dirs: Vec<(String, u32)> = Vec::new();
         for unit in &work_units {
             let exclusive_dir = match unit {
                 TopWorkUnit::InPlace {
@@ -2461,35 +2496,48 @@ impl DirectCopySession {
             };
             if let Some((src_top, dir_abs)) = exclusive_dir {
                 let already_owned = self.created_top_dirs.contains(&dir_abs);
-                if let Err(err) = exclusive_mkdir_top_dir(
-                    target_host,
-                    &target_spec.label,
-                    &dir_abs,
-                    already_owned,
-                    None,
-                    cancel_flag.as_ref(),
-                )
-                .await
-                {
-                    if matches!(
-                        &err,
-                        SessionStepError::Failed(r)
-                            if r.key() == rk::DIRECT_EXCLUSIVE_TARGET_TAKEN
-                    ) {
-                        self.populate_conflict_after_taken(
-                            target_host,
-                            &target_spec.label,
-                            &src_top,
-                            &seen_tops,
-                            &target_scan_tops,
-                        )
-                        .await;
+                if preserve_perms {
+                    if let Some(&(_, _, Some(src_mode))) = seen_tops.get(src_top.as_str()) {
+                        post_chmod_top_dirs.push((dir_abs.clone(), src_mode & 0o0777));
                     }
-                    return self.handle_step_error(err, source_host, target_host).await;
                 }
+                mkdir_requests.push(ExclusiveMkdirRequest {
+                    src_top,
+                    dir_path: dir_abs,
+                    already_owned_by_task: already_owned,
+                    initial_mode: preserve_perms.then_some(0o700),
+                });
+            }
+        }
+        if !mkdir_requests.is_empty() {
+            let (created_now, mkdir_err_opt) = exclusive_mkdir_top_dirs_batch(
+                target_host,
+                &target_spec.label,
+                &mkdir_requests,
+                cancel_flag.as_ref(),
+            )
+            .await;
+            for dir_abs in created_now {
                 self.created_top_dirs.insert(dir_abs.clone());
                 let rel_created = remote_path::file_name(&dir_abs);
                 existing_target_dirs.insert(rel_created);
+            }
+            if let Some((failed_src_top, err)) = mkdir_err_opt {
+                if matches!(
+                    &err,
+                    SessionStepError::Failed(r) if r.key() == rk::DIRECT_EXCLUSIVE_TARGET_TAKEN
+                ) && !failed_src_top.is_empty()
+                {
+                    self.populate_conflict_after_taken(
+                        target_host,
+                        &target_spec.label,
+                        &failed_src_top,
+                        &seen_tops,
+                        &target_scan_tops,
+                    )
+                    .await;
+                }
+                return self.handle_step_error(err, source_host, target_host).await;
             }
         }
 
@@ -2501,7 +2549,7 @@ impl DirectCopySession {
         let mut final_scan_tops = target_scan_tops.clone();
         for unit in &work_units {
             if let TopWorkUnit::Renamed { dst_name, .. } = unit {
-                if !final_scan_tops.contains(dst_name) {
+                if seen_target_scan.insert(dst_name.clone()) {
                     final_scan_tops.push(dst_name.clone());
                 }
             }
@@ -2741,6 +2789,11 @@ impl DirectCopySession {
         let mut staged_exclusive_files: Vec<(String, String)> = Vec::new(); // (src_name, dst_name)
         let mut renamed_dirs: Vec<(String, String)> = Vec::new(); // (src_name, dst_name)
 
+        let forced_overwrite_tops: HashSet<&str> = forced_overwrite_dst_files
+            .iter()
+            .map(|f| top_segment_of(f))
+            .collect();
+
         for unit in &work_units {
             match unit {
                 TopWorkUnit::Skipped { .. } => {}
@@ -2774,13 +2827,9 @@ impl DirectCopySession {
                     top_name, policy, ..
                 } => {
                     let has_forced_under_top = *policy == ExistingFilePolicy::Skip
-                        && forced_overwrite_dst_files
-                            .iter()
-                            .any(|f| rel_belongs_to_top(f, top_name));
-                    for entry in &src_entries {
-                        if entry.rel_path == *top_name
-                            || entry.rel_path.starts_with(&format!("{top_name}/"))
-                        {
+                        && forced_overwrite_tops.contains(top_name.as_str());
+                    if let Some(group) = src_by_top.get(top_name.as_str()) {
+                        for &entry in group {
                             match entry.kind {
                                 EntryKindTag::Dir => {
                                     if *policy == ExistingFilePolicy::Skip {
@@ -2944,21 +2993,23 @@ impl DirectCopySession {
                 }
             }
             let mut sub_items: Vec<PlannedSourceItem> = Vec::new();
-            for entry in &src_entries {
-                if let Some(sub_rel) = entry.rel_path.strip_prefix(&prefix_src) {
-                    let full_dst_rel = format!("{dst_name}/{sub_rel}");
-                    match entry.kind {
-                        EntryKindTag::Dir => sub_items.push(PlannedSourceItem {
-                            rel_path: sub_rel.to_owned(),
-                            is_dir: true,
-                        }),
-                        EntryKindTag::File if normal_transfer_files.contains(&full_dst_rel) => {
-                            sub_items.push(PlannedSourceItem {
+            if let Some(group) = src_by_top.get(src_name.as_str()) {
+                for &entry in group {
+                    if let Some(sub_rel) = entry.rel_path.strip_prefix(&prefix_src) {
+                        let full_dst_rel = format!("{dst_name}/{sub_rel}");
+                        match entry.kind {
+                            EntryKindTag::Dir => sub_items.push(PlannedSourceItem {
                                 rel_path: sub_rel.to_owned(),
-                                is_dir: false,
-                            });
+                                is_dir: true,
+                            }),
+                            EntryKindTag::File if normal_transfer_files.contains(&full_dst_rel) => {
+                                sub_items.push(PlannedSourceItem {
+                                    rel_path: sub_rel.to_owned(),
+                                    is_dir: false,
+                                });
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -3026,67 +3077,86 @@ impl DirectCopySession {
                 return self.handle_step_error(err, source_host, target_host).await;
             }
 
-            for (src_name, dst_name) in &staged_exclusive_files {
-                let staged_file = remote_path::join(&stage_dir, src_name);
-                let final_file = remote_path::join(&self.input.target_root, dst_name);
-                match exclusive_link_staged_file(
-                    target_host,
-                    &target_spec.label,
-                    &staged_file,
-                    &final_file,
-                    cancel_flag.as_ref(),
-                )
-                .await
-                {
-                    Ok(landed_stamp_opt) => {
-                        self.record_touched_dst_file(dst_name);
-                        // H5：落位成功一个就马上记一个完成记录，后续文件即便失败，已落位的也绝不再弹同名询问！
-                        if let Some(&src_before) = source_stamps_by_dst.get(dst_name) {
-                            let dst_stamp = match landed_stamp_opt {
-                                Some(st) => Some(st),
-                                None => scan_remote_entries_streaming(
-                                    target_host,
-                                    &target_spec.label,
-                                    &self.input.target_root,
-                                    std::slice::from_ref(dst_name),
-                                    DirectScanStage::VerifyingTarget,
-                                    cancel_flag.as_ref(),
-                                    None,
-                                )
-                                .await
-                                .ok()
-                                .and_then(|v| {
-                                    v.into_iter().find_map(|e| {
-                                        (e.rel_path == *dst_name && e.kind == EntryKindTag::File)
-                                            .then_some(e.stamp)
-                                            .flatten()
-                                    })
-                                }),
-                            };
-                            if let Some(st) = dst_stamp {
-                                self.ledger
-                                    .record_completed(dst_name.clone(), src_before, st);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if matches!(
-                            &err,
-                            SessionStepError::Failed(r)
-                                if r.key() == rk::DIRECT_EXCLUSIVE_TARGET_TAKEN
-                        ) {
-                            self.populate_conflict_after_taken(
-                                target_host,
-                                &target_spec.label,
-                                src_name,
-                                &seen_tops,
-                                &final_scan_tops,
-                            )
-                            .await;
-                        }
-                        return self.handle_step_error(err, source_host, target_host).await;
+            // H11 + H5 + H17：批量执行 `ln -T` 独占无覆盖落位（每批 200 个，批间可取消），
+            // 每成功一个立即写入完成记录，哪怕同一批后续某项因 TAKEN 停下，前面已落位的也绝不再弹同名询问！
+            let link_requests: Vec<ExclusiveLinkRequest> = staged_exclusive_files
+                .iter()
+                .map(|(src_name, dst_name)| ExclusiveLinkRequest {
+                    src_name: src_name.clone(),
+                    staged_path: remote_path::join(&stage_dir, src_name),
+                    final_path: remote_path::join(&self.input.target_root, dst_name),
+                })
+                .collect();
+            let (linked_items, link_err_opt) = exclusive_link_staged_files_batch(
+                target_host,
+                &target_spec.label,
+                &link_requests,
+                cancel_flag.as_ref(),
+            )
+            .await;
+
+            for (idx, landed_stamp_opt) in linked_items {
+                let (_, dst_name) = &staged_exclusive_files[idx];
+                self.record_touched_dst_file(dst_name);
+                if let Some(&src_before) = source_stamps_by_dst.get(dst_name) {
+                    let dst_stamp = match landed_stamp_opt {
+                        Some(st) => Some(st),
+                        None => scan_remote_entries_streaming(
+                            target_host,
+                            &target_spec.label,
+                            &self.input.target_root,
+                            std::slice::from_ref(dst_name),
+                            DirectScanStage::VerifyingTarget,
+                            cancel_flag.as_ref(),
+                            None,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.into_iter().find_map(|e| {
+                                (e.rel_path == *dst_name && e.kind == EntryKindTag::File)
+                                    .then_some(e.stamp)
+                                    .flatten()
+                            })
+                        }),
+                    };
+                    if let Some(st) = dst_stamp {
+                        self.ledger
+                            .record_completed(dst_name.clone(), src_before, st);
                     }
                 }
+            }
+
+            if let Some((failed_src_name, err)) = link_err_opt {
+                if matches!(
+                    &err,
+                    SessionStepError::Failed(r) if r.key() == rk::DIRECT_EXCLUSIVE_TARGET_TAKEN
+                ) && !failed_src_name.is_empty()
+                {
+                    self.populate_conflict_after_taken(
+                        target_host,
+                        &target_spec.label,
+                        &failed_src_name,
+                        &seen_tops,
+                        &final_scan_tops,
+                    )
+                    .await;
+                }
+                return self.handle_step_error(err, source_host, target_host).await;
+            }
+        }
+
+        // H10：目录内文件传输完毕后，若开启了「保留权限」，将新建/改名顶层目录统一改成源目录权限（去掉特殊位）
+        if !post_chmod_top_dirs.is_empty() {
+            if let Err(err) = chmod_top_dirs_batch(
+                target_host,
+                &target_spec.label,
+                &post_chmod_top_dirs,
+                cancel_flag.as_ref(),
+            )
+            .await
+            {
+                return self.handle_step_error(err, source_host, target_host).await;
             }
         }
 
@@ -3212,14 +3282,14 @@ impl DirectCopySession {
         target_host: &dyn DirectHost,
         target_label: &str,
         src_top: &str,
-        seen_tops: &HashMap<String, (EntryKindTag, Option<FileStamp>)>,
+        seen_tops: &HashMap<String, (EntryKindTag, Option<FileStamp>, Option<u32>)>,
         scan_tops: &[String],
     ) {
         self.top_decisions.remove(src_top);
         if target_host.is_closed() {
             return;
         }
-        let Some(&(src_kind, src_top_stamp)) = seen_tops.get(src_top) else {
+        let Some(&(src_kind, src_top_stamp, _)) = seen_tops.get(src_top) else {
             return;
         };
         let never_cancel = AtomicBool::new(false);
@@ -3341,7 +3411,7 @@ impl DirectCopySession {
         };
 
         let raw_list = encode_files_from_zero(list_entries).map_err(SessionStepError::Failed)?;
-        let hex_list = bytes_to_hex(&raw_list);
+        let write_list_block = build_files_from_write_script(&raw_list);
 
         let cancel_flag = Arc::clone(&self.channel_cancel);
         let runner_home = query_runner_home(runner, runner_label, cancel_flag.as_ref()).await?;
@@ -3383,7 +3453,7 @@ impl DirectCopySession {
                 "rm -f -- \"$cfg\" \"$lst\" 2>/dev/null || true\n",
                 "(umask 077; set -C; printf '%s' {quoted_cfg_body} > \"$cfg\") || exit 91\n",
                 "chmod 600 -- \"$cfg\" || exit 92\n",
-                "(umask 077; set -C; printf '%s' '{hex_list}' | sed 's/../\\\\x&/g' | xargs -0 printf '%b' > \"$lst\" 2>/dev/null) || exit 93\n",
+                "{write_list_block}",
                 "chmod 600 -- \"$lst\" || exit 94\n",
                 "{rsync_cmd} &\n",
                 "zt_pid=$!\n",
@@ -3397,7 +3467,7 @@ impl DirectCopySession {
             quoted_cfg = shell_quote(&cfg_path),
             quoted_lst = shell_quote(&list_path),
             quoted_cfg_body = shell_quote(cfg_body),
-            hex_list = hex_list,
+            write_list_block = write_list_block,
             rsync_cmd = rsync_cmd,
         );
 
@@ -3844,16 +3914,6 @@ async fn cleanup_runner_files(runner: &dyn DirectHost, cfg_path: &str, list_path
         .await;
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -3862,6 +3922,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::sftp::direct_copy::command::decode_files_from_write_script;
     use crate::ssh::connection::{ExecCapture, ExecStreamCapture};
     use crate::ssh::BoxFuture;
 
@@ -3950,6 +4011,7 @@ mod tests {
         rsync_behavior: Mutex<RsyncBehavior>,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
         race_mkdir_target: Mutex<Option<String>>,
+        pub exec_calls: std::sync::atomic::AtomicUsize,
         pub rsync_invocations: Mutex<Vec<String>>,
         pub last_files_from: Mutex<Vec<String>>,
     }
@@ -3975,6 +4037,7 @@ mod tests {
                 peer: Mutex::new(None),
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 race_mkdir_target: Mutex::new(None),
+                exec_calls: std::sync::atomic::AtomicUsize::new(0),
                 rsync_invocations: Mutex::new(Vec::new()),
                 last_files_from: Mutex::new(Vec::new()),
             })
@@ -4087,14 +4150,31 @@ mod tests {
         None
     }
 
-    fn decode_hex(hex: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        let bytes = hex.as_bytes();
-        let mut i = 0;
-        while i + 1 < bytes.len() {
-            let s = std::str::from_utf8(&bytes[i..i + 2]).unwrap();
-            out.push(u8::from_str_radix(s, 16).unwrap());
-            i += 2;
+    fn extract_all_shell_quoted(mut s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(start) = s.find('\'') {
+            let bytes = &s.as_bytes()[start + 1..];
+            let mut val = Vec::new();
+            let mut i = 0;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes[i..].starts_with(b"'\\''") {
+                        val.push(b'\'');
+                        i += 4;
+                        continue;
+                    }
+                    s = &s[start + 1 + i + 1..];
+                    closed = true;
+                    break;
+                }
+                val.push(bytes[i]);
+                i += 1;
+            }
+            out.push(String::from_utf8_lossy(&val).into_owned());
+            if !closed {
+                break;
+            }
         }
         out
     }
@@ -4119,6 +4199,7 @@ mod tests {
             cancel: &'a AtomicBool,
         ) -> BoxFuture<'a, Result<ExecCapture, crate::error::ZeetermError>> {
             Box::pin(async move {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
                 if self.is_closed() {
                     return Err(crate::error::ZeetermError::Shell(Reason::new(
                         rk::CONNECTION_CLOSED,
@@ -4224,10 +4305,25 @@ mod tests {
                     return Ok(ok_cap(format!("HOME={}\n", self.home_dir)));
                 }
 
-                if script.starts_with("# zt-op: realpath-boot\n") {
-                    let p = remote_path::normalize(&extract_quoted_var(script, "p=").unwrap());
+                if script.starts_with("# zt-op: realpath-boot-batch\n") {
                     let bid = self.boot_id.lock().unwrap().clone();
-                    return Ok(ok_cap(format!("REAL={p}\nBOOT={bid}\n")));
+                    let mut out = format!("BOOT={bid}\n");
+                    let lines: Vec<&str> = script.lines().collect();
+                    let mut i = 0;
+                    while i < lines.len() {
+                        if let Some(p_raw) = extract_quoted_var(lines[i], "p=") {
+                            let p = remote_path::normalize(&p_raw);
+                            if let Some(item_line) = lines
+                                .get(i + 2)
+                                .and_then(|l| l.strip_prefix("printf 'ITEM="))
+                            {
+                                let idx_s = item_line.split("\\t").next().unwrap_or("0");
+                                out.push_str(&format!("ITEM={idx_s}\t{p}\n"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    return Ok(ok_cap(out));
                 }
 
                 if script.starts_with("# zt-op: cleanup-runner-files\n") {
@@ -4285,49 +4381,95 @@ mod tests {
                     return Ok(ok_cap(""));
                 }
 
-                if script.starts_with("# zt-op: exclusive-mkdir\n") {
-                    let d = remote_path::normalize(&extract_quoted_var(script, "d=").unwrap());
-                    let owned = extract_quoted_var(script, "owned=").unwrap_or_default() == "1";
+                if script.starts_with("# zt-op: exclusive-mkdir-batch\n") {
                     let raced_opt = self.race_mkdir_target.lock().unwrap().take();
                     if let Some(raced) = raced_opt {
                         self.put_dir(&raced, 0o755, "other:other", 999);
                     }
-                    if owned {
-                        if let Some(node) = self.node(&d) {
-                            if node.kind == EntryKindTag::Symlink {
-                                return Ok(ok_cap("RESULT=SYMLINK\n"));
+                    let mut out = String::new();
+                    for line in script.lines() {
+                        let Some(rest) = line.strip_prefix("do_one ") else {
+                            continue;
+                        };
+                        let idx_s = rest.split_whitespace().next().unwrap();
+                        let quoted = extract_all_shell_quoted(rest);
+                        let d = remote_path::normalize(&quoted[0]);
+                        let owned = quoted[1] == "1";
+                        let mode = (!quoted[2].is_empty())
+                            .then(|| u32::from_str_radix(&quoted[2], 8).unwrap_or(0o755))
+                            .unwrap_or(0o755);
+                        if owned {
+                            if let Some(node) = self.node(&d) {
+                                if node.kind == EntryKindTag::Symlink {
+                                    out.push_str(&format!("ITEM={idx_s}|SYMLINK\n"));
+                                    break;
+                                }
+                                if node.kind == EntryKindTag::Dir {
+                                    out.push_str(&format!("ITEM={idx_s}|OK\n"));
+                                    continue;
+                                }
                             }
-                            if node.kind == EntryKindTag::Dir {
-                                return Ok(ok_cap("RESULT=OK\n"));
+                        }
+                        if self.node(&d).is_some() {
+                            out.push_str(&format!("ITEM={idx_s}|TAKEN\n"));
+                            break;
+                        }
+                        self.put_dir(&d, mode, "ops:ops", 200);
+                        out.push_str(&format!("ITEM={idx_s}|CREATED\n"));
+                    }
+                    return Ok(ok_cap(out));
+                }
+
+                if script.starts_with("# zt-op: chmod-top-dirs-batch\n") {
+                    for line in script.lines() {
+                        if !line.starts_with("if [ ! -L ") {
+                            continue;
+                        }
+                        let quoted = extract_all_shell_quoted(line);
+                        if quoted.len() >= 4 {
+                            let dir_p = remote_path::normalize(&quoted[0]);
+                            let mode = u32::from_str_radix(&quoted[2], 8).unwrap_or(0o755) & 0o0777;
+                            let mut fs = self.fs.lock().unwrap();
+                            if let Some(node) = fs.get_mut(&dir_p) {
+                                if node.kind == EntryKindTag::Dir {
+                                    node.mode = mode;
+                                }
                             }
                         }
                     }
-                    if self.node(&d).is_some() {
-                        return Ok(ok_cap("RESULT=TAKEN\n"));
-                    }
-                    self.put_dir(&d, 0o755, "ops:ops", 200);
-                    return Ok(ok_cap("RESULT=CREATED\n"));
+                    return Ok(ok_cap("CHMOD_OK=1\n"));
                 }
 
-                if script.starts_with("# zt-op: exclusive-link-file\n") {
-                    let st = remote_path::normalize(&extract_quoted_var(script, "st=").unwrap());
-                    let fn_p = remote_path::normalize(&extract_quoted_var(script, "fn=").unwrap());
-                    let Some(staged_node) = self.node(&st) else {
-                        return Ok(ok_cap("RESULT=MISSING_STAGE\n"));
-                    };
-                    if self.node(&fn_p).is_some() {
+                if script.starts_with("# zt-op: exclusive-link-batch\n") {
+                    let mut out = String::new();
+                    for line in script.lines() {
+                        let Some(rest) = line.strip_prefix("link_one ") else {
+                            continue;
+                        };
+                        let idx_s = rest.split_whitespace().next().unwrap();
+                        let quoted = extract_all_shell_quoted(rest);
+                        let st = remote_path::normalize(&quoted[0]);
+                        let fn_p = remote_path::normalize(&quoted[1]);
+                        let Some(staged_node) = self.node(&st) else {
+                            out.push_str(&format!("ITEM={idx_s}|MISSING_STAGE|\n"));
+                            break;
+                        };
+                        if self.node(&fn_p).is_some() {
+                            self.fs.lock().unwrap().remove(&st);
+                            out.push_str(&format!("ITEM={idx_s}|TAKEN|\n"));
+                            break;
+                        }
+                        let stamp = format!(
+                            "{}|{}|{}",
+                            staged_node.bytes.len(),
+                            staged_node.mtime,
+                            staged_node.ctime
+                        );
                         self.fs.lock().unwrap().remove(&st);
-                        return Ok(ok_cap("RESULT=TAKEN\n"));
+                        self.fs.lock().unwrap().insert(fn_p, staged_node);
+                        out.push_str(&format!("ITEM={idx_s}|LINKED|{stamp}\n"));
                     }
-                    let stamp_line = format!(
-                        "STAMP={}|{}|{}\n",
-                        staged_node.bytes.len(),
-                        staged_node.mtime,
-                        staged_node.ctime
-                    );
-                    self.fs.lock().unwrap().remove(&st);
-                    self.fs.lock().unwrap().insert(fn_p, staged_node);
-                    return Ok(ok_cap(format!("{stamp_line}RESULT=LINKED\n")));
+                    return Ok(ok_cap(out));
                 }
 
                 if script.starts_with("# zt-op: replace-verified-staged-file\n") {
@@ -4429,6 +4571,7 @@ mod tests {
             on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
         ) -> BoxFuture<'a, Result<ExecStreamCapture, crate::error::ZeetermError>> {
             Box::pin(async move {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
                 if self.is_closed() {
                     return Err(crate::error::ZeetermError::Shell(Reason::new(
                         rk::CONNECTION_CLOSED,
@@ -4456,20 +4599,10 @@ mod tests {
                         .find(|l| l.starts_with("for item in "))
                         .unwrap();
                     let raw_tops = &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
-                    let mut wanted_tops = Vec::new();
-                    let mut rest = raw_tops;
-                    while let Some(idx) = rest.find('\'') {
-                        let s = &rest[idx..];
-                        let val = extract_quoted_var(s, "").unwrap_or_default();
-                        if !val.is_empty() {
-                            wanted_tops.push(val);
-                        }
-                        if let Some(end) = s[1..].find('\'') {
-                            rest = &s[1 + end + 1..];
-                        } else {
-                            break;
-                        }
-                    }
+                    let wanted_top_set: HashSet<String> = extract_all_shell_quoted(raw_tops)
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect();
 
                     let root_prefix = if root == "/" {
                         "/".to_owned()
@@ -4505,20 +4638,18 @@ mod tests {
                         if rel.is_empty() {
                             continue;
                         }
-                        let matches_top = wanted_tops
-                            .iter()
-                            .any(|t| rel == t || rel.starts_with(&format!("{t}/")));
-                        if !matches_top {
+                        let top_seg = rel.split('/').next().unwrap_or(rel);
+                        if !wanted_top_set.contains(top_seg) {
                             continue;
                         }
-                        let code = match node.kind {
-                            EntryKindTag::File => "F",
-                            EntryKindTag::Dir => "D",
-                            EntryKindTag::Symlink => "L",
-                            EntryKindTag::Special => "S",
+                        let (code, mode_oct) = match node.kind {
+                            EntryKindTag::File => ("F", format!("{:o}", node.mode & 0o7777)),
+                            EntryKindTag::Dir => ("D", format!("{:o}", node.mode & 0o7777)),
+                            EntryKindTag::Symlink => ("L", "0".to_owned()),
+                            EntryKindTag::Special => ("S", "0".to_owned()),
                         };
                         let rec = format!(
-                            "{code}\0{rel}\0{}\0{}\0{}\0",
+                            "{code}\0./{rel}\0{}\0{}\0{}\0{mode_oct}\0",
                             node.bytes.len(),
                             node.mtime,
                             node.ctime
@@ -4548,12 +4679,8 @@ mod tests {
 
                 assert!(script.starts_with("# zt-op: run-rsync\n"));
                 let tag = extract_quoted_var(script, "ZT_TASK=").unwrap();
-                let hex = script
-                    .lines()
-                    .find(|l| l.contains("xargs -0"))
-                    .and_then(|l| extract_quoted_var(l, "printf '%s' "))
-                    .unwrap();
-                let raw_list = decode_hex(&hex);
+                let raw_list = decode_files_from_write_script(script)
+                    .expect("decode printf '%b' files-from script");
                 let entries: Vec<String> = raw_list
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
@@ -6791,5 +6918,175 @@ mod tests {
             .map(|c| c.top_name.as_str())
             .collect();
         assert_eq!(asked, ["b.txt"]);
+    }
+
+    /// H10（补丁原名 review_h7）：开了「保留权限」，新建的顶层目录也要带上源目录的权限（0700 不能变成 0755）。
+    #[tokio::test]
+    async fn review_h7_new_top_dir_keeps_source_mode_when_preserving_permissions() {
+        let (a, b) = review_pair();
+        a.put_dir("/srv/src/secret", 0o700, "ops:ops", 10);
+        a.put_file("/srv/src/secret/key.txt", b"k", 0o644, 10, 10);
+        let mut s = review_session(
+            "zt_h7",
+            &["secret"],
+            RsyncPreserveOptions {
+                preserve_mtime: false,
+                preserve_permissions: true,
+            },
+        );
+        let st = s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ep("srv-a", "198.51.100.1"),
+                b.as_ref(),
+                &ep("srv-b", "198.51.100.2"),
+                &|_| {},
+            )
+            .await;
+        assert_eq!(st, DirectJobState::Done);
+        assert_eq!(b.node("/data/dst/secret").unwrap().mode, 0o700);
+    }
+
+    /// H10 补充：改名顶层目录、只读带特殊位的源目录（02550 -> 先 0700 写入再改 0550），以及未开保留权限时行为不变。
+    #[tokio::test]
+    async fn h10_renamed_and_readonly_top_dir_modes_and_preserve_off_default() {
+        // 1. 源目录 0o2550（含 setgid 特殊位且自身无写权限）+ 顶层改名：先以 0700 建目录把子文件写完，再去掉特殊位改成 0o550
+        let (a, b) = review_pair();
+        a.put_dir("/srv/src/ro_pkg", 0o2550, "ops:ops", 10);
+        a.put_file("/srv/src/ro_pkg/readme.md", b"doc", 0o440, 10, 10);
+        b.put_dir("/data/dst/ro_pkg", 0o755, "ops:ops", 5);
+
+        let mut s = review_session(
+            "zt_h10_rename",
+            &["ro_pkg"],
+            RsyncPreserveOptions {
+                preserve_mtime: true,
+                preserve_permissions: true,
+            },
+        );
+        s.set_top_decision(
+            "ro_pkg",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename(
+                "ro_pkg_copy".to_owned(),
+            )),
+        );
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let st = s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await;
+        assert_eq!(st, DirectJobState::Done);
+        assert_eq!(b.node("/data/dst/ro_pkg_copy").unwrap().mode, 0o550);
+        assert_eq!(
+            b.node("/data/dst/ro_pkg_copy/readme.md").unwrap().bytes,
+            b"doc"
+        );
+
+        // 2. 未开启保留权限时：新建顶层目录保持目标端默认权限（0o755）
+        let (a2, b2) = review_pair();
+        a2.put_dir("/srv/src/secret", 0o700, "ops:ops", 10);
+        a2.put_file("/srv/src/secret/key.txt", b"k", 0o600, 10, 10);
+        let mut s2 = review_session(
+            "zt_h10_off",
+            &["secret"],
+            RsyncPreserveOptions {
+                preserve_mtime: false,
+                preserve_permissions: false,
+            },
+        );
+        assert_eq!(
+            s2.run(
+                &DirectRouteCache::new(),
+                a2.as_ref(),
+                &ea,
+                b2.as_ref(),
+                &eb,
+                &|_| {}
+            )
+            .await,
+            DirectJobState::Done
+        );
+        assert_eq!(b2.node("/data/dst/secret").unwrap().mode, 0o755);
+    }
+
+    /// H11：1,000 个顶层文件远端命令总次数必须有严格上限（批量落位而非逐文件往返），且 10,000 个顶层文件的准备与传输不卡顿。
+    #[tokio::test]
+    async fn h11_1000_top_files_command_budget_and_10000_top_files_fast_planning() {
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+
+        // 1. 1,000 个顶层文件：全程双端总命令次数上限 <= 35（旧实现 > 1,015 次）
+        {
+            let (a, b) = review_pair();
+            let mut tops = Vec::with_capacity(1_000);
+            for i in 0..1_000usize {
+                let name = format!("top_{i:04}.txt");
+                a.put_file(&format!("/srv/src/{name}"), b"payload", 0o644, 10, 10);
+                tops.push(name);
+            }
+            let top_refs: Vec<&str> = tops.iter().map(String::as_str).collect();
+            let mut s = review_session("zt_h11_1k", &top_refs, RsyncPreserveOptions::default());
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert_eq!(st, DirectJobState::Done);
+            assert_eq!(s.snapshot().done_files, 1_000);
+            let total_cmds =
+                a.exec_calls.load(Ordering::SeqCst) + b.exec_calls.load(Ordering::SeqCst);
+            assert!(
+                total_cmds <= 35,
+                "1000 个顶层文件必须批量执行，双端总远端命令数预期 <= 35，实际 {total_cmds}"
+            );
+        }
+
+        // 2. 10,000 个顶层文件：按顶层名预分组消除 O(N^2) 后，完整准备与内存假传输必须在 3 秒内跑完
+        {
+            let (a, b) = review_pair();
+            let mut tops = Vec::with_capacity(10_000);
+            for i in 0..10_000usize {
+                let name = format!("item_{i:05}.bin");
+                a.put_file(&format!("/srv/src/{name}"), b"x", 0o644, 10, 10);
+                tops.push(name);
+            }
+            let top_refs: Vec<&str> = tops.iter().map(String::as_str).collect();
+            let started = std::time::Instant::now();
+            let mut s = review_session("zt_h11_10k", &top_refs, RsyncPreserveOptions::default());
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            let elapsed = started.elapsed();
+            assert_eq!(st, DirectJobState::Done);
+            assert_eq!(s.snapshot().done_files, 10_000);
+            let total_cmds =
+                a.exec_calls.load(Ordering::SeqCst) + b.exec_calls.load(Ordering::SeqCst);
+            assert!(
+                total_cmds <= 85,
+                "10000 个顶层文件双端总远端命令数预期 <= 85，实际 {total_cmds}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "10000 个顶层文件准备与执行不应卡顿，实际耗时 {elapsed:?}"
+            );
+        }
     }
 }

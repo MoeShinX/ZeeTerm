@@ -186,6 +186,85 @@ pub fn encode_files_from_zero(entries: &[String]) -> Result<Vec<u8>, Reason> {
     Ok(out)
 }
 
+/// H7：单次 `printf '%b'` 写入的最大原始字节数（4096 字节），彻底绕开 `xargs` 128 KiB 单参数上限与外部进程开销。
+pub const MAX_FILES_FROM_CHUNK_BYTES: usize = 4096;
+
+/// 把一块原始字节编码为单引号安全的 POSIX `printf '%b'` 字面量：
+/// - 除 `'`（`0x27`）和 `\`（`0x5C`）之外的可打印 ASCII（`0x20..=0x7E`）原样写出；
+/// - 其余所有字节（含 `\0`、`\n`、`'`、`\`、UTF-8 多字节）一律编码为 4 字符 `\0ooo`（三位八进制），
+///   由于 POSIX `%b` 在 `\0` 后最多消费 3 位八进制数字，紧跟 `'0'..'7'` 也不会粘连。
+pub fn encode_printf_b_chunk(raw_chunk: &[u8]) -> String {
+    let mut out = String::with_capacity(raw_chunk.len() * 2);
+    for &b in raw_chunk {
+        if (0x20..=0x7E).contains(&b) && b != b'\'' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            out.push('\\');
+            out.push('0');
+            out.push((b'0' + ((b >> 6) & 0x07)) as char);
+            out.push((b'0' + ((b >> 3) & 0x07)) as char);
+            out.push((b'0' + (b & 0x07)) as char);
+        }
+    }
+    out
+}
+
+/// H7：生成把 `--files-from` 原始字节流写入 `"$lst"` 的纯 POSIX shell 内建命令块（不经过 `xargs` 或 `sed`）。
+pub fn build_files_from_write_script(raw_list: &[u8]) -> String {
+    let mut script = String::from("(\n  umask 077\n  set -C\n  exec > \"$lst\" || exit 93\n");
+    for chunk in raw_list.chunks(MAX_FILES_FROM_CHUNK_BYTES) {
+        let escaped = encode_printf_b_chunk(chunk);
+        script.push_str("  # zt-list-chunk\n  printf '%b' '");
+        script.push_str(&escaped);
+        script.push_str("' || exit 93\n");
+    }
+    script.push_str(") || exit 93\n");
+    script
+}
+
+/// 从 [`build_files_from_write_script`] 生成的脚本中还原原始 `--files-from` 字节流（供纯内存假执行器与单测核对使用）。
+pub fn decode_files_from_write_script(script: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut found_subshell = false;
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed == "exec > \"$lst\" || exit 93" {
+            found_subshell = true;
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("printf '%b' '") else {
+            continue;
+        };
+        let body = rest.strip_suffix("' || exit 93")?;
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 4 >= bytes.len() || bytes[i + 1] != b'0' {
+                    return None;
+                }
+                let d0 = bytes[i + 2];
+                let d1 = bytes[i + 3];
+                let d2 = bytes[i + 4];
+                if !(b'0'..=b'7').contains(&d0)
+                    || !(b'0'..=b'7').contains(&d1)
+                    || !(b'0'..=b'7').contains(&d2)
+                {
+                    return None;
+                }
+                let val =
+                    u16::from(d0 - b'0') * 64 + u16::from(d1 - b'0') * 8 + u16::from(d2 - b'0');
+                out.push(u8::try_from(val).ok()?);
+                i += 5;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    found_subshell.then_some(out)
+}
+
 /// 拼装单趟 `rsync` 命令所需的全部参数。
 #[derive(Debug, Clone)]
 pub struct RsyncCommandParams {
@@ -459,5 +538,80 @@ mod tests {
                 "existing/new_sub/deep/file2.txt".to_owned(),
             ]
         );
+    }
+
+    /// H7 真跑脚本：10,000 条含中文、换行、`$()`、反引号、反斜杠、引号、`%`、`-` 开头及八进制边界的路径，
+    /// 经生成的分段 `printf '%b'` 脚本交给真实 POSIX `sh` 执行后，读回字节流逐字节完全一致。
+    #[test]
+    fn h7_real_sh_chunked_printf_b_writes_10000_entries_byte_for_byte() {
+        let mut entries = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let entry = match i % 10 {
+                0 => format!("中文目录/子项_{i:05}/报告 2026.txt"),
+                1 => format!("dir_{i:05}/line1\nline2_{i}.bin"),
+                2 => format!("dir_{i:05}/$(touch /tmp/never_run_{i}).dat"),
+                3 => format!("dir_{i:05}/`echo nope_{i}`/file.log"),
+                4 => format!("dir_{i:05}/back\\slash\\077\\file_{i}.txt"),
+                5 => format!("dir_{i:05}/it's \"quoted\" %s%b_{i}.cfg"),
+                6 => format!("-dash-dir-{i:05}/--option-file.txt"),
+                7 => format!("0007_{i:05}/7777_octal_boundary.bin"),
+                8 => format!("  leading_and_trailing_spaces_{i:05} / file "),
+                _ => format!(
+                    "batch_{:02}/shard_{:03}/item_{i:05}.tar.gz",
+                    i % 50,
+                    i % 200
+                ),
+            };
+            entries.push(entry);
+        }
+        let expected_raw = encode_files_from_zero(&entries).expect("encode 10000 entries");
+        assert!(
+            expected_raw.len() > 350_000,
+            "10000 条清单应远超旧 xargs 32KB 上限，实际 {} B",
+            expected_raw.len()
+        );
+
+        let write_block = build_files_from_write_script(&expected_raw);
+        assert!(!write_block.contains("xargs"));
+        assert!(!write_block.contains("sed "));
+        assert_eq!(
+            decode_files_from_write_script(&write_block).as_deref(),
+            Some(expected_raw.as_slice())
+        );
+
+        let Some(tmp) = crate::sftp::direct_copy::real_sh::PosixTempDir::try_new() else {
+            return;
+        };
+        let lst_posix = format!("{}/files_from_10k.lst", tmp.posix_path);
+        let full_script = format!(
+            "LC_ALL=C\nexport LC_ALL\nlst={}\n{write_block}chmod 600 -- \"$lst\" || exit 94\n",
+            shell_quote(&lst_posix),
+        );
+        let cap = tmp.host().run_sync(&full_script);
+        assert_eq!(
+            cap.exit_code,
+            Some(0),
+            "真实 sh 写 1 万条清单失败: exit={:?}, stderr={}",
+            cap.exit_code,
+            cap.stderr
+        );
+
+        // 通过真实 sh 把写入的文件转成无损 hex 读回，逐字节严格核对（含 NUL 与 \n，不受文本换行转换影响）
+        let read_back = tmp.host().run_sync(&format!(
+            "od -An -tx1 -v -- {} | tr -d ' \\t\\r\\n'",
+            shell_quote(&lst_posix),
+        ));
+        assert_eq!(read_back.exit_code, Some(0));
+        let hex = read_back.stdout.trim();
+        assert_eq!(hex.len(), expected_raw.len() * 2);
+        let mut actual_raw = Vec::with_capacity(expected_raw.len());
+        let hb = hex.as_bytes();
+        let mut idx = 0;
+        while idx + 1 < hb.len() {
+            let byte_str = std::str::from_utf8(&hb[idx..idx + 2]).unwrap();
+            actual_raw.push(u8::from_str_radix(byte_str, 16).unwrap());
+            idx += 2;
+        }
+        assert_eq!(actual_raw, expected_raw, "1 万条清单读回必须逐字节完全一致");
     }
 }

@@ -60,19 +60,23 @@ pub(crate) async fn scan_remote_entries_streaming(
             "root={quoted_root}\n",
             "if [ ! -d \"$root\" ]; then exit 0; fi\n",
             "cd -- \"$root\" || exit 2\n",
+            "scan_err=0\n",
             "for item in {tops}; do\n",
-            "  if [ ! -e \"$item\" ] && [ ! -L \"$item\" ]; then continue; fi\n",
-            "  if [ -L \"$item\" ]; then\n",
-            "    printf 'L\\0%s\\00\\00\\00\\0' \"$item\"\n",
-            "  elif [ -d \"$item\" ]; then\n",
-            "    find -- \"$item\" \\( -type l -printf 'L\\0%p\\00\\00\\00\\0' \\) -o \\( -type d -printf 'D\\0%p\\00\\00\\00\\0' \\) -o \\( -type f -printf 'F\\0%p\\0%s\\0%Ts\\0%Cs\\0' \\) -o \\( -printf 'S\\0%p\\00\\00\\00\\0' \\)\n",
-            "  elif [ -f \"$item\" ]; then\n",
-            "    stat -c 'F|%n|%s|%Y|%Z' -- \"$item\" | tr '|' '\\0'\n",
-            "    printf '\\0'\n",
+            "  rel=\"./$item\"\n",
+            "  if [ ! -e \"$rel\" ] && [ ! -L \"$rel\" ]; then continue; fi\n",
+            "  if [ -d \"$rel\" ] && [ ! -L \"$rel\" ]; then\n",
+            "    if ! find \"$rel\" \\( -type l -printf 'L\\000%p\\0000\\0000\\0000\\0000\\000' \\) -o \\( -type d -printf 'D\\000%p\\0000\\000%T@\\000%C@\\000%m\\000' \\) -o \\( -type f -printf 'F\\000%p\\000%s\\000%T@\\000%C@\\000%m\\000' \\) -o \\( -printf 'S\\000%p\\0000\\0000\\0000\\0000\\000' \\); then\n",
+            "      printf 'scan failed under %s\\n' \"$item\" >&2\n",
+            "      scan_err=1\n",
+            "    fi\n",
             "  else\n",
-            "    printf 'S\\0%s\\00\\00\\00\\0' \"$item\"\n",
+            "    if ! find \"$rel\" -maxdepth 0 \\( -type l -printf 'L\\000%p\\0000\\0000\\0000\\0000\\000' \\) -o \\( -type f -printf 'F\\000%p\\000%s\\000%T@\\000%C@\\000%m\\000' \\) -o \\( -printf 'S\\000%p\\0000\\0000\\0000\\0000\\000' \\); then\n",
+            "      printf 'scan failed on %s\\n' \"$item\" >&2\n",
+            "      scan_err=1\n",
+            "    fi\n",
             "  fi\n",
             "done\n",
+            "exit \"$scan_err\"\n",
         ),
         quoted_root = shell_quote(root),
         tops = quoted_tops.join(" "),
@@ -150,6 +154,12 @@ pub(crate) async fn scan_remote_entries_streaming(
         ));
     }
 
+    parser
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .finish(host_label)
+        .map_err(SessionStepError::Failed)?;
+
     let entries = collected.into_inner().unwrap_or_else(|p| p.into_inner());
     if let Some(cb) = on_scan_progress {
         cb(DirectScanProgress {
@@ -158,112 +168,6 @@ pub(crate) async fn scan_remote_entries_streaming(
         });
     }
     Ok(entries)
-}
-
-/// 独占创建新顶层目录（P3 第 4 条）：
-/// - 若 `already_owned_by_task` 为假：执行原子 `mkdir -- "$dir"`（绝不用 `-p`）；如果发现目录已存在（被别人抢先创建），
-///   立刻返回 `DIRECT_EXCLUSIVE_TARGET_TAKEN` 停下重问，绝不悄悄合并进去；
-/// - 若 `already_owned_by_task` 为真（上一轮就是本次任务建的，这次是重试）：确认它仍是真目录（非符号链接）即可继续写入。
-pub(crate) async fn exclusive_mkdir_top_dir(
-    target_host: &dyn DirectHost,
-    target_label: &str,
-    dir_path: &str,
-    already_owned_by_task: bool,
-    preserve_mode: Option<u32>,
-    cancel: &AtomicBool,
-) -> Result<(), SessionStepError> {
-    if cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if target_host.is_closed() {
-        return Err(SessionStepError::Disconnected);
-    }
-
-    let mode_octal = preserve_mode
-        .map(|m| format!("{:o}", m & 0o0777))
-        .unwrap_or_default();
-    let script = format!(
-        concat!(
-            "# zt-op: exclusive-mkdir\n",
-            "LC_ALL=C\n",
-            "export LC_ALL\n",
-            "d={quoted_dir}\n",
-            "owned={owned_flag}\n",
-            "mode={quoted_mode}\n",
-            "if [ \"$owned\" = '1' ]; then\n",
-            "  if [ -L \"$d\" ]; then printf 'RESULT=SYMLINK\\n'; exit 0; fi\n",
-            "  if [ -d \"$d\" ]; then printf 'RESULT=OK\\n'; exit 0; fi\n",
-            "fi\n",
-            "if mkdir -- \"$d\" 2>/dev/null; then\n",
-            "  if [ -n \"$mode\" ]; then chmod \"$mode\" -- \"$d\" 2>/dev/null || true; fi\n",
-            "  printf 'RESULT=CREATED\\n'\n",
-            "else\n",
-            "  if [ -e \"$d\" ] || [ -L \"$d\" ]; then\n",
-            "    printf 'RESULT=TAKEN\\n'\n",
-            "  else\n",
-            "    printf 'RESULT=ERR\\n'\n",
-            "  fi\n",
-            "fi\n",
-        ),
-        quoted_dir = shell_quote(dir_path),
-        owned_flag = if already_owned_by_task { "'1'" } else { "'0'" },
-        quoted_mode = shell_quote(&mode_octal),
-    );
-
-    let cap = target_host
-        .exec_script(&script, Duration::from_secs(15), cancel)
-        .await
-        .map_err(|_| {
-            if target_host.is_closed() {
-                SessionStepError::Disconnected
-            } else {
-                SessionStepError::Failed(
-                    Reason::new(
-                        rk::DIRECT_EXEC_FAILED,
-                        format!("在 {target_label} 上创建目录 {dir_path} 失败"),
-                    )
-                    .with("host", target_label)
-                    .with("detail", "exclusive mkdir failed"),
-                )
-            }
-        })?;
-    if cap.cancelled || cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if cap.timed_out {
-        return Err(SessionStepError::Disconnected);
-    }
-    if cap.stdout.contains("RESULT=CREATED") || cap.stdout.contains("RESULT=OK") {
-        return Ok(());
-    }
-    if cap.stdout.contains("RESULT=SYMLINK") {
-        return Err(SessionStepError::Failed(
-            Reason::new(
-                rk::DIRECT_TARGET_SYMLINK_DIR,
-                format!("目标路径上存在符号链接目录（{dir_path}），已拒绝传输"),
-            )
-            .with("path", dir_path),
-        ));
-    }
-    if cap.stdout.contains("RESULT=TAKEN") {
-        return Err(SessionStepError::Failed(
-            Reason::new(
-                rk::DIRECT_EXCLUSIVE_TARGET_TAKEN,
-                format!(
-                    "目标 {dir_path} 在开始传输前已被其他操作创建，已停止传输，请重新选择同名处理方式"
-                ),
-            )
-            .with("target", dir_path),
-        ));
-    }
-    Err(SessionStepError::Failed(
-        Reason::new(
-            rk::DIRECT_EXEC_FAILED,
-            format!("在 {target_label} 上创建目录 {dir_path} 失败"),
-        )
-        .with("host", target_label)
-        .with("detail", cap.stderr.trim().to_owned()),
-    ))
 }
 
 pub(crate) fn parse_stamp_spec(spec: &str) -> Option<FileStamp> {
@@ -311,13 +215,8 @@ pub(crate) fn parse_sec_nsec(raw: &str) -> Option<(i64, u32)> {
     }
 }
 
-/// 顶层新文件 / 改名文件的独占无覆盖落位（P3 第 4 条、H5、H17 与 H13.5）：
-/// - 必须使用 `ln -T -- "$st" "$fn"`，将最后一个参数严格视为准确目标文件名：
-///   即使别人抢先在同一路径建了**目录**或**指向目录的符号链接**，`ln -T` 也必定失败而绝不会把文件塞进该目录里；
-/// - 落位成功后立即读回落地文件的 `(size, mtime, ctime)` 快照，供会话当场写入 `CompletionLedger`（H5：落位成功一个就记一个）；
-/// - 若因目标已存在（文件、目录、链接）失败：删掉 `staged_path`、保留目标原样不动，返回 `DIRECT_EXCLUSIVE_TARGET_TAKEN`；
-/// - 若目标并不存在但 `ln -T` 失败（如目标文件系统不支持硬链接，H13.5）：**保留 `staged_path` 暂存文件给重试用**，
-///   并返回 `DIRECT_LINK_UNSUPPORTED` 明确说明原因。
+/// 单文件独占落位入口（单测辅助，直接走 [`exclusive_link_staged_files_batch`] 真实批处理脚本）。
+#[cfg(test)]
 pub(crate) async fn exclusive_link_staged_file(
     target_host: &dyn DirectHost,
     target_label: &str,
@@ -325,153 +224,585 @@ pub(crate) async fn exclusive_link_staged_file(
     final_path: &str,
     cancel: &AtomicBool,
 ) -> Result<Option<FileStamp>, SessionStepError> {
-    if cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
+    let reqs = [ExclusiveLinkRequest {
+        src_name: "single".to_owned(),
+        staged_path: staged_path.to_owned(),
+        final_path: final_path.to_owned(),
+    }];
+    let (linked, err_opt) =
+        exclusive_link_staged_files_batch(target_host, target_label, &reqs, cancel).await;
+    if let Some((_, err)) = err_opt {
+        return Err(err);
     }
-    if target_host.is_closed() {
-        return Err(SessionStepError::Disconnected);
-    }
-
-    let script = format!(
-        concat!(
-            "# zt-op: exclusive-link-file\n",
-            "LC_ALL=C\n",
-            "export LC_ALL\n",
-            "st={quoted_staged}\n",
-            "fn={quoted_final}\n",
-            "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then printf 'RESULT=MISSING_STAGE\\n'; exit 0; fi\n",
-            "if err_msg=$(ln -T -- \"$st\" \"$fn\" 2>&1); then\n",
-            "  rm -f -- \"$st\" 2>/dev/null || true\n",
-            "  stamp=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
-            "  if [ -n \"$stamp\" ]; then printf 'STAMP=%s\\n' \"$stamp\"; fi\n",
-            "  printf 'RESULT=LINKED\\n'\n",
-            "else\n",
-            "  if [ -e \"$fn\" ] || [ -L \"$fn\" ]; then\n",
-            "    rm -f -- \"$st\" 2>/dev/null || true\n",
-            "    printf 'RESULT=TAKEN\\n'\n",
-            "  else\n",
-            "    clean_err=$(printf '%s' \"$err_msg\" | tr '\\r\\n' '  ')\n",
-            "    printf 'RESULT=LINK_UNSUPPORTED\\nDETAIL=%s\\n' \"$clean_err\"\n",
-            "  fi\n",
-            "fi\n",
-        ),
-        quoted_staged = shell_quote(staged_path),
-        quoted_final = shell_quote(final_path),
-    );
-
-    let cap = target_host
-        .exec_script(&script, Duration::from_secs(15), cancel)
-        .await
-        .map_err(|_| {
-            if target_host.is_closed() {
-                SessionStepError::Disconnected
-            } else {
-                SessionStepError::Failed(
-                    Reason::new(
-                        rk::DIRECT_EXEC_FAILED,
-                        format!("在 {target_label} 上落盘文件 {final_path} 失败"),
-                    )
-                    .with("host", target_label)
-                    .with("detail", "exclusive link failed"),
-                )
-            }
-        })?;
-    if cap.cancelled || cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if cap.timed_out {
-        return Err(SessionStepError::Disconnected);
-    }
-    if cap.stdout.contains("RESULT=LINKED") {
-        let parsed_stamp = cap
-            .stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("STAMP="))
-            .and_then(parse_stamp_spec);
-        return Ok(parsed_stamp);
-    }
-    if cap.stdout.contains("RESULT=TAKEN") {
-        return Err(SessionStepError::Failed(
-            Reason::new(
-                rk::DIRECT_EXCLUSIVE_TARGET_TAKEN,
-                format!(
-                    "目标 {final_path} 在开始传输前已被其他操作创建，已停止传输，请重新选择同名处理方式"
-                ),
-            )
-            .with("target", final_path),
-        ));
-    }
-    if cap.stdout.contains("RESULT=LINK_UNSUPPORTED") {
-        let raw_detail = cap
-            .stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("DETAIL="))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("hard link failed");
-        return Err(SessionStepError::Failed(
-            Reason::new(
-                rk::DIRECT_LINK_UNSUPPORTED,
-                format!(
-                    "在 {target_label} 上为 {final_path} 创建硬链接落盘失败（目标文件系统可能不支持硬链接：{raw_detail}），暂存文件已保留供重试"
-                ),
-            )
-            .with("host", target_label)
-            .with("target", final_path)
-            .with("detail", raw_detail.to_owned()),
-        ));
-    }
-    Err(SessionStepError::Failed(
-        Reason::new(
-            rk::DIRECT_EXEC_FAILED,
-            format!("在 {target_label} 上落盘文件 {final_path} 失败"),
-        )
-        .with("host", target_label)
-        .with("detail", cap.stdout.trim().to_owned()),
-    ))
+    Ok(linked.into_iter().next().and_then(|(_, st)| st))
 }
 
-/// 解析远端路径的真实位置（`readlink -f` / `realpath`）及 `boot_id`，用于防同机/共享存储复制进自己里面（P3 第 7 条）。
+/// H11：批量解析多个远端路径的真实位置（`readlink -f` / `realpath`）及 `boot_id`（每批最多 200 个，批间可取消）。
+pub(crate) async fn resolve_remote_realpaths_and_boot_id_batch(
+    host: &dyn DirectHost,
+    paths: &[String],
+    cancel: &AtomicBool,
+) -> Option<(Vec<String>, String)> {
+    if paths.is_empty() {
+        return Some((Vec::new(), String::new()));
+    }
+    if host.is_closed() || cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut resolved = vec![String::new(); paths.len()];
+    let mut boot_id = String::new();
+
+    for (chunk_idx, chunk) in paths.chunks(200).enumerate() {
+        if host.is_closed() || cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let base = chunk_idx * 200;
+        let mut body = String::from(concat!(
+            "# zt-op: realpath-boot-batch\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "bid=''\n",
+            "if [ -r /proc/sys/kernel/random/boot_id ]; then\n",
+            "  bid=$(tr -d ' \\t\\r\\n' </proc/sys/kernel/random/boot_id 2>/dev/null)\n",
+            "fi\n",
+            "printf 'BOOT=%s\\n' \"$bid\"\n",
+        ));
+        for (offset, path) in chunk.iter().enumerate() {
+            let idx = base + offset;
+            body.push_str(&format!(
+                "p={q}\nrp=$(readlink -f -- \"$p\" 2>/dev/null || realpath -- \"$p\" 2>/dev/null || printf '%s' \"$p\")\nprintf 'ITEM={idx}\\t%s\\n' \"$rp\"\n",
+                q = shell_quote(path),
+            ));
+        }
+        let cap = host
+            .exec_script(&body, Duration::from_secs(15), cancel)
+            .await
+            .ok()?;
+        if cap.exit_code != Some(0) || cap.timed_out || cap.cancelled {
+            return None;
+        }
+        for line in cap.stdout.lines() {
+            if let Some(v) = line.strip_prefix("BOOT=") {
+                if boot_id.is_empty() {
+                    boot_id = v.trim().to_owned();
+                }
+            } else if let Some(rest) = line.strip_prefix("ITEM=") {
+                if let Some((idx_s, rp)) = rest.split_once('\t') {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        if idx < resolved.len() {
+                            resolved[idx] = rp.trim().to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if resolved.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    Some((resolved, boot_id))
+}
+
+/// 批量独占创建顶层目录的请求项：`((src_top, dir_abs), already_owned_by_task, initial_mode)`。
+pub(crate) struct ExclusiveMkdirRequest {
+    pub src_top: String,
+    pub dir_path: String,
+    pub already_owned_by_task: bool,
+    pub initial_mode: Option<u32>,
+}
+
+/// H11 + H10：批量独占创建新顶层目录 / 改名顶层目录（每批最多 200 个，批间可取消）。
+/// 返回已成功确认/创建的 `dir_path` 列表，以及（若中途某一项遇到 `TAKEN` / `SYMLINK` / `ERR`）对应的 `(src_top, SessionStepError)`。
+pub(crate) async fn exclusive_mkdir_top_dirs_batch(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    requests: &[ExclusiveMkdirRequest],
+    cancel: &AtomicBool,
+) -> (Vec<String>, Option<(String, SessionStepError)>) {
+    let mut created_dirs = Vec::with_capacity(requests.len());
+    if requests.is_empty() {
+        return (created_dirs, None);
+    }
+
+    for (chunk_idx, chunk) in requests.chunks(200).enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return (
+                created_dirs,
+                Some((String::new(), SessionStepError::Cancelled)),
+            );
+        }
+        if target_host.is_closed() {
+            return (
+                created_dirs,
+                Some((String::new(), SessionStepError::Disconnected)),
+            );
+        }
+        let base = chunk_idx * 200;
+        let mut script = String::from(concat!(
+            "# zt-op: exclusive-mkdir-batch\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "do_one() {\n",
+            "  idx=\"$1\"; d=\"$2\"; owned=\"$3\"; mode=\"$4\"\n",
+            "  if [ \"$owned\" = '1' ]; then\n",
+            "    if [ -L \"$d\" ]; then printf 'ITEM=%s|SYMLINK\\n' \"$idx\"; return 1; fi\n",
+            "    if [ -d \"$d\" ]; then printf 'ITEM=%s|OK\\n' \"$idx\"; return 0; fi\n",
+            "  fi\n",
+            "  if mkdir -- \"$d\" 2>/dev/null; then\n",
+            "    if [ -n \"$mode\" ]; then chmod \"$mode\" -- \"$d\" 2>/dev/null || true; fi\n",
+            "    printf 'ITEM=%s|CREATED\\n' \"$idx\"\n",
+            "    return 0\n",
+            "  else\n",
+            "    if [ -e \"$d\" ] || [ -L \"$d\" ]; then\n",
+            "      printf 'ITEM=%s|TAKEN\\n' \"$idx\"\n",
+            "    else\n",
+            "      printf 'ITEM=%s|ERR\\n' \"$idx\"\n",
+            "    fi\n",
+            "    return 1\n",
+            "  fi\n",
+            "}\n",
+        ));
+        for (offset, req) in chunk.iter().enumerate() {
+            let idx = base + offset;
+            let mode_octal = req
+                .initial_mode
+                .map(|m| format!("{:o}", m & 0o0777))
+                .unwrap_or_default();
+            script.push_str(&format!(
+                "do_one {idx} {qd} {owned} {qm} || exit 0\n",
+                qd = shell_quote(&req.dir_path),
+                owned = if req.already_owned_by_task {
+                    "'1'"
+                } else {
+                    "'0'"
+                },
+                qm = shell_quote(&mode_octal),
+            ));
+        }
+
+        let cap = match target_host
+            .exec_script(&script, Duration::from_secs(30), cancel)
+            .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                let err = if target_host.is_closed() {
+                    SessionStepError::Disconnected
+                } else {
+                    SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_EXEC_FAILED,
+                            format!("在 {target_label} 上创建目标目录失败"),
+                        )
+                        .with("host", target_label)
+                        .with("detail", "exclusive mkdir batch failed"),
+                    )
+                };
+                return (created_dirs, Some((String::new(), err)));
+            }
+        };
+        if cap.cancelled || cancel.load(Ordering::SeqCst) {
+            return (
+                created_dirs,
+                Some((String::new(), SessionStepError::Cancelled)),
+            );
+        }
+        if cap.timed_out {
+            return (
+                created_dirs,
+                Some((String::new(), SessionStepError::Disconnected)),
+            );
+        }
+
+        let mut handled_in_chunk = 0usize;
+        for line in cap.stdout.lines() {
+            let Some(rest) = line.strip_prefix("ITEM=") else {
+                continue;
+            };
+            let Some((idx_s, status)) = rest.split_once('|') else {
+                continue;
+            };
+            let Ok(idx) = idx_s.parse::<usize>() else {
+                continue;
+            };
+            let Some(req) = requests.get(idx) else {
+                continue;
+            };
+            match status.trim() {
+                "CREATED" | "OK" => {
+                    created_dirs.push(req.dir_path.clone());
+                    handled_in_chunk += 1;
+                }
+                "SYMLINK" => {
+                    return (
+                        created_dirs,
+                        Some((
+                            req.src_top.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_TARGET_SYMLINK_DIR,
+                                    format!(
+                                        "目标路径上存在符号链接目录（{}），已拒绝传输",
+                                        req.dir_path
+                                    ),
+                                )
+                                .with("path", &req.dir_path),
+                            ),
+                        )),
+                    );
+                }
+                "TAKEN" => {
+                    return (
+                        created_dirs,
+                        Some((
+                            req.src_top.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_EXCLUSIVE_TARGET_TAKEN,
+                                    format!(
+                                        "目标 {} 在开始传输前已被其他操作创建，已停止传输，请重新选择同名处理方式",
+                                        req.dir_path
+                                    ),
+                                )
+                                .with("target", &req.dir_path),
+                            ),
+                        )),
+                    );
+                }
+                _ => {
+                    return (
+                        created_dirs,
+                        Some((
+                            req.src_top.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_EXEC_FAILED,
+                                    format!("在 {target_label} 上创建目录 {} 失败", req.dir_path),
+                                )
+                                .with("host", target_label)
+                                .with("detail", cap.stderr.trim().to_owned()),
+                            ),
+                        )),
+                    );
+                }
+            }
+        }
+        if handled_in_chunk != chunk.len() {
+            let failed_req = &chunk[handled_in_chunk.min(chunk.len() - 1)];
+            return (
+                created_dirs,
+                Some((
+                    failed_req.src_top.clone(),
+                    SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_EXEC_FAILED,
+                            format!("在 {target_label} 上创建目录 {} 失败", failed_req.dir_path),
+                        )
+                        .with("host", target_label)
+                        .with("detail", cap.stderr.trim().to_owned()),
+                    ),
+                )),
+            );
+        }
+    }
+
+    (created_dirs, None)
+}
+
+/// H10 + H11：传输完目录内文件后，批量将新建/改名顶层目录的权限设为源目录权限（去掉 `setuid`/`setgid`/`sticky` 特殊位）。
+pub(crate) async fn chmod_top_dirs_batch(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    dir_modes: &[(String, u32)],
+    cancel: &AtomicBool,
+) -> Result<(), SessionStepError> {
+    if dir_modes.is_empty() {
+        return Ok(());
+    }
+    for chunk in dir_modes.chunks(200) {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SessionStepError::Cancelled);
+        }
+        if target_host.is_closed() {
+            return Err(SessionStepError::Disconnected);
+        }
+        let mut script = String::from(concat!(
+            "# zt-op: chmod-top-dirs-batch\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+        ));
+        for (dir_abs, raw_mode) in chunk {
+            let safe_mode = format!("{:04o}", raw_mode & 0o0777);
+            script.push_str(&format!(
+                "if [ ! -L {qd} ] && [ -d {qd} ]; then chmod {qm} -- {qd} || exit 2; fi\n",
+                qd = shell_quote(dir_abs),
+                qm = shell_quote(&safe_mode),
+            ));
+        }
+        script.push_str("printf 'CHMOD_OK=1\\n'\n");
+        let cap = target_host
+            .exec_script(&script, Duration::from_secs(15), cancel)
+            .await
+            .map_err(|_| {
+                if target_host.is_closed() {
+                    SessionStepError::Disconnected
+                } else {
+                    SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_EXEC_FAILED,
+                            format!("在 {target_label} 上设置新建顶层目录权限失败"),
+                        )
+                        .with("host", target_label)
+                        .with("detail", "chmod top dirs failed"),
+                    )
+                }
+            })?;
+        if cap.cancelled || cancel.load(Ordering::SeqCst) {
+            return Err(SessionStepError::Cancelled);
+        }
+        if cap.timed_out {
+            return Err(SessionStepError::Disconnected);
+        }
+        if cap.exit_code != Some(0) {
+            return Err(SessionStepError::Failed(
+                Reason::new(
+                    rk::DIRECT_EXEC_FAILED,
+                    format!(
+                        "在 {target_label} 上设置新建顶层目录权限失败：{}",
+                        cap.stderr.trim()
+                    ),
+                )
+                .with("host", target_label)
+                .with("detail", cap.stderr.trim().to_owned()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 批量顶层文件独占 `ln -T` 落位请求项。
+pub(crate) struct ExclusiveLinkRequest {
+    pub src_name: String,
+    pub staged_path: String,
+    pub final_path: String,
+}
+
+/// H11 + H5 + H17 + H13.5：批量对暂存文件执行 `ln -T` 独占无覆盖落位（每批最多 200 个，批间可取消）。
+///
+/// 结果逐个回报 `(request_index, Option<FileStamp>)`：即使同一批后面某一项因 `TAKEN` 停下，
+/// 前面已成功 `LINKED` 的每一项都会完整带回时间戳供会话立即写入 `CompletionLedger`（H5）。
+pub(crate) async fn exclusive_link_staged_files_batch(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    requests: &[ExclusiveLinkRequest],
+    cancel: &AtomicBool,
+) -> (
+    Vec<(usize, Option<FileStamp>)>,
+    Option<(String, SessionStepError)>,
+) {
+    let mut linked = Vec::with_capacity(requests.len());
+    if requests.is_empty() {
+        return (linked, None);
+    }
+
+    for (chunk_idx, chunk) in requests.chunks(200).enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return (linked, Some((String::new(), SessionStepError::Cancelled)));
+        }
+        if target_host.is_closed() {
+            return (
+                linked,
+                Some((String::new(), SessionStepError::Disconnected)),
+            );
+        }
+        let base = chunk_idx * 200;
+        let mut script = String::from(concat!(
+            "# zt-op: exclusive-link-batch\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "link_one() {\n",
+            "  idx=\"$1\"; st=\"$2\"; fn=\"$3\"\n",
+            "  if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then\n",
+            "    printf 'ITEM=%s|MISSING_STAGE|\\n' \"$idx\"\n",
+            "    return 1\n",
+            "  fi\n",
+            "  if err_msg=$(ln -T -- \"$st\" \"$fn\" 2>&1); then\n",
+            "    rm -f -- \"$st\" 2>/dev/null || true\n",
+            "    stamp=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
+            "    printf 'ITEM=%s|LINKED|%s\\n' \"$idx\" \"$stamp\"\n",
+            "    return 0\n",
+            "  else\n",
+            "    if [ -e \"$fn\" ] || [ -L \"$fn\" ]; then\n",
+            "      rm -f -- \"$st\" 2>/dev/null || true\n",
+            "      printf 'ITEM=%s|TAKEN|\\n' \"$idx\"\n",
+            "    else\n",
+            "      clean_err=$(printf '%s' \"$err_msg\" | tr '\\r\\n' '  ')\n",
+            "      printf 'ITEM=%s|LINK_UNSUPPORTED|%s\\n' \"$idx\" \"$clean_err\"\n",
+            "    fi\n",
+            "    return 1\n",
+            "  fi\n",
+            "}\n",
+        ));
+        for (offset, req) in chunk.iter().enumerate() {
+            let idx = base + offset;
+            script.push_str(&format!(
+                "link_one {idx} {qst} {qfn} || exit 0\n",
+                qst = shell_quote(&req.staged_path),
+                qfn = shell_quote(&req.final_path),
+            ));
+        }
+
+        let cap = match target_host
+            .exec_script(&script, Duration::from_secs(30), cancel)
+            .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                let err = if target_host.is_closed() {
+                    SessionStepError::Disconnected
+                } else {
+                    SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_EXEC_FAILED,
+                            format!("在 {target_label} 上落盘文件失败"),
+                        )
+                        .with("host", target_label)
+                        .with("detail", "exclusive link batch failed"),
+                    )
+                };
+                return (linked, Some((String::new(), err)));
+            }
+        };
+        if cap.cancelled || cancel.load(Ordering::SeqCst) {
+            return (linked, Some((String::new(), SessionStepError::Cancelled)));
+        }
+        if cap.timed_out {
+            return (
+                linked,
+                Some((String::new(), SessionStepError::Disconnected)),
+            );
+        }
+
+        let mut handled_in_chunk = 0usize;
+        for line in cap.stdout.lines() {
+            let Some(rest) = line.strip_prefix("ITEM=") else {
+                continue;
+            };
+            let Some((idx_s, after_idx)) = rest.split_once('|') else {
+                continue;
+            };
+            let Ok(idx) = idx_s.parse::<usize>() else {
+                continue;
+            };
+            let Some((status, payload)) = after_idx.split_once('|') else {
+                continue;
+            };
+            let Some(req) = requests.get(idx) else {
+                continue;
+            };
+            match status {
+                "LINKED" => {
+                    linked.push((idx, parse_stamp_spec(payload)));
+                    handled_in_chunk += 1;
+                }
+                "TAKEN" => {
+                    return (
+                        linked,
+                        Some((
+                            req.src_name.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_EXCLUSIVE_TARGET_TAKEN,
+                                    format!(
+                                        "目标 {} 在开始传输前已被其他操作创建，已停止传输，请重新选择同名处理方式",
+                                        req.final_path
+                                    ),
+                                )
+                                .with("target", &req.final_path),
+                            ),
+                        )),
+                    );
+                }
+                "LINK_UNSUPPORTED" => {
+                    let raw_detail = payload.trim();
+                    let detail = if raw_detail.is_empty() {
+                        "hard link failed"
+                    } else {
+                        raw_detail
+                    };
+                    return (
+                        linked,
+                        Some((
+                            req.src_name.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_LINK_UNSUPPORTED,
+                                    format!(
+                                        "在 {target_label} 上为 {} 创建硬链接落盘失败（目标文件系统可能不支持硬链接：{detail}），暂存文件已保留供重试",
+                                        req.final_path
+                                    ),
+                                )
+                                .with("host", target_label)
+                                .with("target", &req.final_path)
+                                .with("detail", detail.to_owned()),
+                            ),
+                        )),
+                    );
+                }
+                _ => {
+                    return (
+                        linked,
+                        Some((
+                            req.src_name.clone(),
+                            SessionStepError::Failed(
+                                Reason::new(
+                                    rk::DIRECT_EXEC_FAILED,
+                                    format!("在 {target_label} 上落盘文件 {} 失败", req.final_path),
+                                )
+                                .with("host", target_label)
+                                .with("detail", status.to_owned()),
+                            ),
+                        )),
+                    );
+                }
+            }
+        }
+
+        if handled_in_chunk != chunk.len() {
+            let failed_req = &chunk[handled_in_chunk.min(chunk.len() - 1)];
+            return (
+                linked,
+                Some((
+                    failed_req.src_name.clone(),
+                    SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_EXEC_FAILED,
+                            format!(
+                                "在 {target_label} 上落盘文件 {} 失败",
+                                failed_req.final_path
+                            ),
+                        )
+                        .with("host", target_label)
+                        .with("detail", cap.stdout.trim().to_owned()),
+                    ),
+                )),
+            );
+        }
+    }
+
+    (linked, None)
+}
+
+/// 解析单个远端路径的真实位置（`readlink -f` / `realpath`）及 `boot_id`。
 pub(crate) async fn resolve_remote_realpath_and_boot_id(
     host: &dyn DirectHost,
     path: &str,
     cancel: &AtomicBool,
 ) -> Option<(String, String)> {
-    if host.is_closed() || cancel.load(Ordering::SeqCst) {
-        return None;
-    }
-    let script = format!(
-        concat!(
-            "# zt-op: realpath-boot\n",
-            "LC_ALL=C\n",
-            "export LC_ALL\n",
-            "p={q}\n",
-            "rp=$(readlink -f -- \"$p\" 2>/dev/null || realpath -- \"$p\" 2>/dev/null || printf '%s' \"$p\")\n",
-            "bid=''\n",
-            "if [ -r /proc/sys/kernel/random/boot_id ]; then\n",
-            "  bid=$(tr -d ' \\t\\r\\n' </proc/sys/kernel/random/boot_id 2>/dev/null)\n",
-            "fi\n",
-            "printf 'REAL=%s\\nBOOT=%s\\n' \"$rp\" \"$bid\"\n",
-        ),
-        q = shell_quote(path),
-    );
-    let cap = host
-        .exec_script(&script, Duration::from_secs(10), cancel)
-        .await
-        .ok()?;
-    if cap.exit_code != Some(0) || cap.timed_out || cap.cancelled {
-        return None;
-    }
-    let mut rp = String::new();
-    let mut bid = String::new();
-    for line in cap.stdout.lines() {
-        if let Some(v) = line.strip_prefix("REAL=") {
-            rp = v.trim().to_owned();
-        } else if let Some(v) = line.strip_prefix("BOOT=") {
-            bid = v.trim().to_owned();
-        }
-    }
-    (!rp.is_empty()).then_some((rp, bid))
+    let single = [path.to_owned()];
+    let (mut list, bid) = resolve_remote_realpaths_and_boot_id_batch(host, &single, cancel).await?;
+    let rp = list.pop()?;
+    Some((rp, bid))
 }
 
 /// H14：重传顶层改名单文件（或已落盘独占顶层单文件）时，先由 `rsync` 传进暂存目录 `staged_path`，
@@ -611,6 +942,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
+    use crate::sftp::direct_copy::ledger::EntryKindTag;
     use crate::sftp::direct_copy::real_sh::{PosixTempDir, RealLocalShHost};
 
     #[tokio::test]
@@ -822,5 +1154,249 @@ mod tests {
         let bad_cap = legacy_host.run_sync(probe_ln_t_snippet);
         assert_eq!(bad_cap.exit_code, Some(0));
         assert_eq!(bad_cap.stdout.trim(), "HAS_LN_T=0");
+    }
+
+    /// H8 真跑脚本（全部 6 点逐条经真实 POSIX `sh` 与 `find` 执行验证）：
+    /// 1. `-` 开头的目录和文件不会报 `unknown predicate`，并正确去掉 `./`；
+    /// 2. 前面目录里有读不了的子目录、后面目录成功时，脚本记住错误并返回非 0，写明出错目录；
+    /// 3. 顶层文件名带 `|` 不会切错或错位；
+    /// 4. `%T@` / `%C@` 带回小数纳秒存进 `*_nsec`，同一秒内改过、大小不变的文件快照能区分；
+    /// 5. 非 UTF-8 文件名在开始前拒绝（`DIRECT_UNSAFE_FILENAME`）并写明是哪个文件，绝不静默替换成 ``；
+    /// 6. 大小、时间、权限解析失败或结尾残缺记录一律报扫描失败，绝不按 0 放过。
+    #[tokio::test]
+    async fn h8_real_sh_find_covers_all_six_scan_edge_cases() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let cancel = AtomicBool::new(false);
+
+        // (1) `-` 开头的目录和文件 + (3) 顶层文件名带 `|` + (4) 同一秒内不同纳秒时间戳
+        let setup = host.run_sync(&format!(
+            concat!(
+                "cd -- {qroot} || exit 2\n",
+                "mkdir -p -- './-dash-dir' './ok-dir'\n",
+                "chmod 700 -- './-dash-dir'\n",
+                "printf 'dash-child' > './-dash-dir/-nested.txt'\n",
+                "printf 'pipe-top!!' > './top|with|pipes.txt'\n",
+                "printf 'after-pipe' > './after.txt'\n",
+                "printf 'same-6' > './ok-dir/t1.txt'\n",
+                "printf 'same-6' > './ok-dir/t2.txt'\n",
+                "ln -s -- 't1.txt' './ok-dir/sym_in_tree' 2>/dev/null || true\n",
+                "touch -d '2026-06-01 12:00:00.123456000' -- './ok-dir/t1.txt' 2>/dev/null || true\n",
+                "touch -d '2026-06-01 12:00:00.789012000' -- './ok-dir/t2.txt' 2>/dev/null || true\n",
+            ),
+            qroot = shell_quote(root),
+        ));
+        assert_eq!(setup.exit_code, Some(0), "setup failed: {}", setup.stderr);
+
+        let tops = vec![
+            "-dash-dir".to_owned(),
+            "top|with|pipes.txt".to_owned(),
+            "after.txt".to_owned(),
+            "ok-dir".to_owned(),
+        ];
+        let scanned = scan_remote_entries_streaming(
+            host,
+            "local-sh",
+            root,
+            &tops,
+            DirectScanStage::PreparingSource,
+            &cancel,
+            None,
+        )
+        .await
+        .expect("scan dash + pipe + subsecond must succeed");
+
+        let by_rel: std::collections::HashMap<&str, &RemoteTreeEntry> =
+            scanned.iter().map(|e| (e.rel_path.as_str(), e)).collect();
+        // H8.1：去掉 `./`，`-dash-dir` 和子文件完整返回
+        assert_eq!(by_rel["-dash-dir"].kind, EntryKindTag::Dir);
+        assert_eq!(
+            by_rel["-dash-dir/-nested.txt"].stamp.unwrap().size,
+            b"dash-child".len() as u64
+        );
+        // H8.3：带 `|` 的顶层文件及紧随其后的文件都不错位
+        assert_eq!(
+            by_rel["top|with|pipes.txt"].stamp.unwrap().size,
+            b"pipe-top!!".len() as u64
+        );
+        assert_eq!(
+            by_rel["after.txt"].stamp.unwrap().size,
+            b"after-pipe".len() as u64
+        );
+        // H8.4：同一秒内的两个不同小数时间戳在 `mtime_nsec` 上可区分（若文件系统支持亚秒精度）
+        let st1 = by_rel["ok-dir/t1.txt"].stamp.unwrap();
+        let st2 = by_rel["ok-dir/t2.txt"].stamp.unwrap();
+        assert_eq!(st1.size, st2.size);
+        assert_eq!(st1.mtime_sec, st2.mtime_sec);
+        assert_ne!(
+            st1.mtime_nsec, st2.mtime_nsec,
+            "同一秒内不同亚秒时间戳必须在 mtime_nsec 上区分: {st1:?} vs {st2:?}"
+        );
+
+        // (2) 前面的目录扫描出错、后面的目录成功时，脚本必须返回非 0 并写明出错目录（绝不返回 0 漏文件！）
+        {
+            #[cfg(unix)]
+            {
+                let uid_cap = host.run_sync("id -u");
+                if uid_cap.stdout.trim() != "0" {
+                    let _ = host.run_sync(&format!(
+                        "mkdir -p -- {q}/bad_first/locked_sub {q}/good_second && printf 'x' > {q}/good_second/a.txt && chmod 000 -- {q}/bad_first/locked_sub",
+                        q = shell_quote(root),
+                    ));
+                    let res = scan_remote_entries_streaming(
+                        host,
+                        "local-sh",
+                        root,
+                        &["bad_first".to_owned(), "good_second".to_owned()],
+                        DirectScanStage::PreparingSource,
+                        &cancel,
+                        None,
+                    )
+                    .await;
+                    let _ = host.run_sync(&format!(
+                        "chmod 700 -- {q}/bad_first/locked_sub",
+                        q = shell_quote(root)
+                    ));
+                    match res {
+                        Err(SessionStepError::Failed(r)) => {
+                            assert!(r.zh().contains("bad_first"), "必须写明出错目录: {}", r.zh());
+                        }
+                        other => panic!("不可读子目录绝不能返回成功: {:?}", other.is_ok()),
+                    }
+                }
+            }
+            // 在 Windows 和 Linux 上同时通过真实 sh + 注入在首个目录报错的 find 验证 `scan_err` 不会被后续成功条目盖掉
+            let wrap_dir = tempfile::tempdir().expect("tempdir");
+            let wrap_find = wrap_dir.path().join("find");
+            std::fs::write(
+                &wrap_find,
+                concat!(
+                    "#!/bin/sh\n",
+                    "case \"$1\" in\n",
+                    "  *first_unreadable*)\n",
+                    "    printf 'find: ./first_unreadable/secret: Permission denied\\n' >&2\n",
+                    "    exit 1\n",
+                    "    ;;\n",
+                    "esac\n",
+                    "exec /usr/bin/find \"$@\"\n",
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&wrap_find).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&wrap_find, perms).unwrap();
+            }
+            let _ = host.run_sync(&format!(
+                "mkdir -p -- {q}/first_unreadable {q}/second_ok && printf 'ok' > {q}/second_ok/f.txt",
+                q = shell_quote(root),
+            ));
+            let base_sh = RealLocalShHost::try_new().unwrap();
+            let wrapped_host = base_sh.with_prepended_bin_dir(wrap_dir.path().to_path_buf());
+            match scan_remote_entries_streaming(
+                &wrapped_host,
+                "local-sh",
+                root,
+                &["first_unreadable".to_owned(), "second_ok".to_owned()],
+                DirectScanStage::PreparingSource,
+                &cancel,
+                None,
+            )
+            .await
+            {
+                Err(SessionStepError::Failed(r)) => {
+                    assert!(
+                        r.zh().contains("first_unreadable"),
+                        "必须写明出错目录: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!(
+                    "首个目录失败、后续目录成功时绝不能返回 0: {:?}",
+                    other.is_ok()
+                ),
+            }
+        }
+
+        // (5) 非 UTF-8 文件名：经真实 sh 输出含非法 UTF-8 字节的文件名，必须在开始前拒绝并说明是哪个文件
+        {
+            let wrap_dir = tempfile::tempdir().expect("tempdir");
+            let wrap_find = wrap_dir.path().join("find");
+            std::fs::write(
+                &wrap_find,
+                "#!/bin/sh\nprintf '%b' 'F\\0000./dir/bad_\\0377_file.dat\\000012\\0000100.0\\0000100.0\\0000644\\0000'\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&wrap_find).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&wrap_find, perms).unwrap();
+            }
+            let base_sh = RealLocalShHost::try_new().unwrap();
+            let wrapped_host = base_sh.with_prepended_bin_dir(wrap_dir.path().to_path_buf());
+            match scan_remote_entries_streaming(
+                &wrapped_host,
+                "local-sh",
+                root,
+                &["ok-dir".to_owned()],
+                DirectScanStage::PreparingSource,
+                &cancel,
+                None,
+            )
+            .await
+            {
+                Err(SessionStepError::Failed(r)) => {
+                    assert_eq!(r.key(), rk::DIRECT_UNSAFE_FILENAME);
+                    assert!(
+                        r.zh().contains("bad_") && r.zh().contains("_file.dat"),
+                        "必须指明非 UTF-8 文件名: {}",
+                        r.zh()
+                    );
+                }
+                other => panic!("非 UTF-8 文件名必须拒绝: {:?}", other.is_ok()),
+            }
+        }
+
+        // (6) 大小/时间/权限解析失败，或结尾不完整记录：经真实 sh 输出异常流时必须全部报扫描失败
+        for bad_printf in [
+            "printf 'F\\0./ok-dir/a.txt\\0NOT_NUM\\0100.0\\0100.0\\0644\\0'",
+            "printf 'F\\0./ok-dir/a.txt\\012\\0BAD_TS\\0100.0\\0644\\0'",
+            "printf 'F\\0./ok-dir/a.txt\\012\\0100.0\\0100.0\\0999\\0'",
+            "printf 'F\\0./ok-dir/truncated.txt\\012\\0100.0'",
+        ] {
+            let wrap_dir = tempfile::tempdir().expect("tempdir");
+            let wrap_find = wrap_dir.path().join("find");
+            std::fs::write(&wrap_find, format!("#!/bin/sh\n{bad_printf}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&wrap_find).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&wrap_find, perms).unwrap();
+            }
+            let base_sh = RealLocalShHost::try_new().unwrap();
+            let wrapped_host = base_sh.with_prepended_bin_dir(wrap_dir.path().to_path_buf());
+            let res = scan_remote_entries_streaming(
+                &wrapped_host,
+                "local-sh",
+                root,
+                &["ok-dir".to_owned()],
+                DirectScanStage::PreparingSource,
+                &cancel,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(SessionStepError::Failed(_))),
+                "异常扫描输出 {bad_printf} 必须报扫描失败"
+            );
+        }
     }
 }

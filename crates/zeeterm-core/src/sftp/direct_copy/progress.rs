@@ -358,6 +358,29 @@ pub fn classify_rsync_exit(
             format!("服务器之间的传输链路超时无响应（rsync 退出码 {code}）"),
         )
         .with("code", code)),
+        Some(code @ 91..=94) => {
+            let (step_zh, step_en) = match code {
+                91 => (
+                    "写入临时 SSH 配置文件",
+                    "write the temporary SSH configuration file",
+                ),
+                92 => (
+                    "设置临时 SSH 配置文件权限（0600）",
+                    "set 0600 permissions on the temporary SSH configuration file",
+                ),
+                93 => ("写入传输文件清单", "write the transfer file list"),
+                _ => (
+                    "设置传输文件清单权限（0600）",
+                    "set 0600 permissions on the transfer file list",
+                ),
+            };
+            Err(Reason::new(
+                rk::DIRECT_RUNNER_PREP_FAILED,
+                format!("在执行服务器上{step_zh}失败（登录目录可能空间不足或没有写入权限）"),
+            )
+            .with("code", code)
+            .with("step_en", step_en))
+        }
         Some(code) => {
             let detail = summarize_stderr_lines(stderr_tail, 3);
             Err(Reason::new(
@@ -468,6 +491,10 @@ mod tests {
 
         let timeout_err = classify_rsync_exit(Some(30), "io timeout", false).unwrap_err();
         assert_eq!(timeout_err.key(), rk::DIRECT_RSYNC_TIMEOUT);
+
+        let prep_err = classify_rsync_exit(Some(93), "", false).unwrap_err();
+        assert_eq!(prep_err.key(), rk::DIRECT_RUNNER_PREP_FAILED);
+        assert!(prep_err.zh().contains("写入传输文件清单"));
 
         let no_exit = classify_rsync_exit(None, "", false).unwrap_err();
         assert_eq!(no_exit.key(), rk::DIRECT_RSYNC_NO_EXIT);

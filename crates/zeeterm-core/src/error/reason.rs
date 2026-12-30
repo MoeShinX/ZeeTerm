@@ -960,6 +960,7 @@ pub mod keys {
         DIRECT_LINK_UNSUPPORTED = "direct.link_unsupported";
         DIRECT_NESTED_TYPE_CONFLICTS = "direct.nested_type_conflicts";
         DIRECT_TEMP_CLEANUP_FAILED = "direct.temp_cleanup_failed";
+        DIRECT_RUNNER_PREP_FAILED = "direct.runner_prep_failed";
         // @generated-keys-end
     }
 }

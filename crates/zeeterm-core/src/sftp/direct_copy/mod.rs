@@ -36,9 +36,10 @@ pub use address::{
     validate_username, CandidateEndpoint, ValidatedAddress,
 };
 pub use command::{
-    build_rsync_command, encode_files_from_zero, filter_files_from_entries, temp_dir_for_task,
-    validate_relative_entry, validate_task_tag, PlannedSourceItem, RsyncCommandParams,
-    RsyncPassMode, RsyncPreserveOptions, DEFAULT_RSYNC_IO_TIMEOUT_SECS,
+    build_files_from_write_script, build_rsync_command, decode_files_from_write_script,
+    encode_files_from_zero, filter_files_from_entries, temp_dir_for_task, validate_relative_entry,
+    validate_task_tag, PlannedSourceItem, RsyncCommandParams, RsyncPassMode, RsyncPreserveOptions,
+    DEFAULT_RSYNC_IO_TIMEOUT_SECS,
 };
 pub use conflict::{
     ensure_direct_not_into_self, nested_type_conflicts_reason, suggest_free_top_name,

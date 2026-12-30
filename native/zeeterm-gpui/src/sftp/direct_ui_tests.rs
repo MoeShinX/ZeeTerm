@@ -606,6 +606,35 @@ fn unquote_var(script: &str, prefix: &str) -> Option<String> {
     None
 }
 
+fn unquote_all(mut s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(start) = s.find('\'') {
+        let bytes = &s.as_bytes()[start + 1..];
+        let mut val = Vec::new();
+        let mut i = 0;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes[i..].starts_with(b"'\\''") {
+                    val.push(b'\'');
+                    i += 4;
+                    continue;
+                }
+                s = &s[start + 1 + i + 1..];
+                closed = true;
+                break;
+            }
+            val.push(bytes[i]);
+            i += 1;
+        }
+        out.push(String::from_utf8_lossy(&val).into_owned());
+        if !closed {
+            break;
+        }
+    }
+    out
+}
+
 fn ok_exec(stdout: impl Into<String>) -> ExecCapture {
     ExecCapture {
         stdout: stdout.into(),
@@ -725,9 +754,22 @@ impl DirectHost for UiFakeDirectHost {
             if script.starts_with("# zt-op: query-home\n") {
                 return Ok(ok_exec(format!("HOME={}\n", self.home_dir)));
             }
-            if script.starts_with("# zt-op: realpath-boot\n") {
-                let p = remote_path::normalize(&unquote_var(script, "p=").unwrap());
-                return Ok(ok_exec(format!("REAL={p}\nBOOT={}\n", self.boot_id)));
+            if script.starts_with("# zt-op: realpath-boot-batch\n") {
+                let mut out = format!("BOOT={}\n", self.boot_id);
+                let lines: Vec<&str> = script.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    if let Some(p_raw) = unquote_var(line, "p=") {
+                        let p = remote_path::normalize(&p_raw);
+                        if let Some(item_line) = lines
+                            .get(i + 2)
+                            .and_then(|l| l.strip_prefix("printf 'ITEM="))
+                        {
+                            let idx_s = item_line.split("\\t").next().unwrap_or("0");
+                            out.push_str(&format!("ITEM={idx_s}\t{p}\n"));
+                        }
+                    }
+                }
+                return Ok(ok_exec(out));
             }
             if script.starts_with("# zt-op: cleanup-runner-files\n") {
                 return Ok(ok_exec(""));
@@ -747,43 +789,67 @@ impl DirectHost for UiFakeDirectHost {
                 self.put_dir(&st);
                 return Ok(ok_exec(""));
             }
-            if script.starts_with("# zt-op: exclusive-mkdir\n") {
-                let d = remote_path::normalize(&unquote_var(script, "d=").unwrap());
-                let owned = unquote_var(script, "owned=").unwrap_or_default() == "1";
-                let exists = self.fs.lock().unwrap().contains_key(&d);
-                if exists {
-                    return Ok(ok_exec(if owned {
-                        "RESULT=OK\n"
-                    } else {
-                        "RESULT=TAKEN\n"
-                    }));
-                }
-                self.put_dir(&d);
-                return Ok(ok_exec("RESULT=CREATED\n"));
-            }
-            if script.starts_with("# zt-op: exclusive-link-file\n") {
-                let st = remote_path::normalize(&unquote_var(script, "st=").unwrap());
-                let fn_p = remote_path::normalize(&unquote_var(script, "fn=").unwrap());
-                let mut fs = self.fs.lock().unwrap();
-                let Some(node) = fs.remove(&st) else {
-                    return Ok(ok_exec("RESULT=MISSING_STAGE\n"));
-                };
-                if fs.contains_key(&fn_p) {
-                    return Ok(ok_exec("RESULT=TAKEN\n"));
-                }
-                let stamp_line =
-                    format!("STAMP={}|{}|{}\n", node.bytes.len(), node.mtime, node.mtime);
-                let bytes = node.bytes.clone();
-                fs.insert(fn_p.clone(), node);
-                drop(fs);
-                if let Some(root) = &self.mirror_local_root {
-                    let local_p = root.join(fn_p.trim_start_matches('/'));
-                    if let Some(p) = local_p.parent() {
-                        let _ = std::fs::create_dir_all(p);
+            if script.starts_with("# zt-op: exclusive-mkdir-batch\n") {
+                let mut out = String::new();
+                for line in script.lines() {
+                    let Some(rest) = line.strip_prefix("do_one ") else {
+                        continue;
+                    };
+                    let idx_s = rest.split_whitespace().next().unwrap();
+                    let quoted = unquote_all(rest);
+                    let d = remote_path::normalize(&quoted[0]);
+                    let owned = quoted[1] == "1";
+                    let exists = self.fs.lock().unwrap().contains_key(&d);
+                    if exists {
+                        if owned {
+                            out.push_str(&format!("ITEM={idx_s}|OK\n"));
+                            continue;
+                        } else {
+                            out.push_str(&format!("ITEM={idx_s}|TAKEN\n"));
+                            break;
+                        }
                     }
-                    let _ = std::fs::write(local_p, bytes);
+                    self.put_dir(&d);
+                    out.push_str(&format!("ITEM={idx_s}|CREATED\n"));
                 }
-                return Ok(ok_exec(format!("{stamp_line}RESULT=LINKED\n")));
+                return Ok(ok_exec(out));
+            }
+            if script.starts_with("# zt-op: chmod-top-dirs-batch\n") {
+                return Ok(ok_exec("CHMOD_OK=1\n"));
+            }
+            if script.starts_with("# zt-op: exclusive-link-batch\n") {
+                let mut out = String::new();
+                for line in script.lines() {
+                    let Some(rest) = line.strip_prefix("link_one ") else {
+                        continue;
+                    };
+                    let idx_s = rest.split_whitespace().next().unwrap();
+                    let quoted = unquote_all(rest);
+                    let st = remote_path::normalize(&quoted[0]);
+                    let fn_p = remote_path::normalize(&quoted[1]);
+                    let mut fs = self.fs.lock().unwrap();
+                    let Some(node) = fs.remove(&st) else {
+                        out.push_str(&format!("ITEM={idx_s}|MISSING_STAGE|\n"));
+                        break;
+                    };
+                    if fs.contains_key(&fn_p) {
+                        out.push_str(&format!("ITEM={idx_s}|TAKEN|\n"));
+                        break;
+                    }
+                    let stamp = format!("{}|{}|{}", node.bytes.len(), node.mtime, node.mtime);
+                    let bytes = node.bytes.clone();
+                    fs.insert(fn_p.clone(), node);
+                    drop(fs);
+                    if let Some(root) = &self.mirror_local_root {
+                        let local_p = root.join(fn_p.trim_start_matches('/'));
+                        if let Some(p) = local_p.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let _ = std::fs::write(local_p, bytes);
+                    }
+                    out.push_str(&format!("ITEM={idx_s}|LINKED|{stamp}\n"));
+                }
+                return Ok(ok_exec(out));
             }
             if script.starts_with("# zt-op: remove-temp-dir\n") {
                 let d = remote_path::normalize(&unquote_var(script, "d=").unwrap());
@@ -834,21 +900,10 @@ impl DirectHost for UiFakeDirectHost {
                     .find(|l| l.starts_with("for item in "))
                     .unwrap();
                 let raw_tops = &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
-                let mut wanted = Vec::new();
-                let mut rest = raw_tops;
-                while let Some(i) = rest.find('\'') {
-                    let s = &rest[i..];
-                    if let Some(v) = unquote_var(s, "")
-                        && !v.is_empty()
-                    {
-                        wanted.push(v);
-                    }
-                    if let Some(e) = s[1..].find('\'') {
-                        rest = &s[1 + e + 1..];
-                    } else {
-                        break;
-                    }
-                }
+                let wanted: std::collections::HashSet<String> = unquote_all(raw_tops)
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 let root_prefix = if root == "/" {
                     "/".to_owned()
                 } else {
@@ -866,22 +921,19 @@ impl DirectHost for UiFakeDirectHost {
                     let Some(rel) = p.strip_prefix(&root_prefix) else {
                         continue;
                     };
-                    if rel.is_empty()
-                        || !wanted
-                            .iter()
-                            .any(|t| rel == t || rel.starts_with(&format!("{t}/")))
-                    {
+                    let top_seg = rel.split('/').next().unwrap_or(rel);
+                    if rel.is_empty() || !wanted.contains(top_seg) {
                         continue;
                     }
-                    let code = match n.kind {
-                        EntryKindTag::File => "F",
-                        EntryKindTag::Dir => "D",
-                        EntryKindTag::Symlink => "L",
-                        EntryKindTag::Special => "S",
+                    let (code, mode_oct) = match n.kind {
+                        EntryKindTag::File => ("F", "644"),
+                        EntryKindTag::Dir => ("D", "755"),
+                        EntryKindTag::Symlink => ("L", "0"),
+                        EntryKindTag::Special => ("S", "0"),
                     };
                     out.extend_from_slice(
                         format!(
-                            "{code}\0{rel}\0{}\0{}\0{}\0",
+                            "{code}\0./{rel}\0{}\0{}\0{}\0{mode_oct}\0",
                             n.bytes.len(),
                             n.mtime,
                             n.ctime
@@ -966,16 +1018,8 @@ impl DirectHost for UiFakeDirectHost {
                 });
             }
 
-            let hex = script
-                .lines()
-                .find(|l| l.contains("xargs -0"))
-                .and_then(|l| unquote_var(l, "printf '%s' "))
-                .unwrap();
-            let mut raw = Vec::new();
-            for chunk in hex.as_bytes().as_chunks::<2>().0 {
-                let s = std::str::from_utf8(chunk).unwrap();
-                raw.push(u8::from_str_radix(s, 16).unwrap());
-            }
+            let raw = zeeterm_core::sftp::direct_copy::decode_files_from_write_script(script)
+                .expect("decode printf '%b' files-from list");
             let rels: Vec<String> = raw
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
