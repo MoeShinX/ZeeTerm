@@ -689,6 +689,11 @@ pub(super) struct DirectJobControl {
     pub(super) cancel_notify: Arc<Notify>,
     pub(super) source_slot: Weak<Mutex<Option<DirectLiveEndpoint>>>,
     pub(super) source_server_key: String,
+    pub(super) target_server_key: String,
+    /// 工作任务已派出、还没开始跑会话（在排队或检测中）。这时断线要把会话挂到「状态未知」。
+    pub(super) awaiting_start: Arc<AtomicBool>,
+    /// 最近一次开跑时两端连接的代次：跑完停在「状态未知」时，只有换了新连接才自动恢复。
+    run_epochs: Arc<Mutex<Option<(u64, u64)>>>,
     pub(super) source_host_label: String,
     pub(super) items: Vec<ClipItem>,
     pub(super) target_dir: String,
@@ -696,6 +701,25 @@ pub(super) struct DirectJobControl {
     pub(super) pending_conflicts: VecDeque<DirectTopConflict>,
     pub(super) run_gen: u64,
     pub(super) has_attempted_transfer: bool,
+}
+
+/// 槽位里现在可用、并且还是任务原来那台服务器的连接。没连上或换了服务器都当没连上。
+fn slot_endpoint(
+    slot: &Mutex<Option<DirectLiveEndpoint>>,
+    server_key: &str,
+) -> Option<DirectLiveEndpoint> {
+    slot.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .filter(|ep| !ep.host.is_closed() && ep.server_key == server_key)
+}
+
+fn weak_slot_endpoint(
+    slot: &Weak<Mutex<Option<DirectLiveEndpoint>>>,
+    server_key: &str,
+) -> Option<DirectLiveEndpoint> {
+    slot.upgrade()
+        .and_then(|slot| slot_endpoint(&slot, server_key))
 }
 
 /// 从主机库或 `server_key`（`user@host:port` / `user@[ipv6]:port`）构造 [`DirectEndpointSpec`]。
@@ -960,12 +984,21 @@ impl SftpDemo {
                         .unwrap_or_else(|p| p.into_inner())
                         .store(true, Ordering::SeqCst);
                     ctrl.cancel_notify.notify_waiters();
+                    let not_started = ctrl.awaiting_start.load(Ordering::SeqCst);
+                    let cancelled = ctrl.user_cancelled.load(Ordering::SeqCst);
+                    let disconnect = move |s: &mut DirectCopySession| {
+                        if not_started {
+                            s.park_for_reconnect(cancelled);
+                        } else {
+                            s.mark_disconnected();
+                        }
+                    };
                     if let Ok(mut s) = ctrl.session.try_lock() {
-                        s.mark_disconnected();
+                        disconnect(&mut s);
                     } else if let Ok(rt) = runtime() {
                         let s_arc = Arc::clone(&ctrl.session);
                         rt.spawn(async move {
-                            s_arc.lock().await.mark_disconnected();
+                            disconnect(&mut *s_arc.lock().await);
                         });
                     }
                 }
@@ -1194,6 +1227,9 @@ impl SftpDemo {
                 cancel_notify,
                 source_slot: source_slot_weak,
                 source_server_key: source_ep.server_key.clone(),
+                target_server_key: target_ep.server_key.clone(),
+                awaiting_start: Arc::new(AtomicBool::new(false)),
+                run_epochs: Arc::new(Mutex::new(None)),
                 source_host_label,
                 items,
                 target_dir,
@@ -1244,6 +1280,13 @@ impl SftpDemo {
         let session_chan_slot = Arc::clone(&ctrl.session_channel_cancel);
         let cancel_notify = Arc::clone(&ctrl.cancel_notify);
         let sender = self.sender.clone();
+        let awaiting_start = Arc::clone(&ctrl.awaiting_start);
+        awaiting_start.store(true, Ordering::SeqCst);
+        let run_epochs = Arc::clone(&ctrl.run_epochs);
+        let source_slot = ctrl.source_slot.clone();
+        let source_key = ctrl.source_server_key.clone();
+        let target_slot = Arc::clone(&self.direct_endpoint);
+        let target_key = ctrl.target_server_key.clone();
 
         rt.spawn(async move {
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1315,6 +1358,27 @@ impl SftpDemo {
                 }
                 return;
             }
+
+            // J5：排队期间连接可能已经换过。用现在槽位里的连接，身份必须和任务原来的一样。
+            let (Some(source_ep), Some(target_ep)) = (
+                weak_slot_endpoint(&source_slot, &source_key),
+                slot_endpoint(&target_slot, &target_key),
+            ) else {
+                let mut s = session_arc.lock().await;
+                s.park_for_reconnect(user_cancelled.load(Ordering::SeqCst));
+                let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
+                    id: row_id,
+                    run_gen,
+                    snapshot: s.snapshot(),
+                    pending_conflicts: Vec::new(),
+                    is_resuming: false,
+                }));
+                return;
+            };
+            *run_epochs.lock().unwrap_or_else(|p| p.into_inner()) = Some((
+                source_ep.host.connection_epoch(),
+                target_ep.host.connection_epoch(),
+            ));
 
             // 排队排到名额了：通知界面切成「正在检测能否直传」
             let need_full_initial_probe = {
@@ -1410,10 +1474,11 @@ impl SftpDemo {
                 if user_cancelled.load(Ordering::SeqCst) {
                     s.request_cancel();
                 } else {
-                    s.mark_disconnected();
+                    s.park_for_reconnect(false);
                 }
                 return;
             }
+            awaiting_start.store(false, Ordering::SeqCst);
             // H1：在进入执行前先把会话与界面手里的通道开关同步换成全新的一把！
             *session_chan_slot
                 .lock()
@@ -1892,6 +1957,10 @@ impl SftpDemo {
                     self.mark_transfer_done(Direction::RemoteCopy, &target_path);
                     self.tick_auto_refresh(cx);
                 }
+                // J5：槽位可能先换好了新连接，这条「状态未知」后到，重连通知已经过去。
+                if snapshot.state == DirectJobState::StatusUnknown {
+                    self.resume_unknown_direct_job_if_reconnected(id, cx);
+                }
             }
             DirectEvent::ReadyToSwitchToRelay { id, warning } => {
                 let Some(ctrl) = self.direct_jobs.remove(&id) else {
@@ -2015,11 +2084,9 @@ impl SftpDemo {
         ctrl.run_gen += 1;
         let cancel_gen = ctrl.run_gen;
         let session_arc = Arc::clone(&ctrl.session);
-        let src_ep_opt = ctrl
-            .source_slot
-            .upgrade()
-            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone());
-        let dst_ep_opt = self.current_direct_endpoint();
+        let src_ep_opt = weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key);
+        let dst_ep_opt = slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key);
+        let not_started = ctrl.awaiting_start.load(Ordering::SeqCst);
 
         if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
             && let Some(meta) = row.direct.as_mut()
@@ -2038,12 +2105,12 @@ impl SftpDemo {
                 // H9：点取消的那一刻必须先在会话里记下粘性取消标记，再看两边连接是否在线！
                 s.request_cancel();
                 match (src_ep_opt, dst_ep_opt) {
-                    (Some(src), Some(dst)) if !src.host.is_closed() && !dst.host.is_closed() => {
+                    (Some(src), Some(dst)) => {
                         let _ = s.cancel(src.host.as_ref(), dst.host.as_ref()).await;
                     }
-                    _ => {
-                        s.mark_disconnected();
-                    }
+                    // 还没开跑就取消、又没连上：挂起等重连，恢复时报「已取消」。
+                    _ if not_started => s.park_for_reconnect(true),
+                    _ => s.mark_disconnected(),
                 }
                 let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
                     id,
@@ -2077,12 +2144,12 @@ impl SftpDemo {
             cx.notify();
             return;
         }
-        let Some(target_ep) = self.current_direct_endpoint() else {
-            self.warn(t(SftpMsg::NotConnectedYet));
-            cx.notify();
+        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
             return;
         };
-        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
+        let Some(target_ep) = slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key) else {
+            self.warn(t(SftpMsg::NotConnectedYet));
+            cx.notify();
             return;
         };
         let Some(source_ep) = ctrl
@@ -2159,20 +2226,16 @@ impl SftpDemo {
             cx.notify();
             return;
         }
-        let Some(target_ep) = self.current_direct_endpoint() else {
+        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
+            return;
+        };
+        // 换了服务器的话，中转会粘贴到别的机器上。
+        let Some(target_ep) = slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key) else {
             self.warn(t(SftpMsg::NotConnectedYet));
             cx.notify();
             return;
         };
-        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
-            return;
-        };
-        let Some(source_ep) = ctrl
-            .source_slot
-            .upgrade()
-            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            .filter(|ep| !ep.host.is_closed())
-        else {
+        let Some(source_ep) = weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key) else {
             self.warn(t(DirectUiMsg::MenuReasonSourceDisconnected));
             cx.notify();
             return;
@@ -2436,16 +2499,13 @@ impl SftpDemo {
         ctrl.run_gen += 1;
 
         let session_arc = Arc::clone(&ctrl.session);
-        let src_ep_opt = ctrl
-            .source_slot
-            .upgrade()
-            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let src_ep_opt = weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key);
         let src_lbl = if source_host_label.is_empty() {
             ctrl.source_host_label.clone()
         } else {
             source_host_label
         };
-        let dst_ep_opt = self.current_direct_endpoint();
+        let dst_ep_opt = slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key);
         let sender = self.sender.clone();
 
         rt.spawn(async move {
@@ -2609,19 +2669,16 @@ impl SftpDemo {
         }
 
         if all_answered_for_job {
-            let Some(target_ep) = self.current_direct_endpoint() else {
+            let Some(ctrl) = self.direct_jobs.get_mut(&job_id) else {
+                return;
+            };
+            let Some(target_ep) = slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key)
+            else {
                 self.warn(t(SftpMsg::NotConnectedYet));
                 cx.notify();
                 return;
             };
-            let Some(ctrl) = self.direct_jobs.get_mut(&job_id) else {
-                return;
-            };
-            let Some(source_ep) = ctrl
-                .source_slot
-                .upgrade()
-                .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
-                .filter(|ep| !ep.host.is_closed())
+            let Some(source_ep) = weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key)
             else {
                 self.warn(t(DirectUiMsg::MenuReasonSourceDisconnected));
                 cx.notify();
@@ -2657,9 +2714,6 @@ impl SftpDemo {
 
     /// 两端都已重新连上时，对停在 `StatusUnknown` 的直传任务自动发起重连检查（先停旧进程；有取消标记则报已取消，否则核对后续传或停在需要处理）。
     pub(super) fn resume_unknown_direct_jobs_if_connected(&mut self, cx: &mut Context<Self>) {
-        let Some(target_ep) = self.current_direct_endpoint() else {
-            return;
-        };
         let unknown_ids: Vec<TransferId> = self
             .transfers
             .iter()
@@ -2673,42 +2727,69 @@ impl SftpDemo {
 
         let mut any_resumed = false;
         for id in unknown_ids {
-            let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
-                continue;
-            };
-            let Some(source_ep) = ctrl
-                .source_slot
-                .upgrade()
-                .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
-                .filter(|ep| !ep.host.is_closed())
-            else {
-                continue;
-            };
-            ctrl.attempt_abort = Arc::new(AtomicBool::new(false));
-            ctrl.cancel_notify = Arc::new(Notify::new());
-            ctrl.run_gen += 1;
-            let run_gen = ctrl.run_gen;
-
-            if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
-                && let Some(meta) = row.direct.as_mut()
-            {
-                meta.state = DirectJobState::Probing;
-                meta.is_resuming = true;
-                row.state = TransferState::Planning;
-            }
-            self.spawn_direct_worker(
-                id,
-                run_gen,
-                DirectWorkerMode::Reconnected,
-                source_ep,
-                target_ep.clone(),
-            );
-            any_resumed = true;
+            any_resumed |= self.resume_unknown_direct_job(id);
         }
         if any_resumed {
             self.sync_install_state();
             cx.notify();
         }
+    }
+
+    /// 刚跑完这一轮就停在「状态未知」：两端已经换了新连接才直接恢复；还是那一对连接时
+    /// 等重连通知，否则会原地反复重试。
+    fn resume_unknown_direct_job_if_reconnected(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.direct_jobs.get(&id) else {
+            return;
+        };
+        let (Some(source_ep), Some(target_ep)) = (
+            weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key),
+            slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key),
+        ) else {
+            return;
+        };
+        let now = (
+            source_ep.host.connection_epoch(),
+            target_ep.host.connection_epoch(),
+        );
+        if *ctrl.run_epochs.lock().unwrap_or_else(|p| p.into_inner()) == Some(now) {
+            return;
+        }
+        if self.resume_unknown_direct_job(id) {
+            self.sync_install_state();
+            cx.notify();
+        }
+    }
+
+    fn resume_unknown_direct_job(&mut self, id: TransferId) -> bool {
+        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
+            return false;
+        };
+        let (Some(source_ep), Some(target_ep)) = (
+            weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key),
+            slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key),
+        ) else {
+            return false;
+        };
+        ctrl.attempt_abort = Arc::new(AtomicBool::new(false));
+        ctrl.cancel_notify = Arc::new(Notify::new());
+        ctrl.run_gen += 1;
+        let run_gen = ctrl.run_gen;
+
+        if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
+            && let Some(meta) = row.direct.as_mut()
+        {
+            meta.state = DirectJobState::Probing;
+            meta.is_resuming = true;
+            row.state = TransferState::Planning;
+        }
+        self.spawn_direct_worker(
+            id,
+            run_gen,
+            DirectWorkerMode::Reconnected,
+            source_ep,
+            target_ep,
+        );
+        true
     }
 
     /// 窗口关闭或 ZeeTerm 确认退出时，停掉所有仍在运行的远端 `ZT_TASK` 进程（有界 3 秒超时，绝不挂死退出）。
@@ -2740,11 +2821,11 @@ impl SftpDemo {
                 .and_then(|r| r.direct.as_ref())
                 .is_some_and(|m| m.state.is_unfinished());
             if is_active {
-                let src_ep = ctrl
-                    .source_slot
-                    .upgrade()
-                    .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone());
-                to_stop.push((ctrl.task_tag, src_ep, target_ep_opt.clone()));
+                let src_ep = weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key);
+                let dst_ep = target_ep_opt
+                    .clone()
+                    .filter(|e| e.server_key == ctrl.target_server_key);
+                to_stop.push((ctrl.task_tag, src_ep, dst_ep));
             }
         }
 

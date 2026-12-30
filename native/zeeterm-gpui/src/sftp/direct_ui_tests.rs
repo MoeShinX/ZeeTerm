@@ -440,7 +440,11 @@ enum UiFakeMode {
     AuthDenied,
     HangTransfer,
     FailMidTransfer,
+    /// 连接没断，但开不了跑 rsync 的通道。
+    ChannelFails,
 }
+
+static NEXT_FAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct UiFakeDirectHost {
     key: String,
@@ -459,6 +463,8 @@ struct UiFakeDirectHost {
     peer: Mutex<Option<Weak<UiFakeDirectHost>>>,
     mirror_local_root: Option<std::path::PathBuf>,
     rsync_runs: std::sync::atomic::AtomicUsize,
+    /// 每条新连接一个代次，和真实连接一样。
+    epoch: u64,
 }
 
 impl UiFakeDirectHost {
@@ -497,6 +503,7 @@ impl UiFakeDirectHost {
             peer: Mutex::new(None),
             mirror_local_root: mirror_root,
             rsync_runs: std::sync::atomic::AtomicUsize::new(0),
+            epoch: NEXT_FAKE_EPOCH.fetch_add(1, Ordering::SeqCst),
         })
     }
 
@@ -658,7 +665,7 @@ impl DirectHost for UiFakeDirectHost {
     }
 
     fn connection_epoch(&self) -> u64 {
-        1
+        self.epoch
     }
 
     fn is_closed(&self) -> bool {
@@ -988,6 +995,14 @@ impl DirectHost for UiFakeDirectHost {
             );
 
             let mode = *self.mode.lock().unwrap();
+            if mode == UiFakeMode::ChannelFails {
+                self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                peer.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                    rk::DIRECT_EXEC_FAILED,
+                    "channel open failed",
+                )));
+            }
             if mode == UiFakeMode::HangTransfer {
                 on_chunk(
                     ExecStreamKind::Stdout,

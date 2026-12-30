@@ -1230,6 +1230,17 @@ impl DirectCopySession {
     ///
     /// 注意：只中断当前通道（`channel_cancel`），绝不设置 `cancel_requested`！
     /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
+    /// 还没开始跑（排到名额时没连上，或重试 / 答完询问后刚要跑）就断线：不管原来停在哪个
+    /// 状态都挂到「状态未知」，重连后按原任务恢复。`cancelled` 是用户这一次有没有点取消。
+    pub fn park_for_reconnect(&mut self, cancelled: bool) {
+        if matches!(self.state, DirectJobState::Done | DirectJobState::Skipped) {
+            return;
+        }
+        self.cancel_requested = cancelled;
+        self.channel_cancel.store(true, Ordering::SeqCst);
+        self.state = DirectJobState::StatusUnknown;
+    }
+
     pub fn mark_disconnected(&mut self) {
         self.channel_cancel.store(true, Ordering::SeqCst);
         if matches!(
@@ -3870,11 +3881,25 @@ impl DirectCopySession {
 
         let capture = match stream_res {
             Ok(c) => c,
-            Err(_) => {
+            Err(err) => {
                 if self.cancel_requested {
                     return Err(SessionStepError::Cancelled);
                 }
-                return Err(SessionStepError::Disconnected);
+                if cancel_flag.load(Ordering::SeqCst)
+                    || source_host.is_closed()
+                    || target_host.is_closed()
+                {
+                    return Err(SessionStepError::Disconnected);
+                }
+                // J5：连接还在。当断线处理会停在「状态未知」，并被自动恢复反复重试。
+                return Err(SessionStepError::Failed(
+                    Reason::new(
+                        rk::DIRECT_TRANSFER_CHANNEL_FAILED,
+                        format!("无法在 {runner_label} 上运行传输命令：{err}"),
+                    )
+                    .with("host", runner_label)
+                    .with("detail", err.to_string()),
+                ));
             }
         };
 
