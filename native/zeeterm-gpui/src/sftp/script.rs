@@ -1325,8 +1325,10 @@ impl SftpDemo {
             "unavailable" => {
                 self.queue_open = false;
                 // H13.7：使用与真实探测完全一致的 `classify_ssh_probe_error` + `format_attempts_lines` 生成推/拉原因，不手写假文字
-                let push_addr = validate_address("db-1", "10.20.1.12").expect("valid push ip");
-                let pull_addr = validate_address("web-1", "10.20.1.11").expect("valid pull ip");
+                let push_addr =
+                    validate_address("db-1", "10.20.1.12").map_err(|e| e.to_string())?;
+                let pull_addr =
+                    validate_address("web-1", "10.20.1.11").map_err(|e| e.to_string())?;
                 let push_attempts = [DirectionAttempt {
                     target: Some(push_addr.display_host_port(22)),
                     reason: classify_ssh_probe_error(
@@ -1652,13 +1654,13 @@ mod u80_live {
         }
 
         fn link(a: &Arc<Self>, b: &Arc<Self>) {
-            *a.peer.lock().unwrap() = Some(Arc::downgrade(b));
-            *b.peer.lock().unwrap() = Some(Arc::downgrade(a));
+            *a.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(b));
+            *b.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(a));
         }
 
         fn put_dir(&self, path: &str) {
             let norm = remote_path::normalize(path);
-            let mut fs = self.fs.lock().unwrap();
+            let mut fs = self.fs.lock().unwrap_or_else(|p| p.into_inner());
             let mut cur = String::new();
             for seg in norm.split('/').filter(|s| !s.is_empty()) {
                 cur.push('/');
@@ -1677,7 +1679,7 @@ mod u80_live {
             let parent = remote_path::parent(&norm);
             self.put_dir(&parent);
             let tick = self.clock.fetch_add(1, Ordering::SeqCst);
-            self.fs.lock().unwrap().insert(
+            self.fs.lock().unwrap_or_else(|p| p.into_inner()).insert(
                 norm,
                 LiveNode {
                     kind: EntryKindTag::File,
@@ -1792,13 +1794,19 @@ mod u80_live {
                     )));
                 }
                 if script.starts_with("# zt-op: write-token\n") {
-                    let pos = script.find(".zeeterm-direct-id-").unwrap();
-                    let name: String = script[pos..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                        .collect();
-                    let val = unquote_after(script, "printf '%s\\n' ").unwrap();
-                    self.tokens.lock().unwrap().insert(name, val);
+                    if let Some(pos) = script.find(".zeeterm-direct-id-") {
+                        let name: String = script[pos..]
+                            .chars()
+                            .take_while(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                            })
+                            .collect();
+                        let val = unquote_after(script, "printf '%s\\n' ").unwrap_or_default();
+                        self.tokens
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(name, val);
+                    }
                     return Ok(ok_cap(format!("BOOT_ID={}\n", self.boot_id)));
                 }
                 if script.starts_with("# zt-op: write-ssh-cfg\n")
@@ -1812,7 +1820,10 @@ mod u80_live {
                                 c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
                             })
                             .collect();
-                        self.tokens.lock().unwrap().remove(&name);
+                        self.tokens
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&name);
                     }
                     return Ok(ok_cap(""));
                 }
@@ -1820,22 +1831,30 @@ mod u80_live {
                     return Ok(ok_cap("proxycommand none\n"));
                 }
                 if script.starts_with("# zt-op: ssh-probe\n") {
-                    let pos = script.find(".zeeterm-direct-id-").unwrap();
-                    let name: String = script[pos..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                        .collect();
-                    let peer = self
+                    let name: String = script
+                        .find(".zeeterm-direct-id-")
+                        .map(|pos| {
+                            script[pos..]
+                                .chars()
+                                .take_while(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let Some(peer) = self
                         .peer
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                         .and_then(Weak::upgrade)
-                        .expect("peer");
+                    else {
+                        return Ok(ok_cap(""));
+                    };
                     let tok = peer
                         .tokens
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .get(&name)
                         .cloned()
                         .unwrap_or_default();
@@ -1868,15 +1887,21 @@ mod u80_live {
                     return Ok(ok_cap("OK=1\n"));
                 }
                 if script.starts_with("# zt-op: prepare-temp-dir\n") {
-                    let root = unquote_after(script, "root=").unwrap();
-                    let tmp = unquote_after(script, "tmp=").unwrap();
-                    self.put_dir(&root);
-                    self.put_dir(&tmp);
+                    let root = unquote_after(script, "root=").unwrap_or_default();
+                    let tmp = unquote_after(script, "tmp=").unwrap_or_default();
+                    if !root.is_empty() {
+                        self.put_dir(&root);
+                    }
+                    if !tmp.is_empty() {
+                        self.put_dir(&tmp);
+                    }
                     return Ok(ok_cap("READY=1\n"));
                 }
                 if script.starts_with("# zt-op: prepare-stage-dir\n") {
-                    let st = unquote_after(script, "mkdir -p -- ").unwrap();
-                    self.put_dir(&st);
+                    let st = unquote_after(script, "mkdir -p -- ").unwrap_or_default();
+                    if !st.is_empty() {
+                        self.put_dir(&st);
+                    }
                     return Ok(ok_cap(""));
                 }
                 if script.starts_with("# zt-op: exclusive-mkdir-batch\n") {
@@ -1885,11 +1910,18 @@ mod u80_live {
                         let Some(rest) = line.strip_prefix("do_one ") else {
                             continue;
                         };
-                        let idx_s = rest.split_whitespace().next().unwrap();
+                        let idx_s = rest.split_whitespace().next().unwrap_or("0");
                         let quoted = unquote_all_tokens(rest);
+                        if quoted.len() < 2 {
+                            continue;
+                        }
                         let d = remote_path::normalize(&quoted[0]);
                         let owned = quoted[1] == "1";
-                        let exists = self.fs.lock().unwrap().contains_key(&d);
+                        let exists = self
+                            .fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains_key(&d);
                         if exists {
                             if owned {
                                 out.push_str(&format!("ITEM={idx_s}|OK\n"));
@@ -1912,11 +1944,14 @@ mod u80_live {
                         let Some(rest) = line.strip_prefix("link_one ") else {
                             continue;
                         };
-                        let idx_s = rest.split_whitespace().next().unwrap();
+                        let idx_s = rest.split_whitespace().next().unwrap_or("0");
                         let quoted = unquote_all_tokens(rest);
+                        if quoted.len() < 2 {
+                            continue;
+                        }
                         let st = remote_path::normalize(&quoted[0]);
                         let fn_p = remote_path::normalize(&quoted[1]);
-                        let mut fs = self.fs.lock().unwrap();
+                        let mut fs = self.fs.lock().unwrap_or_else(|p| p.into_inner());
                         let Some(node) = fs.remove(&st) else {
                             out.push_str(&format!("ITEM={idx_s}|MISSING_STAGE|\n"));
                             break;
@@ -1932,17 +1967,23 @@ mod u80_live {
                     return Ok(ok_cap(out));
                 }
                 if script.starts_with("# zt-op: remove-temp-dir\n") {
-                    let d = remote_path::normalize(&unquote_after(script, "d=").unwrap());
-                    let prefix = format!("{d}/");
-                    self.fs
-                        .lock()
-                        .unwrap()
-                        .retain(|k, _| k != &d && !k.starts_with(&prefix));
+                    let d_raw = unquote_after(script, "d=").unwrap_or_default();
+                    if !d_raw.is_empty() {
+                        let d = remote_path::normalize(&d_raw);
+                        let prefix = format!("{d}/");
+                        self.fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|k, _| k != &d && !k.starts_with(&prefix));
+                    }
                     return Ok(ok_cap("CLEANED=1\n"));
                 }
                 if script.starts_with("# zt-op: stop-task\n") {
-                    let tag = unquote_after(script, "tag=").unwrap();
-                    self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                    let tag = unquote_after(script, "tag=").unwrap_or_default();
+                    self.procs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retain(|(_, t)| t != &tag);
                     return Ok(ok_cap("STOP_RESULT=STOPPED\n"));
                 }
                 if script.starts_with("# zt-op: clean-stale-temp\n") {
@@ -1974,12 +2015,17 @@ mod u80_live {
                     {
                         tokio::time::sleep(Duration::from_millis(15)).await;
                     }
-                    let root = remote_path::normalize(&unquote_after(script, "root=").unwrap());
+                    let root = remote_path::normalize(
+                        &unquote_after(script, "root=").unwrap_or_else(|| "/".to_owned()),
+                    );
                     let tops_line = script
                         .lines()
                         .find(|l| l.starts_with("for item in "))
-                        .unwrap();
-                    let raw_tops = &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
+                        .unwrap_or("");
+                    let raw_tops = tops_line
+                        .strip_prefix("for item in ")
+                        .and_then(|s| s.strip_suffix("; do"))
+                        .unwrap_or("");
                     let wanted: HashSet<String> = unquote_all_tokens(raw_tops)
                         .into_iter()
                         .filter(|s| !s.is_empty())
@@ -1992,7 +2038,7 @@ mod u80_live {
                     let snap: Vec<(String, LiveNode)> = self
                         .fs
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|p| p.into_inner())
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
@@ -2034,21 +2080,38 @@ mod u80_live {
                     });
                 }
 
-                let tag = unquote_after(script, "ZT_TASK=").unwrap();
-                let peer = self
+                let tag = unquote_after(script, "ZT_TASK=").unwrap_or_default();
+                let Some(peer) = self
                     .peer
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
                     .and_then(Weak::upgrade)
-                    .expect("peer");
+                else {
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: "missing peer".to_owned(),
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 12,
+                        exit_code: Some(1),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                };
                 let pid = {
-                    let mut g = self.next_pid.lock().unwrap();
+                    let mut g = self.next_pid.lock().unwrap_or_else(|p| p.into_inner());
                     *g += 1;
                     *g
                 };
-                self.procs.lock().unwrap().push((pid, tag.clone()));
-                peer.procs.lock().unwrap().push((pid + 1000, tag.clone()));
+                self.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((pid, tag.clone()));
+                peer.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((pid + 1000, tag.clone()));
                 on_chunk(
                     ExecStreamKind::Stdout,
                     format!("__ZT_PID={pid}\n").as_bytes(),
@@ -2085,34 +2148,50 @@ mod u80_live {
                     }
                 }
 
-                let raw = decode_files_from_write_script(script).expect("decode files-from");
+                let raw = decode_files_from_write_script(script).unwrap_or_default();
                 let rels: Vec<String> = raw
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8(s.to_vec()).unwrap())
+                    .filter_map(|s| String::from_utf8(s.to_vec()).ok())
                     .collect();
                 let rsync_line = script
                     .lines()
                     .find(|l| l.starts_with("rsync "))
-                    .unwrap()
+                    .unwrap_or("")
                     .trim_end_matches(" &");
-                let after_sep = rsync_line.split(" -- ").nth(1).unwrap();
-                let src_root = unquote_after(after_sep, "").unwrap();
-                let second_start = after_sep.find("' ").unwrap() + 2;
-                let dst_spec = unquote_after(&after_sep[second_start..], "").unwrap();
-                let dst_root = dst_spec.rsplit_once(':').unwrap().1.to_owned();
+                let after_sep = rsync_line.split(" -- ").nth(1).unwrap_or("");
+                let src_root = unquote_after(after_sep, "").unwrap_or_default();
+                let dst_spec = after_sep
+                    .find("' ")
+                    .and_then(|pos| unquote_after(&after_sep[pos + 2..], ""))
+                    .unwrap_or_default();
+                let dst_root = dst_spec
+                    .rsplit_once(':')
+                    .map(|(_, p)| p.to_owned())
+                    .unwrap_or_default();
                 let ignore_existing = rsync_line.contains("--ignore-existing");
 
                 let mut sent = 0usize;
                 for rel in &rels {
                     let sp = remote_path::normalize(&remote_path::join(&src_root, rel));
                     let dp = remote_path::normalize(&remote_path::join(&dst_root, rel));
-                    let node = self.fs.lock().unwrap().get(&sp).cloned();
+                    let node = self
+                        .fs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&sp)
+                        .cloned();
                     if let Some(n) = node {
                         match n.kind {
                             EntryKindTag::Dir => peer.put_dir(&dp),
                             EntryKindTag::File => {
-                                if ignore_existing && peer.fs.lock().unwrap().contains_key(&dp) {
+                                if ignore_existing
+                                    && peer
+                                        .fs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .contains_key(&dp)
+                                {
                                     continue;
                                 }
                                 peer.put_file_sized(&dp, n.size);
@@ -2131,8 +2210,14 @@ mod u80_live {
                     format!("  {sent} 100%   58.00MB/s    0:00:00 (xfr#2, to-chk=0/3)\r")
                         .as_bytes(),
                 );
-                self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
-                peer.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                self.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(_, t)| t != &tag);
+                peer.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(_, t)| t != &tag);
                 if self
                     .arm_peer_verify_hold_after_rsync
                     .swap(false, Ordering::SeqCst)

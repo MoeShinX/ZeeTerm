@@ -36,7 +36,10 @@ pub(crate) fn find_posix_sh() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        if let Ok(out) = Command::new("sh").args(["-c", "printf ok"]).output() {
+        let mut probe_cmd = Command::new("sh");
+        probe_cmd.args(["-c", "printf ok"]);
+        crate::process_util::hide_console(&mut probe_cmd);
+        if let Ok(out) = probe_cmd.output() {
             if out.status.success() && out.stdout == b"ok" {
                 return Some(PathBuf::from("sh"));
             }
@@ -70,6 +73,7 @@ impl RealLocalShHost {
 
     fn build_command(&self) -> Command {
         let mut cmd = Command::new(&self.sh_bin);
+        crate::process_util::hide_console(&mut cmd);
         cmd.arg("-s")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -139,7 +143,10 @@ impl RealLocalShHost {
         if let Some(bin_dir) = self.sh_bin.parent() {
             let cygpath = bin_dir.join("cygpath.exe");
             if cygpath.is_file() {
-                if let Ok(out) = Command::new(cygpath).arg("-u").arg(host_path).output() {
+                let mut cyg_cmd = Command::new(cygpath);
+                cyg_cmd.arg("-u").arg(host_path);
+                crate::process_util::hide_console(&mut cyg_cmd);
+                if let Ok(out) = cyg_cmd.output() {
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                         if !s.is_empty() {

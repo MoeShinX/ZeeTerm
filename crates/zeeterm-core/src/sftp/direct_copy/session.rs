@@ -2758,9 +2758,9 @@ impl DirectCopySession {
             // 1. 顶层单文件（尤其是改名过的 `a.txt -> a-copy.txt`）：绝不直接写 `target_root`（否则会按源名盖掉用户原文件 `a.txt`！），
             //    而是先传进 `temp_dir/__retransfer__/<src_name>`，再在目标机核对副本 `a-copy.txt` 快照未变后原子替换到 `a-copy.txt`！
             // 2. 同一源目录、目标目录的重传项合并为一趟执行。
+            type RenamedDirRetransferGroup = ((String, String), Vec<(String, String)>);
             let mut direct_retransfers: Vec<(String, String)> = Vec::new(); // (dst_rel, rel)
-            let mut renamed_dir_retransfers: Vec<((String, String), Vec<(String, String)>)> =
-                Vec::new();
+            let mut renamed_dir_retransfers: Vec<RenamedDirRetransferGroup> = Vec::new();
             let mut staged_top_retransfers: Vec<(String, String, String, FileStamp)> = Vec::new();
 
             for (dst_rel, expected_dst) in &modified_source_retransfers {
@@ -4611,9 +4611,11 @@ mod tests {
                         let quoted = extract_all_shell_quoted(rest);
                         let d = remote_path::normalize(&quoted[0]);
                         let owned = quoted[1] == "1";
-                        let mode = (!quoted[2].is_empty())
-                            .then(|| u32::from_str_radix(&quoted[2], 8).unwrap_or(0o755))
-                            .unwrap_or(0o755);
+                        let mode = if !quoted[2].is_empty() {
+                            u32::from_str_radix(&quoted[2], 8).unwrap_or(0o755)
+                        } else {
+                            0o755
+                        };
                         if owned {
                             if let Some(node) = self.node(&d) {
                                 if node.kind == EntryKindTag::Symlink {
@@ -6899,7 +6901,7 @@ mod tests {
                 b_ref2.put_file("/data/dst/dir/1.txt", b"one", 0o644, 300, 300);
                 cancel_handle.store(true, Ordering::SeqCst);
             };
-            let _ = cancel_later;
+            std::mem::drop(cancel_later);
             let (_, ()) = tokio::join!(
                 s.run(&cache, a.as_ref(), &ea, b.as_ref(), &eb, &|_| {}),
                 interrupt_fut,
