@@ -2545,7 +2545,7 @@ fn j5_ui_never_transfers_to_a_different_server_in_the_same_slot(cx: &mut TestApp
     assert!(!other.fs.lock().unwrap().contains_key("/j5k.bin"));
 }
 
-/// 答完同名询问时槽位已是别的服务器：不开跑。
+/// 答完同名询问时槽位已是别的服务器：回答不收，面板留着；换回原服务器后再答能传完。
 #[::gpui::test]
 fn j5_ui_conflict_answer_is_not_sent_to_a_different_server(cx: &mut TestAppContext) {
     let (s_left, s_right) = (
@@ -2556,18 +2556,61 @@ fn j5_ui_conflict_answer_is_not_sent_to_a_different_server(cx: &mut TestAppConte
     h.host_right.put_file("/j5a.bin", b"old");
     h.click_direct_to_right("j5a.bin");
     h.wait("询问同名", |r, _| r.front_direct_conflict().is_some());
+    let original = Arc::clone(&h.host_right);
     let other = UiFakeDirectHost::new("deploy@db-2:22", "boot-db-2", "10.20.1.13", None);
     UiFakeDirectHost::link(&h.host_left, &other);
     set_right_slot(&mut h, &other);
     let right = h.right.clone();
-    h.cx.update(|window, cx| {
-        right.update(cx, |v, cx| {
-            v.answer_direct_conflict(DirectUiConflictAction::FileOverwrite, window, cx)
+    let answer = |h: &mut DirectDualHarness<'_>| {
+        h.cx.update(|window, cx| {
+            right.update(cx, |v, cx| {
+                v.answer_direct_conflict(DirectUiConflictAction::FileOverwrite, window, cx)
+            });
         });
-    });
+    };
+    answer(&mut h);
     pump_for(&mut h, 300);
+    assert!(h.read(|r, _| r.front_direct_conflict().is_some()));
     assert_eq!(h.host_left.rsync_runs.load(Ordering::SeqCst), 0);
     assert!(!other.fs.lock().unwrap().contains_key("/j5a.bin"));
+
+    UiFakeDirectHost::link(&h.host_left, &original);
+    set_right_slot(&mut h, &original);
+    answer(&mut h);
+    h.wait("换回原服务器后传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    assert!(!other.fs.lock().unwrap().contains_key("/j5a.bin"));
+}
+
+/// 排队期间连接换过、旧连接还没断开：轮到它时用现在的连接。
+#[::gpui::test]
+fn j5_ui_queued_job_uses_the_connection_current_when_it_starts(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5n-l"),
+        InProcServer::start("u80-j5n-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5n.bin");
+    let held = hold_both_permits();
+    h.click_direct_to_right("j5n.bin");
+    h.wait("排队中", |r, _| {
+        review_state(r) == Some(DirectJobState::Queued)
+    });
+    let old = Arc::clone(&h.host_right);
+    let fresh = UiFakeDirectHost::new(
+        &old.key,
+        "boot-db-1",
+        "10.20.1.12",
+        Some(s_right.root.path().to_path_buf()),
+    );
+    UiFakeDirectHost::link(&h.host_left, &fresh);
+    set_right_slot(&mut h, &fresh);
+    drop(held);
+    h.wait("传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    assert!(fresh.fs.lock().unwrap().contains_key("/j5n.bin"));
+    assert!(!old.fs.lock().unwrap().contains_key("/j5n.bin"));
 }
 
 /// 新连接先换好，旧连接上的任务随后才停在「状态未知」：直接恢复，不用等下一次重连。

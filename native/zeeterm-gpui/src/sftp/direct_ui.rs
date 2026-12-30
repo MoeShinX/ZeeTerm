@@ -2639,6 +2639,23 @@ impl SftpDemo {
             _ => return,
         };
 
+        // 这个回答一给就要开跑时，先确认两边还连着原来的服务器；连不上就不收，面板留着再答。
+        let Some(ctrl) = self.direct_jobs.get(&job_id) else {
+            return;
+        };
+        if ctrl.pending_conflicts.len() <= 1 {
+            if slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key).is_none() {
+                self.warn(t(SftpMsg::NotConnectedYet));
+                cx.notify();
+                return;
+            }
+            if weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key).is_none() {
+                self.warn(t(DirectUiMsg::MenuReasonSourceDisconnected));
+                cx.notify();
+                return;
+            }
+        }
+
         let (all_answered_for_job, session_arc, next_suggestion) = {
             let Some(ctrl) = self.direct_jobs.get_mut(&job_id) else {
                 return;
