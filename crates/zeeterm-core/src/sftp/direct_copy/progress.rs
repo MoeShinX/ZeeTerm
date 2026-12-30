@@ -1,6 +1,6 @@
 //! P2 `rsync --info=progress2` 流式输出解析与退出码分类。
 
-use crate::error::{Reason, reason_keys as rk};
+use crate::error::{reason_keys as rk, Reason};
 
 /// 单行缓冲的最大字节数：防止异常无换行的超长输出持续占内存。
 const MAX_LINE_BUFFER_BYTES: usize = 4096;
@@ -153,10 +153,7 @@ pub fn parse_progress2_line(line: &str) -> Option<ProgressFrame> {
 }
 
 fn parse_comma_u64(token: &str) -> Option<u64> {
-    if !token
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == ',')
-    {
+    if !token.chars().all(|c| c.is_ascii_digit() || c == ',') {
         return None;
     }
     let clean: String = token.chars().filter(|&c| c != ',').collect();
@@ -178,10 +175,9 @@ fn parse_rsync_speed(token: &str) -> Option<u64> {
         .or_else(|| suffix_stripped_unit(suffix_stripped, "kB"))
     {
         (n, 1_000.0_f64)
-    } else if let Some(n) = suffix_stripped_unit(suffix_stripped, "B") {
-        (n, 1.0_f64)
     } else {
-        return None;
+        let n = suffix_stripped_unit(suffix_stripped, "B")?;
+        (n, 1.0_f64)
     };
     let val: f64 = num_part.parse().ok()?;
     if !val.is_finite() || val < 0.0 {
@@ -201,7 +197,11 @@ fn parse_eta_hms(token: &str) -> Option<u64> {
             let hh: u64 = h.parse().ok()?;
             let mm: u64 = m.parse().ok()?;
             let ss: u64 = s.parse().ok()?;
-            Some(hh.saturating_mul(3600).saturating_add(mm * 60).saturating_add(ss))
+            Some(
+                hh.saturating_mul(3600)
+                    .saturating_add(mm * 60)
+                    .saturating_add(ss),
+            )
         }
         [m, s] => {
             let mm: u64 = m.parse().ok()?;
@@ -244,13 +244,11 @@ pub fn classify_rsync_exit(
     timed_out: bool,
 ) -> Result<(), Reason> {
     if timed_out {
-        return Err(
-            Reason::new(
-                rk::DIRECT_RSYNC_TIMEOUT,
-                "服务器之间的传输链路超时无响应（rsync 退出码 30）",
-            )
-            .with("code", 30u32),
-        );
+        return Err(Reason::new(
+            rk::DIRECT_RSYNC_TIMEOUT,
+            "服务器之间的传输链路超时无响应（rsync 退出码 30）",
+        )
+        .with("code", 30u32));
     }
 
     match exit_code {
@@ -259,89 +257,71 @@ pub fn classify_rsync_exit(
             let lower = stderr_tail.to_ascii_lowercase();
             let detail = summarize_stderr_lines(stderr_tail, 3);
             if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
-                Err(
-                    Reason::new(
-                        rk::DIRECT_RSYNC_DISK_FULL,
-                        format!("目标服务器磁盘空间不足：{detail}"),
-                    )
-                    .with("detail", detail),
+                Err(Reason::new(
+                    rk::DIRECT_RSYNC_DISK_FULL,
+                    format!("目标服务器磁盘空间不足：{detail}"),
                 )
+                .with("detail", detail))
             } else if lower.contains("permission denied") {
-                Err(
-                    Reason::new(
-                        rk::DIRECT_RSYNC_PERMISSION_DENIED,
-                        format!("服务器文件权限不足：{detail}"),
-                    )
-                    .with("detail", detail),
+                Err(Reason::new(
+                    rk::DIRECT_RSYNC_PERMISSION_DENIED,
+                    format!("服务器文件权限不足：{detail}"),
                 )
+                .with("detail", detail))
             } else {
-                Err(
-                    Reason::new(
-                        rk::DIRECT_RSYNC_FAILED,
-                        format!("rsync 文件读写失败（退出码 11）：{detail}"),
-                    )
-                    .with("code", 11u32)
-                    .with("detail", detail),
+                Err(Reason::new(
+                    rk::DIRECT_RSYNC_FAILED,
+                    format!("rsync 文件读写失败（退出码 11）：{detail}"),
                 )
+                .with("code", 11u32)
+                .with("detail", detail))
             }
         }
         Some(12) => {
             let detail = summarize_stderr_lines(stderr_tail, 3);
-            Err(
-                Reason::new(
-                    rk::DIRECT_RSYNC_SSH_FAILED,
-                    format!("服务器之间的 SSH / rsync 数据流中断（退出码 12）：{detail}"),
-                )
-                .with("detail", detail),
+            Err(Reason::new(
+                rk::DIRECT_RSYNC_SSH_FAILED,
+                format!("服务器之间的 SSH / rsync 数据流中断（退出码 12）：{detail}"),
             )
+            .with("detail", detail))
         }
         Some(23) => {
             let detail = summarize_stderr_lines(stderr_tail, 4);
             let lower = stderr_tail.to_ascii_lowercase();
             if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
-                return Err(
-                    Reason::new(
-                        rk::DIRECT_RSYNC_DISK_FULL,
-                        format!("目标服务器磁盘空间不足：{detail}"),
-                    )
-                    .with("detail", detail),
-                );
-            }
-            Err(
-                Reason::new(
-                    rk::DIRECT_RSYNC_PARTIAL_FAILURE,
-                    format!("部分文件传输失败（rsync 退出码 23）：{detail}"),
+                return Err(Reason::new(
+                    rk::DIRECT_RSYNC_DISK_FULL,
+                    format!("目标服务器磁盘空间不足：{detail}"),
                 )
-                .with("detail", detail),
+                .with("detail", detail));
+            }
+            Err(Reason::new(
+                rk::DIRECT_RSYNC_PARTIAL_FAILURE,
+                format!("部分文件传输失败（rsync 退出码 23）：{detail}"),
             )
+            .with("detail", detail))
         }
         Some(24) => {
             let detail = summarize_stderr_lines(stderr_tail, 4);
-            Err(
-                Reason::new(
-                    rk::DIRECT_RSYNC_SOURCE_VANISHED,
-                    format!("源端有文件在传输中途消失（rsync 退出码 24）：{detail}"),
-                )
-                .with("detail", detail),
+            Err(Reason::new(
+                rk::DIRECT_RSYNC_SOURCE_VANISHED,
+                format!("源端有文件在传输中途消失（rsync 退出码 24）：{detail}"),
             )
+            .with("detail", detail))
         }
-        Some(code @ 30) | Some(code @ 35) => Err(
-            Reason::new(
-                rk::DIRECT_RSYNC_TIMEOUT,
-                format!("服务器之间的传输链路超时无响应（rsync 退出码 {code}）"),
-            )
-            .with("code", code),
-        ),
+        Some(code @ 30) | Some(code @ 35) => Err(Reason::new(
+            rk::DIRECT_RSYNC_TIMEOUT,
+            format!("服务器之间的传输链路超时无响应（rsync 退出码 {code}）"),
+        )
+        .with("code", code)),
         Some(code) => {
             let detail = summarize_stderr_lines(stderr_tail, 3);
-            Err(
-                Reason::new(
-                    rk::DIRECT_RSYNC_FAILED,
-                    format!("rsync 传输失败（退出码 {code}）：{detail}"),
-                )
-                .with("code", code)
-                .with("detail", detail),
+            Err(Reason::new(
+                rk::DIRECT_RSYNC_FAILED,
+                format!("rsync 传输失败（退出码 {code}）：{detail}"),
             )
+            .with("code", code)
+            .with("detail", detail))
         }
         None => Err(Reason::new(
             rk::DIRECT_RSYNC_NO_EXIT,
@@ -360,7 +340,8 @@ mod tests {
 
         // 分块到达：PID 行 + ir-chk 行（不显示百分比）+ to-chk 行（显示百分比）
         let part1 = b"__ZT_PID=4123\n   1,048,576  33%    4.50MB/s    0:00:05 (xfr#1, ir-c";
-        let part2 = b"hk=1020/1500)\r  62,914,560 100%   12.00MB/s    0:00:00 (xfr#5, to-chk=0/5)\r";
+        let part2 =
+            b"hk=1020/1500)\r  62,914,560 100%   12.00MB/s    0:00:00 (xfr#5, to-chk=0/5)\r";
 
         let ev1 = parser.push_bytes(part1);
         assert_eq!(ev1, vec![ProgressStreamEvent::RunnerPid(4123)]);

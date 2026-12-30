@@ -1,19 +1,19 @@
 //! P1 直传可行性检测、方向与地址选择、双重身份确认与 10 分钟路由缓存。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::error::{Reason, ZeetermError, reason_keys as rk};
-use crate::sftp::direct_copy::DirectHost;
+use crate::error::{reason_keys as rk, Reason, ZeetermError};
 use crate::sftp::direct_copy::address::{
-    CandidateEndpoint, ValidatedAddress, candidate_endpoints, validate_username,
+    candidate_endpoints, validate_username, CandidateEndpoint, ValidatedAddress,
 };
 use crate::sftp::direct_copy::ssh_config::{
-    JumpHopSpec, MAX_PROXY_JUMP_HOPS, build_temp_ssh_config, parse_proxy_jump_chain,
-    parse_ssh_g_output,
+    build_temp_ssh_config, parse_proxy_jump_chain, parse_ssh_g_output, JumpHopSpec,
+    MAX_PROXY_JUMP_HOPS,
 };
+use crate::sftp::direct_copy::DirectHost;
 use crate::sftp::server_copy::shell_quote;
 
 /// P1 第 7 条：整个检测（两个方向、所有候选地址）共用的 30 秒总截止时间。
@@ -179,10 +179,7 @@ impl Deadline {
 }
 
 fn not_checked_reason() -> Reason {
-    Reason::new(
-        rk::DIRECT_NOT_CHECKED,
-        "未检测（已超过 30 秒总检测时限）",
-    )
+    Reason::new(rk::DIRECT_NOT_CHECKED, "未检测（已超过 30 秒总检测时限）")
 }
 
 fn probe_timeout_reason() -> Reason {
@@ -302,7 +299,11 @@ async fn check_host_prerequisites(
     }
 
     if os != "Linux" {
-        let shown_os = if os.is_empty() { "unknown".to_owned() } else { os };
+        let shown_os = if os.is_empty() {
+            "unknown".to_owned()
+        } else {
+            os
+        };
         return Err(StepFailure::Reason(
             Reason::new(
                 rk::DIRECT_NOT_LINUX,
@@ -314,11 +315,8 @@ async fn check_host_prerequisites(
     }
     if !has_ssh {
         return Err(StepFailure::Reason(
-            Reason::new(
-                rk::DIRECT_NO_SSH,
-                format!("{label} 上没有安装 ssh 客户端"),
-            )
-            .with("host", label),
+            Reason::new(rk::DIRECT_NO_SSH, format!("{label} 上没有安装 ssh 客户端"))
+                .with("host", label),
         ));
     }
     if !has_rsync {
@@ -336,7 +334,9 @@ async fn check_host_prerequisites(
         return Err(StepFailure::Reason(
             Reason::new(
                 rk::DIRECT_RSYNC_TOO_OLD,
-                format!("{label} 上的 rsync 版本过低或无法识别（当前 {found}，需要 3.1 或更高版本）"),
+                format!(
+                    "{label} 上的 rsync 版本过低或无法识别（当前 {found}，需要 3.1 或更高版本）"
+                ),
             )
             .with("host", label)
             .with("version", found),
@@ -561,6 +561,7 @@ async fn write_runner_temp_ssh_config(
 }
 
 /// 用 `ssh -F <cfg> -G` 递归检查目标与所有 `ProxyJump` 跳板机的生效配置，一旦出现 `ProxyCommand` 立即拒绝。
+#[allow(clippy::too_many_arguments)]
 async fn verify_no_proxy_command(
     runner: &dyn DirectHost,
     runner_label: &str,
@@ -572,12 +573,8 @@ async fn verify_no_proxy_command(
     cancel: &AtomicBool,
 ) -> Result<(), StepFailure> {
     let mut visited: HashSet<(Option<String>, String, Option<u16>)> = HashSet::new();
-    let mut queue: Vec<(Option<String>, ValidatedAddress, Option<u16>, usize)> = vec![(
-        Some(user.to_owned()),
-        address.clone(),
-        Some(port),
-        0usize,
-    )];
+    let mut queue: Vec<(Option<String>, ValidatedAddress, Option<u16>, usize)> =
+        vec![(Some(user.to_owned()), address.clone(), Some(port), 0usize)];
 
     while let Some((hop_user, hop_addr, hop_port, depth)) = queue.pop() {
         if cancel.load(Ordering::SeqCst) {
@@ -1067,27 +1064,33 @@ pub async fn probe_direct_route_with_budget(
     let deadline = Deadline::after(budget);
 
     // 1. 先检查源服务器 A 与目标服务器 B 的本地条件（Linux、ssh、rsync >= 3.1、boot_id）。
-    let prereq_a = match check_host_prerequisites(source_host, &source_spec.label, &deadline, cancel).await {
-        Ok(p) => Ok(p),
-        Err(StepFailure::Cancelled) => return DirectProbeOutcome::Cancelled,
-        Err(StepFailure::Reason(r)) => Err(r),
-    };
+    let prereq_a =
+        match check_host_prerequisites(source_host, &source_spec.label, &deadline, cancel).await {
+            Ok(p) => Ok(p),
+            Err(StepFailure::Cancelled) => return DirectProbeOutcome::Cancelled,
+            Err(StepFailure::Reason(r)) => Err(r),
+        };
     let prereq_b = match &prereq_a {
-        Ok(_) => match check_host_prerequisites(target_host, &target_spec.label, &deadline, cancel).await {
+        Ok(_) => match check_host_prerequisites(target_host, &target_spec.label, &deadline, cancel)
+            .await
+        {
             Ok(p) => Ok(p),
             Err(StepFailure::Cancelled) => return DirectProbeOutcome::Cancelled,
             Err(StepFailure::Reason(r)) => Err(r),
         },
         Err(_) if deadline.remaining().is_none() => Err(not_checked_reason()),
-        Err(_) => match check_host_prerequisites(target_host, &target_spec.label, &deadline, cancel).await {
-            Ok(p) => Ok(p),
-            Err(StepFailure::Cancelled) => return DirectProbeOutcome::Cancelled,
-            Err(StepFailure::Reason(r)) => Err(r),
-        },
+        Err(_) => {
+            match check_host_prerequisites(target_host, &target_spec.label, &deadline, cancel).await
+            {
+                Ok(p) => Ok(p),
+                Err(StepFailure::Cancelled) => return DirectProbeOutcome::Cancelled,
+                Err(StepFailure::Reason(r)) => Err(r),
+            }
+        }
     };
 
     // 任一端连基本条件（Linux / ssh / rsync >= 3.1 / boot_id）都不满足：两个方向都不可用，直接给出原因。
-    match (&prereq_a, &prereq_b) {
+    let (prereq_a, prereq_b) = match (prereq_a, prereq_b) {
         (Err(ra), Err(rb)) => {
             return DirectProbeOutcome::Unavailable(DirectProbeReport {
                 push_attempts: vec![
@@ -1136,11 +1139,8 @@ pub async fn probe_direct_route_with_budget(
                 }],
             });
         }
-        (Ok(_), Ok(_)) => {}
-    }
-
-    let prereq_a = prereq_a.expect("checked Ok above");
-    let prereq_b = prereq_b.expect("checked Ok above");
+        (Ok(pa), Ok(pb)) => (pa, pb),
+    };
 
     // 2. 先试方向一：A 推 B（执行机 A → 连接目标 B）。
     let push_attempts = match try_direction(
@@ -1472,8 +1472,8 @@ mod tests {
     use super::*;
     use crate::error::reason_keys as rk;
     use crate::sftp::direct_copy::validate_address;
-    use crate::ssh::BoxFuture;
     use crate::ssh::connection::ExecCapture;
+    use crate::ssh::BoxFuture;
 
     /// 内存里的共享家目录存储（可让两台假机器共享同一个 `Arc<Mutex<HashMap<String, String>>>` 模拟 NFS 家目录）。
     type HomeStore = Arc<Mutex<HashMap<String, String>>>;
@@ -1604,7 +1604,7 @@ mod tests {
         }
     }
 
-    fn extract_single_quoted_after<'a>(script: &'a str, needle: &str) -> Option<String> {
+    fn extract_single_quoted_after(script: &str, needle: &str) -> Option<String> {
         let idx = script.find(needle)?;
         let rest = &script[idx + needle.len()..];
         let start = rest.find('\'')?;
@@ -1743,9 +1743,7 @@ mod tests {
                             Err(stderr) => Ok(err_capture(255, stderr)),
                         };
                     }
-                    return Ok(ok_capture(format!(
-                        "hostname {host}\nproxycommand none\n"
-                    )));
+                    return Ok(ok_capture(format!("hostname {host}\nproxycommand none\n")));
                 }
 
                 if script.starts_with("# zt-op: ssh-probe\n") {
@@ -1883,7 +1881,14 @@ mod tests {
     #[test]
     fn address_and_username_whitelist_rejects_leading_dash_and_supports_ipv6() {
         // 严禁 '-' 开头
-        for bad_addr in ["-oProxyCommand=evil", "-V", "[-oEvil]", "bad host", "a;b", "fe80::1%eth0"] {
+        for bad_addr in [
+            "-oProxyCommand=evil",
+            "-V",
+            "[-oEvil]",
+            "bad host",
+            "a;b",
+            "fe80::1%eth0",
+        ] {
             let err = validate_address("srv-b", bad_addr).unwrap_err();
             assert_eq!(err.key(), rk::DIRECT_UNSAFE_ENDPOINT, "{bad_addr}");
         }
@@ -2005,7 +2010,10 @@ mod tests {
         let blocked = probe_direct_route(a.as_ref(), &spec_a, b.as_ref(), &spec_b, &cancel).await;
         match blocked {
             DirectProbeOutcome::Unavailable(report) => {
-                assert_eq!(report.push_attempts[0].reason.key(), rk::DIRECT_PROXY_COMMAND);
+                assert_eq!(
+                    report.push_attempts[0].reason.key(),
+                    rk::DIRECT_PROXY_COMMAND
+                );
             }
             other => panic!("expected ProxyCommand rejection, got {other:?}"),
         }
@@ -2136,8 +2144,6 @@ mod tests {
         let spec_b = spec("srv-b", "198.51.100.2", 22, "ops");
         let ok_b = FakeHost::linux("ops@b:22", "boot-b", None);
 
-        let mut non_linux = (*FakeHost::linux("ops@a:22", "boot-a", None)).os.clone();
-        let _ = &mut non_linux;
         let mac_a = Arc::new(FakeHost {
             os: "Darwin".to_owned(),
             ..FakeHost {
@@ -2186,8 +2192,14 @@ mod tests {
             write_token_calls: AtomicUsize::new(0),
             last_written_ssh_cfg: Mutex::new(None),
         });
-        if let DirectProbeOutcome::Unavailable(rep) =
-            probe_direct_route(old_rsync_a.as_ref(), &spec_a, ok_b.as_ref(), &spec_b, &cancel).await
+        if let DirectProbeOutcome::Unavailable(rep) = probe_direct_route(
+            old_rsync_a.as_ref(),
+            &spec_a,
+            ok_b.as_ref(),
+            &spec_b,
+            &cancel,
+        )
+        .await
         {
             assert_eq!(rep.push_attempts[0].reason.key(), rk::DIRECT_RSYNC_TOO_OLD);
         } else {
@@ -2220,14 +2232,15 @@ mod tests {
         match outcome {
             DirectProbeOutcome::Unavailable(report) => {
                 assert_eq!(report.push_attempts.len(), 2);
-                assert_eq!(report.push_attempts[0].reason.key(), rk::DIRECT_PROBE_TIMEOUT);
-                assert_eq!(report.push_attempts[1].reason.key(), rk::DIRECT_NOT_CHECKED);
-                assert!(
-                    report
-                        .pull_attempts
-                        .iter()
-                        .all(|item| item.reason.key() == rk::DIRECT_NOT_CHECKED)
+                assert_eq!(
+                    report.push_attempts[0].reason.key(),
+                    rk::DIRECT_PROBE_TIMEOUT
                 );
+                assert_eq!(report.push_attempts[1].reason.key(), rk::DIRECT_NOT_CHECKED);
+                assert!(report
+                    .pull_attempts
+                    .iter()
+                    .all(|item| item.reason.key() == rk::DIRECT_NOT_CHECKED));
             }
             other => panic!("expected budget timeout report, got {other:?}"),
         }
@@ -2236,7 +2249,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_skips_direction_search_but_always_reruns_identity_confirmation_and_invalidates_on_reconnect() {
+    async fn cache_skips_direction_search_but_always_reruns_identity_confirmation_and_invalidates_on_reconnect(
+    ) {
         let cancel = AtomicBool::new(false);
         let cache = DirectRouteCache::new();
         let a = FakeHost::linux("ops@a:22", "boot-a", None);
@@ -2333,14 +2347,8 @@ mod tests {
         });
 
         let started = Instant::now();
-        let outcome = probe_direct_route(
-            a.as_ref(),
-            &spec_a,
-            b.as_ref(),
-            &spec_b,
-            cancel.as_ref(),
-        )
-        .await;
+        let outcome =
+            probe_direct_route(a.as_ref(), &spec_a, b.as_ref(), &spec_b, cancel.as_ref()).await;
         assert_eq!(outcome, DirectProbeOutcome::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(a.remaining_temp_files().is_empty());

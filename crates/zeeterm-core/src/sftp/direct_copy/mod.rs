@@ -30,19 +30,19 @@ use crate::ssh::connection::{ExecCapture, ExecStreamCapture, ExecStreamKind};
 use crate::ssh::{BoxFuture, Connection};
 
 pub use address::{
-    CandidateEndpoint, ValidatedAddress, candidate_endpoints, parse_ssh_connection_server,
-    validate_address, validate_port, validate_username,
+    candidate_endpoints, parse_ssh_connection_server, validate_address, validate_port,
+    validate_username, CandidateEndpoint, ValidatedAddress,
 };
 pub use command::{
-    DEFAULT_RSYNC_IO_TIMEOUT_SECS, PlannedSourceItem, RsyncCommandParams, RsyncPassMode,
-    RsyncPreserveOptions, build_rsync_command, encode_files_from_zero, filter_files_from_entries,
-    temp_dir_for_task, validate_relative_entry, validate_task_tag,
+    build_rsync_command, encode_files_from_zero, filter_files_from_entries, temp_dir_for_task,
+    validate_relative_entry, validate_task_tag, PlannedSourceItem, RsyncCommandParams,
+    RsyncPassMode, RsyncPreserveOptions, DEFAULT_RSYNC_IO_TIMEOUT_SECS,
 };
 pub use conflict::{
-    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
-    DirectTopConflict, DirectTopConflictDecision, NulScanStreamParser,
     ensure_direct_not_into_self, suggest_free_top_name, type_conflict_reason,
-    validate_renamed_top_name, verified_count_and_size_summary,
+    validate_renamed_top_name, verified_count_and_size_summary, DirectDirConflictChoice,
+    DirectFileConflictChoice, DirectScanProgress, DirectScanStage, DirectTopConflict,
+    DirectTopConflictDecision, NulScanStreamParser,
 };
 pub use journal::{DirectCopyJournal, JournalRecord, STALE_TEMP_MAX_AGE_SECS};
 pub use ledger::{
@@ -50,22 +50,19 @@ pub use ledger::{
     RetryReconcilePlan, TargetAnomaly, TargetAnomalyKind,
 };
 pub use probe::{
-    DIRECT_CACHE_TTL, DIRECT_PROBE_BUDGET, DirectConfirmError, DirectDirection,
+    classify_ssh_probe_error, confirm_route_identity, parse_rsync_version, probe_direct_route,
+    probe_direct_route_with_budget, resolve_direct_route, DirectConfirmError, DirectDirection,
     DirectEndpointSpec, DirectProbeOutcome, DirectProbeReport, DirectRoute, DirectRouteCache,
-    DirectionAttempt, HostPrerequisites, RsyncVersion, classify_ssh_probe_error,
-    confirm_route_identity, parse_rsync_version, probe_direct_route,
-    probe_direct_route_with_budget, resolve_direct_route,
+    DirectionAttempt, HostPrerequisites, RsyncVersion, DIRECT_CACHE_TTL, DIRECT_PROBE_BUDGET,
 };
-pub use progress::{
-    ProgressFrame, ProgressStreamEvent, ProgressStreamParser, classify_rsync_exit,
-};
+pub use progress::{classify_rsync_exit, ProgressFrame, ProgressStreamEvent, ProgressStreamParser};
 pub use session::{
-    DEFAULT_TERM_GRACE, DirectCopySession, DirectJobSnapshot, DirectJobState, DirectTransferInput,
-    ProcessStopStatus, RemoteTreeEntry, stop_task_processes_on_host,
+    stop_task_processes_on_host, DirectCopySession, DirectJobSnapshot, DirectJobState,
+    DirectTransferInput, ProcessStopStatus, RemoteTreeEntry, DEFAULT_TERM_GRACE,
 };
 pub use ssh_config::{
-    JumpHopSpec, SshEffectiveConfig, build_temp_ssh_config, parse_proxy_jump_chain,
-    parse_ssh_g_output,
+    build_temp_ssh_config, parse_proxy_jump_chain, parse_ssh_g_output, JumpHopSpec,
+    SshEffectiveConfig,
 };
 
 /// 直传检测脚本单次输出上限（64 KiB 足够容纳 `ssh -G` 与探测输出）。

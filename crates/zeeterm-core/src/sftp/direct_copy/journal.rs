@@ -7,12 +7,12 @@
 //! - 本机没记录的远端隐藏目录一律不碰（可能是另一台电脑上的 ZeeTerm 留着重试的），也绝不主动去扫其他目录。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::sftp::direct_copy::command::{validate_task_tag, DIRECT_TEMP_DIR_PREFIX};
 use crate::sftp::direct_copy::DirectHost;
-use crate::sftp::direct_copy::command::{DIRECT_TEMP_DIR_PREFIX, validate_task_tag};
 use crate::sftp::path as remote_path;
 use crate::sftp::server_copy::shell_quote;
 
@@ -167,8 +167,7 @@ impl DirectCopyJournal {
                 .await
             {
                 if cap.exit_code == Some(0)
-                    && (cap.stdout.contains("STATUS=CLEANED")
-                        || cap.stdout.contains("STATUS=GONE"))
+                    && (cap.stdout.contains("STATUS=CLEANED") || cap.stdout.contains("STATUS=GONE"))
                 {
                     let _ = self.record_cleaned(&rec.task_tag, &rec.target_server_key);
                     cleaned.push(rec.task_tag);
@@ -190,8 +189,8 @@ fn write_records(path: &Path, records: &[JournalRecord]) -> Result<(), std::io::
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_vec_pretty(records)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let json =
+        serde_json::to_vec_pretty(records).map_err(|err| std::io::Error::other(err.to_string()))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)?;

@@ -1,8 +1,8 @@
 //! 临时 `0600` SSH 配置文件生成与 `ssh -G` 生效配置检查（含多级 `ProxyJump` 跳板机）。
 
-use crate::error::{Reason, reason_keys as rk};
+use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::address::{
-    ValidatedAddress, validate_address, validate_port, validate_username,
+    validate_address, validate_port, validate_username, ValidatedAddress,
 };
 
 /// 多级 `ProxyJump` 递归检查的最大跳数上限，防止用户配置环路导致死循环。
@@ -80,7 +80,10 @@ pub struct JumpHopSpec {
 }
 
 /// 解析 OpenSSH `ProxyJump` 的逗号分隔跳板列表，并对每一跳做白名单校验。
-pub fn parse_proxy_jump_chain(runner_label: &str, raw_chain: &str) -> Result<Vec<JumpHopSpec>, Reason> {
+pub fn parse_proxy_jump_chain(
+    runner_label: &str,
+    raw_chain: &str,
+) -> Result<Vec<JumpHopSpec>, Reason> {
     let mut hops = Vec::new();
     for part in raw_chain.split(',') {
         let spec = part.trim();
@@ -104,14 +107,12 @@ fn parse_single_jump_hop(runner_label: &str, spec: &str) -> Result<JumpHopSpec, 
 
     let (host_str, port_opt) = if let Some(after_open) = host_port_part.strip_prefix('[') {
         let Some((ipv6_body, tail)) = after_open.split_once(']') else {
-            return Err(
-                Reason::new(
-                    rk::DIRECT_SSH_CONFIG_ERROR,
-                    format!("检查 {runner_label} 上的 SSH 配置（ssh -G）失败：ProxyJump IPv6 缺少 ']'"),
-                )
-                .with("runner", runner_label)
-                .with("detail", "unclosed '[' in ProxyJump"),
-            );
+            return Err(Reason::new(
+                rk::DIRECT_SSH_CONFIG_ERROR,
+                format!("检查 {runner_label} 上的 SSH 配置（ssh -G）失败：ProxyJump IPv6 缺少 ']'"),
+            )
+            .with("runner", runner_label)
+            .with("detail", "unclosed '[' in ProxyJump"));
         };
         let port = if tail.is_empty() {
             None

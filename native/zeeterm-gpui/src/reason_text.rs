@@ -1581,7 +1581,9 @@ mod opencode_v2_tests {
                 "{key} 英文里残留占位符：{text}"
             );
             assert!(
-                !text.chars().any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
+                !text
+                    .chars()
+                    .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
                 "{key} 英文里包含中文：{text}"
             );
         }

@@ -3,23 +3,22 @@
 //! - P3：顶层同名冲突（文件 3 种 / 目录 4 种选择）、类型冲突拦截、新目录 `mkdir` 与新/改名文件 `ln` 独占无覆盖落盘、防复制进自身、万级文件流式扫描与收尾数量/大小核对。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::error::{Reason, reason_keys as rk};
-use crate::sftp::direct_copy::{DIRECT_STREAM_TAIL_BYTES, DirectHost};
+use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::command::{
-    PlannedSourceItem, RsyncCommandParams, RsyncPassMode, RsyncPreserveOptions,
     build_rsync_command, encode_files_from_zero, filter_files_from_entries, temp_dir_for_task,
-    validate_absolute_remote_path, validate_task_tag,
+    validate_absolute_remote_path, validate_task_tag, PlannedSourceItem, RsyncCommandParams,
+    RsyncPassMode, RsyncPreserveOptions,
 };
 use crate::sftp::direct_copy::conflict::{
-    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
-    DirectTopConflict, DirectTopConflictDecision, ensure_direct_not_into_self,
-    suggest_free_top_name, type_conflict_reason, validate_renamed_top_name,
-    verified_count_and_size_summary,
+    ensure_direct_not_into_self, suggest_free_top_name, type_conflict_reason,
+    validate_renamed_top_name, verified_count_and_size_summary, DirectDirConflictChoice,
+    DirectFileConflictChoice, DirectScanProgress, DirectScanStage, DirectTopConflict,
+    DirectTopConflictDecision,
 };
 use crate::sftp::direct_copy::journal::{DirectCopyJournal, JournalRecord};
 use crate::sftp::direct_copy::ledger::{
@@ -30,13 +29,14 @@ use crate::sftp::direct_copy::ops::{
     scan_remote_entries_streaming,
 };
 use crate::sftp::direct_copy::probe::{
-    DIRECT_PROBE_BUDGET, DirectDirection, DirectEndpointSpec, DirectProbeOutcome, DirectRoute,
-    DirectRouteCache, resolve_direct_route,
+    resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome, DirectRoute,
+    DirectRouteCache, DIRECT_PROBE_BUDGET,
 };
 use crate::sftp::direct_copy::progress::{
-    ProgressFrame, ProgressStreamEvent, ProgressStreamParser, classify_rsync_exit,
+    classify_rsync_exit, ProgressFrame, ProgressStreamEvent, ProgressStreamParser,
 };
 use crate::sftp::direct_copy::ssh_config::build_temp_ssh_config;
+use crate::sftp::direct_copy::{DirectHost, DIRECT_STREAM_TAIL_BYTES};
 use crate::sftp::error::SftpError;
 use crate::sftp::path as remote_path;
 use crate::sftp::server_copy::shell_quote;
@@ -511,7 +511,11 @@ impl DirectCopySession {
     }
 
     /// 记录用户对某个顶层同名条目的决定（文件 3 种 / 目录 4 种选择）。
-    pub fn set_top_decision(&mut self, top_name: impl Into<String>, decision: DirectTopConflictDecision) {
+    pub fn set_top_decision(
+        &mut self,
+        top_name: impl Into<String>,
+        decision: DirectTopConflictDecision,
+    ) {
         let key = top_name.into().trim_matches('/').to_owned();
         self.pending_top_conflicts.retain(|c| c.top_name != key);
         self.top_decisions.insert(key, decision);
@@ -818,13 +822,11 @@ impl DirectCopySession {
             ));
         }
         if self.remote_started && !self.stop_both_hosts(source_host, target_host).await {
-            return Err(
-                Reason::new(
-                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
-                    format!("无法确认 {target_label} 上的直传进程已退出"),
-                )
-                .with("host", target_label),
-            );
+            return Err(Reason::new(
+                rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                format!("无法确认 {target_label} 上的直传进程已退出"),
+            )
+            .with("host", target_label));
         }
         let leftover = if target_host.is_closed() {
             Some(
@@ -1155,7 +1157,9 @@ impl DirectCopySession {
 
             let dst_top = dst_by_rel.get(clean).copied();
             // 若这个顶层目录是上一轮由本任务自己独占创建的，重试时不把它当成外部同名冲突！
-            let created_by_us = self.created_top_dirs.contains(&remote_path::normalize(&full_dst));
+            let created_by_us = self
+                .created_top_dirs
+                .contains(&remote_path::normalize(&full_dst));
             // 同理，若这个单文件在上一轮已由本任务自己写进完成记录，重试时直接走完成记录对账！
             let completed_by_us = self.ledger.get(clean).is_some();
 
@@ -1246,9 +1250,9 @@ impl DirectCopySession {
                                 needs_exclusive_file_link: false,
                             });
                         }
-                        Some(DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(
-                            new_name,
-                        ))) => {
+                        Some(DirectTopConflictDecision::File(
+                            DirectFileConflictChoice::Rename(new_name),
+                        )) => {
                             let valid_new = match validate_renamed_top_name(&new_name) {
                                 Ok(v) => v,
                                 Err(bad) => {
@@ -1431,8 +1435,7 @@ impl DirectCopySession {
 
         if self.input.top_entries.len() == 1 {
             if let Some(TopWorkUnit::Renamed { dst_name, .. }) = work_units.first() {
-                self.landed_target =
-                    Some(remote_path::join(&self.input.target_root, dst_name));
+                self.landed_target = Some(remote_path::join(&self.input.target_root, dst_name));
             }
         }
 
@@ -1635,7 +1638,9 @@ impl DirectCopySession {
             self.state = DirectJobState::NeedsAttention(
                 Reason::new(
                     rk::DIRECT_RECONNECT_TARGET_CHANGED,
-                    format!("重连或重试前发现目标端文件已发生变化（{detail}），需要重新确认处理方式"),
+                    format!(
+                        "重连或重试前发现目标端文件已发生变化（{detail}），需要重新确认处理方式"
+                    ),
                 )
                 .with("detail", detail),
             );
@@ -1782,7 +1787,10 @@ impl DirectCopySession {
 
             // 按是否是顶层改名目录拆分执行
             for (dst_rel, _) in &modified_source_retransfers {
-                let src_rel = dst_to_src_rel.get(dst_rel).cloned().unwrap_or_else(|| dst_rel.clone());
+                let src_rel = dst_to_src_rel
+                    .get(dst_rel)
+                    .cloned()
+                    .unwrap_or_else(|| dst_rel.clone());
                 let (pass_src_root, pass_dst_root, pass_rel) = if src_rel == *dst_rel {
                     (
                         self.input.source_root.clone(),
@@ -1898,13 +1906,13 @@ impl DirectCopySession {
                                         is_dir: true,
                                     });
                                 }
-                                EntryKindTag::File => {
-                                    if normal_transfer_files.contains(&entry.rel_path) {
-                                        target_vec.push(PlannedSourceItem {
-                                            rel_path: entry.rel_path.clone(),
-                                            is_dir: false,
-                                        });
-                                    }
+                                EntryKindTag::File
+                                    if normal_transfer_files.contains(&entry.rel_path) =>
+                                {
+                                    target_vec.push(PlannedSourceItem {
+                                        rel_path: entry.rel_path.clone(),
+                                        is_dir: false,
+                                    });
                                 }
                                 _ => {}
                             }
@@ -2116,8 +2124,10 @@ impl DirectCopySession {
                 let _ = self.clean_target_temp_dir(target_host).await;
                 self.release_locks_after_confirmed_stop();
                 self.percent = Some(100);
-                self.verified_summary =
-                    Some(verified_count_and_size_summary(self.done_files, self.done_bytes));
+                self.verified_summary = Some(verified_count_and_size_summary(
+                    self.done_files,
+                    self.done_bytes,
+                ));
                 self.state = DirectJobState::Done;
                 self.state.clone()
             }
@@ -2180,7 +2190,10 @@ impl DirectCopySession {
             return Err(SessionStepError::Failed(
                 Reason::new(
                     rk::DIRECT_TARGET_SYMLINK_DIR,
-                    format!("目标路径上存在符号链接目录（{}），已拒绝传输", self.temp_dir),
+                    format!(
+                        "目标路径上存在符号链接目录（{}），已拒绝传输",
+                        self.temp_dir
+                    ),
                 )
                 .with("path", &self.temp_dir),
             ));
@@ -2189,7 +2202,10 @@ impl DirectCopySession {
             return Err(SessionStepError::Failed(
                 Reason::new(
                     rk::DIRECT_EXEC_FAILED,
-                    format!("在 {target_label} 上创建临时目录失败：{}", cap.stderr.trim()),
+                    format!(
+                        "在 {target_label} 上创建临时目录失败：{}",
+                        cap.stderr.trim()
+                    ),
                 )
                 .with("host", target_label)
                 .with("detail", cap.stderr.trim().to_owned()),
@@ -2320,7 +2336,11 @@ impl DirectCopySession {
         if let Some(pid) = *seen_pid.lock().unwrap_or_else(|p| p.into_inner()) {
             self.runner_pid = Some(pid);
         }
-        if let Some(frame) = latest_frame.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        if let Some(frame) = latest_frame
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
             self.done_bytes = frame
                 .transferred_bytes
                 .min(self.total_bytes.max(frame.transferred_bytes));
@@ -2628,8 +2648,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::ssh::BoxFuture;
     use crate::ssh::connection::{ExecCapture, ExecStreamCapture};
+    use crate::ssh::BoxFuture;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct FakeNode {
@@ -2683,7 +2703,10 @@ mod tests {
     enum RsyncBehavior {
         Normal,
         HangWithLiveProcesses,
-        FailAfterFirstFile { exit_code: u32, stderr: String },
+        FailAfterFirstFile {
+            exit_code: u32,
+            stderr: String,
+        },
         GrowSourceMidFlight {
             abs_source_file: String,
             extra_bytes: Vec<u8>,
@@ -3159,8 +3182,7 @@ mod tests {
                         .lines()
                         .find(|l| l.starts_with("for item in "))
                         .unwrap();
-                    let raw_tops =
-                        &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
+                    let raw_tops = &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
                     let mut wanted_tops = Vec::new();
                     let mut rest = raw_tops;
                     while let Some(idx) = rest.find('\'') {
@@ -3382,7 +3404,7 @@ mod tests {
                             sent_bytes += src_node.bytes.len() as u64;
                             files_written += 1;
 
-                            if files_written == entries.len() || files_written % 500 == 0 {
+                            if files_written == entries.len() || files_written.is_multiple_of(500) {
                                 let prog = format!(
                                     "  {sent_bytes} 100%   10.00MB/s    0:00:00 (xfr#{files_written}, to-chk=0/{})\r",
                                     entries.len()
@@ -3521,8 +3543,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_into_existing_dir_preserves_target_dir_mode_owner_and_mtime_across_all_four_preserve_combinations()
-     {
+    async fn merge_into_existing_dir_preserves_target_dir_mode_owner_and_mtime_across_all_four_preserve_combinations(
+    ) {
         for preserve_mtime in [false, true] {
             for preserve_permissions in [false, true] {
                 let a = FakeExecHost::new("ops@a:22", "boot-a");
@@ -3574,12 +3596,11 @@ mod tests {
                     .await;
                 assert_eq!(state, DirectJobState::Done);
 
-                assert!(
-                    !a.last_files_from
-                        .lock()
-                        .unwrap()
-                        .contains(&"project".to_owned())
-                );
+                assert!(!a
+                    .last_files_from
+                    .lock()
+                    .unwrap()
+                    .contains(&"project".to_owned()));
                 let existing_dir = b.node("/data/dst/project").unwrap();
                 assert_eq!(existing_dir.mode, 0o750);
                 assert_eq!(existing_dir.owner, "dst:admin");
@@ -3673,18 +3694,19 @@ mod tests {
         assert_eq!(after_reconnect, DirectJobState::Cancelled);
         assert!(!a.has_live_task_proc("zt_cancel_disc"));
         assert!(!b.has_live_task_proc("zt_cancel_disc"));
-        assert!(
-            b.node("/data/dst/.zeeterm-direct-tmp-zt_cancel_disc")
-                .is_none()
-        );
+        assert!(b
+            .node("/data/dst/.zeeterm-direct-tmp-zt_cancel_disc")
+            .is_none());
         assert!(a.rsync_invocations.lock().unwrap().is_empty());
         assert!(!session.locks_held());
-        assert!(locks.try_acquire_remote("ops@b:22", "/data/dst/big.iso").is_ok());
+        assert!(locks
+            .try_acquire_remote("ops@b:22", "/data/dst/big.iso")
+            .is_ok());
     }
 
     #[tokio::test]
-    async fn retry_with_skip_existing_retransfers_modified_source_in_separate_pass_without_ignore_existing()
-     {
+    async fn retry_with_skip_existing_retransfers_modified_source_in_separate_pass_without_ignore_existing(
+    ) {
         let a = FakeExecHost::new("ops@a:22", "boot-a");
         let b = FakeExecHost::new("ops@b:22", "boot-b");
         a.link_peer(&b);
@@ -3730,7 +3752,10 @@ mod tests {
             )
             .await;
         assert!(matches!(first, DirectJobState::NeedsAttention(_)));
-        assert_eq!(b.node("/data/dst/dir/1_first.txt").unwrap().bytes, b"v1-old");
+        assert_eq!(
+            b.node("/data/dst/dir/1_first.txt").unwrap().bytes,
+            b"v1-old"
+        );
 
         // 重试前改掉源上的 1_first.txt（大小与 mtime 均相同，仅 ctime 改变！）
         a.put_file("/srv/src/dir/1_first.txt", b"v2-NEW", 0o644, 10, 55);
@@ -3755,20 +3780,26 @@ mod tests {
         assert!(cmds[0].contains("--ignore-times") && !cmds[0].contains("--ignore-existing"));
         assert!(cmds[1].contains("--ignore-existing"));
 
-        assert_eq!(b.node("/data/dst/dir/1_first.txt").unwrap().bytes, b"v2-NEW");
+        assert_eq!(
+            b.node("/data/dst/dir/1_first.txt").unwrap().bytes,
+            b"v2-NEW"
+        );
         assert_eq!(
             b.node("/data/dst/dir/2_second.txt").unwrap().bytes,
             b"second-ok"
         );
         assert_eq!(b.node("/data/dst/dir/pre.txt").unwrap().bytes, b"keep-me");
         let snap = session.snapshot();
-        assert_eq!(snap.done_files, 2, "上一轮自己传好的文件加本轮新传文件应计为已完成");
+        assert_eq!(
+            snap.done_files, 2,
+            "上一轮自己传好的文件加本轮新传文件应计为已完成"
+        );
         assert_eq!(snap.skipped_files, 1, "只有原本就存在的 pre.txt 计为跳过");
     }
 
     #[tokio::test]
-    async fn reconnect_stops_when_target_modified_or_file_became_dir_or_wrong_server_and_exit_0_size_growth_is_caught()
-     {
+    async fn reconnect_stops_when_target_modified_or_file_became_dir_or_wrong_server_and_exit_0_size_growth_is_caught(
+    ) {
         let a = FakeExecHost::new("ops@a:22", "boot-a");
         let b = FakeExecHost::new("ops@b:22", "boot-b");
         a.link_peer(&b);
@@ -3901,18 +3932,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crash_journal_cleans_only_own_stale_non_symlink_entries_and_ignores_unrecorded_dirs()
-    {
+    async fn crash_journal_cleans_only_own_stale_non_symlink_entries_and_ignores_unrecorded_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let journal = Arc::new(DirectCopyJournal::new(tmp.path().join("journal.json")));
         let b = FakeExecHost::new("ops@b:22", "boot-b");
 
-        b.put_dir(
-            "/data/dst/.zeeterm-direct-tmp-zt_old1",
-            0o700,
-            "ops:ops",
-            1,
-        );
+        b.put_dir("/data/dst/.zeeterm-direct-tmp-zt_old1", 0o700, "ops:ops", 1);
         journal
             .record_started(JournalRecord {
                 task_tag: "zt_old1".to_owned(),
@@ -3946,13 +3971,15 @@ mod tests {
             .await;
         assert_eq!(cleaned, vec!["zt_old1".to_owned()]);
         assert!(b.node("/data/dst/.zeeterm-direct-tmp-zt_old1").is_none());
-        assert!(b.node("/data/dst/.zeeterm-direct-tmp-zt_other_pc").is_some());
+        assert!(b
+            .node("/data/dst/.zeeterm-direct-tmp-zt_other_pc")
+            .is_some());
         assert!(b.node("/data/dst/.zeeterm-direct-tmp-zt_sym").is_some());
     }
 
     #[tokio::test]
-    async fn multi_level_subdirectories_share_one_absolute_temp_and_partial_dir_and_leave_no_nested_residue()
-     {
+    async fn multi_level_subdirectories_share_one_absolute_temp_and_partial_dir_and_leave_no_nested_residue(
+    ) {
         let a = FakeExecHost::new("ops@a:22", "boot-a");
         let b = FakeExecHost::new("ops@b:22", "boot-b");
         a.link_peer(&b);
@@ -4017,7 +4044,8 @@ mod tests {
     // ---- P3 专项测试 ----
 
     #[tokio::test]
-    async fn all_four_directory_conflict_choices_behave_as_specified_and_skip_dir_adds_zero_files() {
+    async fn all_four_directory_conflict_choices_behave_as_specified_and_skip_dir_adds_zero_files()
+    {
         let locks = Arc::new(TargetLocks::default());
         let cache = DirectRouteCache::new();
 
@@ -4131,10 +4159,18 @@ mod tests {
                 )
                 .await;
             assert_eq!(st, DirectJobState::Done);
-            assert_eq!(b.node("/data/dst/logs/same.log").unwrap().bytes, b"keep-dst");
-            assert_eq!(b.node("/data/dst/logs/missing.log").unwrap().bytes, b"added");
             assert_eq!(
-                b.node("/data/dst/logs/extra_only_on_dst.log").unwrap().bytes,
+                b.node("/data/dst/logs/same.log").unwrap().bytes,
+                b"keep-dst"
+            );
+            assert_eq!(
+                b.node("/data/dst/logs/missing.log").unwrap().bytes,
+                b"added"
+            );
+            assert_eq!(
+                b.node("/data/dst/logs/extra_only_on_dst.log")
+                    .unwrap()
+                    .bytes,
                 b"stay"
             );
         }
@@ -4179,7 +4215,10 @@ mod tests {
                 )
                 .await;
             assert_eq!(st, DirectJobState::Done);
-            assert_eq!(b.node("/data/dst/logs/same.log").unwrap().bytes, b"NEW-DATA");
+            assert_eq!(
+                b.node("/data/dst/logs/same.log").unwrap().bytes,
+                b"NEW-DATA"
+            );
             assert_eq!(b.node("/data/dst/logs/extra.log").unwrap().bytes, b"stay");
         }
 

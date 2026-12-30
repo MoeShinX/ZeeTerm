@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::error::{Reason, reason_keys as rk};
+use crate::error::{reason_keys as rk, Reason};
 
 /// 经过白名单校验的目标主机地址（区分 IPv6 与 IPv4 / 域名）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -80,7 +80,11 @@ fn unsafe_endpoint(host_label: &str, detail_zh: impl Into<String>, detail_en: &s
 /// 校验端口（1..=65535）。
 pub fn validate_port(host_label: &str, port: u16) -> Result<u16, Reason> {
     if port == 0 {
-        return Err(unsafe_endpoint(host_label, "端口不能为 0", "port cannot be 0"));
+        return Err(unsafe_endpoint(
+            host_label,
+            "端口不能为 0",
+            "port cannot be 0",
+        ));
     }
     Ok(port)
 }
@@ -260,7 +264,10 @@ fn parse_clean_ipv6(host_label: &str, text: &str) -> Result<ValidatedAddress, Re
 ///
 /// 格式不对、端口超界或地址通不过白名单（含链路本地 `fe80::` / `127.0.0.0/8` / `::1` 回环地址）时返回 `None`，
 /// 因为另一台服务器连回环或链路本地地址只会连到它自己。
-pub fn parse_ssh_connection_server(host_label: &str, ssh_connection: &str) -> Option<(ValidatedAddress, u16)> {
+pub fn parse_ssh_connection_server(
+    host_label: &str,
+    ssh_connection: &str,
+) -> Option<(ValidatedAddress, u16)> {
     let mut parts = ssh_connection.split_whitespace();
     let _client_ip = parts.next()?;
     let _client_port = parts.next()?;

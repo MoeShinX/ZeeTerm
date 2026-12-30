@@ -1,6 +1,6 @@
 //! P3 顶层同名冲突（文件 3 种 / 目录 4 种选择）、类型冲突拦截、防复制进自身及流式万级文件扫描解析。
 
-use crate::error::{Reason, reason_keys as rk};
+use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::ledger::{EntryKindTag, FileStamp};
 use crate::sftp::direct_copy::session::RemoteTreeEntry;
 use crate::sftp::path as remote_path;
@@ -63,19 +63,20 @@ pub fn validate_renamed_top_name(new_name: &str) -> Result<String, Reason> {
         || trimmed.contains('/')
         || trimmed.contains('\0')
     {
-        return Err(
-            Reason::new(
-                rk::DIRECT_UNSAFE_FILENAME,
-                format!("新名字不合法（{new_name}），不能包含 '/' 或为空"),
-            )
-            .with("detail", "invalid rename target name"),
-        );
+        return Err(Reason::new(
+            rk::DIRECT_UNSAFE_FILENAME,
+            format!("新名字不合法（{new_name}），不能包含 '/' 或为空"),
+        )
+        .with("detail", "invalid rename target name"));
     }
     Ok(trimmed.to_owned())
 }
 
 /// 在目标目录现有顶层名字集合 `existing_names` 里挑第一个没被占用的副本名字。
-pub fn suggest_free_top_name(original_name: &str, existing_names: &std::collections::HashSet<String>) -> String {
+pub fn suggest_free_top_name(
+    original_name: &str,
+    existing_names: &std::collections::HashSet<String>,
+) -> String {
     let fake_full = remote_path::join("/dst", original_name);
     for idx in 1..=1000 {
         let candidate_full = copy_path(&fake_full, idx);

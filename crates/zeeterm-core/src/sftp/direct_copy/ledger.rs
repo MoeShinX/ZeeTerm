@@ -111,7 +111,12 @@ impl CompletionLedger {
     }
 
     /// 记录一个已确认完成落盘的文件（`source_before` 必须是传输开始前读到的源快照）。
-    pub fn record_completed(&mut self, rel_path: String, source_before: FileStamp, target_after: FileStamp) {
+    pub fn record_completed(
+        &mut self,
+        rel_path: String,
+        source_before: FileStamp,
+        target_after: FileStamp,
+    ) {
         self.records.insert(
             rel_path,
             LedgerRecord {
@@ -152,7 +157,9 @@ impl CompletionLedger {
 
             if let Some(ledger_rec) = self.records.get(rel) {
                 match dst_now {
-                    Some((EntryKindTag::File, Some(dst_stamp))) if dst_stamp == ledger_rec.target => {
+                    Some((EntryKindTag::File, Some(dst_stamp)))
+                        if dst_stamp == ledger_rec.target =>
+                    {
                         if src_now == ledger_rec.source {
                             // 情况 1：两边都没变 -> 算「已完成」，从列表去掉！
                             plan.completed_files.push((rel.clone(), src_now.size));
@@ -202,7 +209,8 @@ impl CompletionLedger {
                             plan.normal_transfer_files.push(rel.clone());
                         }
                         ExistingFilePolicy::Skip => {
-                            plan.skipped_existing_files.push((rel.clone(), src_now.size));
+                            plan.skipped_existing_files
+                                .push((rel.clone(), src_now.size));
                         }
                         ExistingFilePolicy::NeedsPrompt => {
                             plan.attention_conflicts.push(TargetAnomaly {
@@ -278,11 +286,26 @@ mod tests {
         );
 
         let mut current_targets = HashMap::new();
-        current_targets.insert("a.txt".to_owned(), (EntryKindTag::File, Some(stamp(100, 50, 50))));
-        current_targets.insert("b.txt".to_owned(), (EntryKindTag::File, Some(stamp(200, 50, 50))));
-        current_targets.insert("c.txt".to_owned(), (EntryKindTag::File, Some(stamp(250, 60, 60))));
-        current_targets.insert("d.txt".to_owned(), (EntryKindTag::File, Some(stamp(400, 5, 5))));
-        current_targets.insert("f.txt".to_owned(), (EntryKindTag::File, Some(stamp(999, 70, 70))));
+        current_targets.insert(
+            "a.txt".to_owned(),
+            (EntryKindTag::File, Some(stamp(100, 50, 50))),
+        );
+        current_targets.insert(
+            "b.txt".to_owned(),
+            (EntryKindTag::File, Some(stamp(200, 50, 50))),
+        );
+        current_targets.insert(
+            "c.txt".to_owned(),
+            (EntryKindTag::File, Some(stamp(250, 60, 60))),
+        );
+        current_targets.insert(
+            "d.txt".to_owned(),
+            (EntryKindTag::File, Some(stamp(400, 5, 5))),
+        );
+        current_targets.insert(
+            "f.txt".to_owned(),
+            (EntryKindTag::File, Some(stamp(999, 70, 70))),
+        );
 
         // 先测无异常冲突时（只选 a, b, d, e）：
         let clean_order = vec![

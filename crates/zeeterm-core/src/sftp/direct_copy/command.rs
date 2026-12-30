@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Reason, reason_keys as rk};
+use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::address::validate_username;
 use crate::sftp::direct_copy::probe::{DirectDirection, DirectRoute};
 use crate::sftp::path as remote_path;
@@ -51,7 +51,10 @@ fn unsafe_filename(detail_zh: impl Into<String>, detail_en: &str) -> Reason {
 /// 校验任务标识 `ZT_TASK`：仅允许 `[A-Za-z0-9_-]`，且不能以 `-` 开头。
 pub fn validate_task_tag(tag: &str) -> Result<(), Reason> {
     if tag.is_empty() || tag.len() > 64 {
-        return Err(unsafe_filename("任务标识长度非法", "invalid task tag length"));
+        return Err(unsafe_filename(
+            "任务标识长度非法",
+            "invalid task tag length",
+        ));
     }
     if tag.starts_with('-') {
         return Err(unsafe_filename(

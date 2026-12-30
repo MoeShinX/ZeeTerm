@@ -42,8 +42,7 @@ static KEEPALIVE_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(KEEPALIVE_INTERVAL.as_secs());
 
 /// 进程内单调递增的连接代号：每次新建 [`Connection`] 加一，重连后的新连接一定拿到新代号。
-static NEXT_CONNECTION_EPOCH: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 设置 keepalive 间隔（0 = 关闭），对新建立的连接生效。
 pub fn set_keepalive_interval(seconds: u64) {

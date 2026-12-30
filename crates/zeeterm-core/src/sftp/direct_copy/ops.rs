@@ -1,16 +1,16 @@
 //! P3 远端辅助操作：流式万级文件扫描（不受 64 KiB 输出上限限制）、独占顶层建目录（`mkdir`）、
 //! 独占顶层文件无覆盖落盘（`ln` 硬链接落位）以及 `realpath` 自包含校验。
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::error::{Reason, reason_keys as rk};
-use crate::sftp::direct_copy::{DIRECT_STREAM_TAIL_BYTES, DirectHost};
+use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::conflict::{
     DirectScanProgress, DirectScanStage, NulScanStreamParser,
 };
 use crate::sftp::direct_copy::session::{RemoteTreeEntry, SessionStepError};
+use crate::sftp::direct_copy::{DirectHost, DIRECT_STREAM_TAIL_BYTES};
 use crate::sftp::server_copy::shell_quote;
 use crate::ssh::connection::ExecStreamKind;
 
@@ -149,9 +149,7 @@ pub(crate) async fn scan_remote_entries_streaming(
         ));
     }
 
-    let entries = collected
-        .into_inner()
-        .unwrap_or_else(|p| p.into_inner());
+    let entries = collected.into_inner().unwrap_or_else(|p| p.into_inner());
     if let Some(cb) = on_scan_progress {
         cb(DirectScanProgress {
             stage,
