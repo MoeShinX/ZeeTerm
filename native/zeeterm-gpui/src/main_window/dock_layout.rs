@@ -502,7 +502,12 @@ mod tests {
         assert!(r.overview_width >= 0.0);
     }
 
-    fn auto_input(window_width: f32, ai_open: bool, sftp_open: bool, overview: Option<f32>) -> TreeAutoInput {
+    fn auto_input(
+        window_width: f32,
+        ai_open: bool,
+        sftp_open: bool,
+        overview: Option<f32>,
+    ) -> TreeAutoInput {
         TreeAutoInput {
             window_width,
             tree_width: 220.0,
@@ -534,7 +539,11 @@ mod tests {
                 overview_open: false,
                 overview_pref: 280.0,
             });
-            assert!(r.docks.ai_width >= PANEL_MIN, "width={w} ai={}", r.docks.ai_width);
+            assert!(
+                r.docks.ai_width >= PANEL_MIN,
+                "width={w} ai={}",
+                r.docks.ai_width
+            );
         }
 
         // 900（360+320+220）：原本展开时恰好放得下，不收起；但从 AutoCollapsed 放宽到 900 或 904
@@ -544,28 +553,43 @@ mod tests {
             TreeAutoState::Normal
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(900.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(900.0, true, false, None)
+            ),
             TreeAutoState::AutoCollapsed,
             "900 处迟滞期内不能抖动恢复"
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(904.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(904.0, true, false, None)
+            ),
             TreeAutoState::AutoCollapsed,
             "904 仍在 24px 迟滞带内，不能抖动恢复"
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(960.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(960.0, true, false, None)
+            ),
             TreeAutoState::Normal,
             "960 足够宽，自动恢复主机树"
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(1280.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(1280.0, true, false, None)
+            ),
             TreeAutoState::Normal
         );
 
         // 关掉所有停靠面板后立即恢复。
         assert_eq!(
-            update_tree_auto(TreeAutoState::AutoCollapsed, auto_input(720.0, false, false, None)),
+            update_tree_auto(
+                TreeAutoState::AutoCollapsed,
+                auto_input(720.0, false, false, None)
+            ),
             TreeAutoState::Normal
         );
     }
@@ -574,21 +598,33 @@ mod tests {
     fn manual_tree_toggle_takes_priority_and_overview_is_accounted_for() {
         // 手动操作优先：窗口在 720 和 1280 之间变化都不再自动动它，直到停靠面板全部关闭。
         assert_eq!(
-            update_tree_auto(TreeAutoState::ManualOverride, auto_input(720.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::ManualOverride,
+                auto_input(720.0, true, false, None)
+            ),
             TreeAutoState::ManualOverride
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::ManualOverride, auto_input(1280.0, true, false, None)),
+            update_tree_auto(
+                TreeAutoState::ManualOverride,
+                auto_input(1280.0, true, false, None)
+            ),
             TreeAutoState::ManualOverride
         );
         assert_eq!(
-            update_tree_auto(TreeAutoState::ManualOverride, auto_input(1280.0, false, false, None)),
+            update_tree_auto(
+                TreeAutoState::ManualOverride,
+                auto_input(1280.0, false, false, None)
+            ),
             TreeAutoState::Normal
         );
 
         // 同时开服务器概览（280）：960 原本够放树+AI，但加上概览后不够，触发临时收起主机树；1280 够放则恢复。
         assert_eq!(
-            update_tree_auto(TreeAutoState::Normal, auto_input(960.0, true, false, Some(280.0))),
+            update_tree_auto(
+                TreeAutoState::Normal,
+                auto_input(960.0, true, false, Some(280.0))
+            ),
             TreeAutoState::AutoCollapsed
         );
         assert_eq!(

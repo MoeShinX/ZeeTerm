@@ -131,9 +131,7 @@ pub(super) fn plan_resubmit(row: &TransferRow) -> Result<ResubmitPlan, String> {
             if let Some(provider) = peer.provider.upgrade() {
                 (Some((peer.name.clone(), provider)), Some(peer.clone()))
             } else if let Some(slot) = peer.source_slot.as_ref().and_then(|w| w.upgrade()) {
-                let guard = slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(live) = guard.as_ref() else {
                     return Err(t(SftpMsg::PasteSourceClosed).to_owned());
                 };
@@ -1170,11 +1168,8 @@ impl SftpDemo {
         if let Some(left) = self.left_remote_entity() {
             let expanded = &mut self.queue_expanded_history;
             let left_removed = left.update(cx, |child, cx| {
-                let count = clear_history_rows(
-                    &mut child.transfers,
-                    expanded,
-                    child.engine.as_deref(),
-                );
+                let count =
+                    clear_history_rows(&mut child.transfers, expanded, child.engine.as_deref());
                 if count > 0 {
                     child.sync_install_state();
                     child.forget_finished_batches();

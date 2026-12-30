@@ -929,14 +929,19 @@ impl TerminalModel {
         let bottom = Point::new(grid.bottommost_line(), Column(last_col));
         // 从最新一端（bottom）往最旧一端（top）扫，最多取 MAX_SEARCH_MATCHES + 1 条再反转：
         // 超过上限时保留最新的 1 万条，同时不用在 5 万行里从头扫完旧日志。
-        let mut found: Vec<SearchMatch> =
-            RegexIter::new(bottom, top, Direction::Left, &self.term, &mut compiled.regex)
-                .take(MAX_SEARCH_MATCHES + 1)
-                .map(|m| SearchMatch {
-                    start: (m.start().line.0, m.start().column.0),
-                    end: (m.end().line.0, m.end().column.0),
-                })
-                .collect();
+        let mut found: Vec<SearchMatch> = RegexIter::new(
+            bottom,
+            top,
+            Direction::Left,
+            &self.term,
+            &mut compiled.regex,
+        )
+        .take(MAX_SEARCH_MATCHES + 1)
+        .map(|m| SearchMatch {
+            start: (m.start().line.0, m.start().column.0),
+            end: (m.end().line.0, m.end().column.0),
+        })
+        .collect();
         let capped = found.len() > MAX_SEARCH_MATCHES;
         if capped {
             found.truncate(MAX_SEARCH_MATCHES);
@@ -958,17 +963,13 @@ impl TerminalModel {
         let bottommost = grid.bottommost_line().0;
         let offset = grid.display_offset() as i32;
         let mut scan_top = (-offset).clamp(topmost, bottommost);
-        let mut scan_bottom =
-            (grid.screen_lines() as i32 - 1 - offset).clamp(scan_top, bottommost);
+        let mut scan_bottom = (grid.screen_lines() as i32 - 1 - offset).clamp(scan_top, bottommost);
 
         // 若视口顶行是上一行软折行下来的，往上扩到该逻辑行起点（最多扩 WRAP_GUARD 行）。
         let mut steps = 0;
         while scan_top > topmost && steps < WRAP_GUARD {
             let prev = Line(scan_top - 1);
-            if !grid[prev][Column(last_col)]
-                .flags
-                .contains(Flags::WRAPLINE)
-            {
+            if !grid[prev][Column(last_col)].flags.contains(Flags::WRAPLINE) {
                 break;
             }
             scan_top -= 1;
@@ -989,13 +990,19 @@ impl TerminalModel {
 
         let start = Point::new(Line(scan_top), Column(0));
         let end = Point::new(Line(scan_bottom), Column(last_col));
-        RegexIter::new(start, end, Direction::Right, &self.term, &mut compiled.regex)
-            .take(MAX_SEARCH_MATCHES)
-            .map(|m| SearchMatch {
-                start: (m.start().line.0, m.start().column.0),
-                end: (m.end().line.0, m.end().column.0),
-            })
-            .collect()
+        RegexIter::new(
+            start,
+            end,
+            Direction::Right,
+            &self.term,
+            &mut compiled.regex,
+        )
+        .take(MAX_SEARCH_MATCHES)
+        .map(|m| SearchMatch {
+            start: (m.start().line.0, m.start().column.0),
+            end: (m.end().line.0, m.end().column.0),
+        })
+        .collect()
     }
 
     /// 让网格行 `line`（负数在回滚里）出现在可见区；本来就看得见就不动，否则把它放到大约居中的位置。

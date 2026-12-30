@@ -262,9 +262,7 @@ impl SftpDemo {
                 job.target,
             );
             if job.direction == zeeterm_core::sftp::transfer::Direction::RemoteCopy {
-                row.source_host = job
-                    .source_host
-                    .or_else(|| Some(self.host_label.clone()));
+                row.source_host = job.source_host.or_else(|| Some(self.host_label.clone()));
                 row.target_host = Some(self.host_label.clone());
             }
             row.peer = job.peer;

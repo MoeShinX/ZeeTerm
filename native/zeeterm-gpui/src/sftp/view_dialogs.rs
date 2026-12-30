@@ -408,6 +408,11 @@ fn name_list(names: Vec<String>, more: Option<String>, tokens: &Tokens) -> Div {
         .children(more.map(|text| div().text_color(tokens.text_muted).child(text)))
 }
 
+/// SFTP 弹窗与选择浮层共用的半透明遮罩底色。
+pub(super) fn dialog_scrim_color() -> ::gpui::Hsla {
+    hsla(0.0, 0.0, 0.0, 0.45)
+}
+
 impl SftpDemo {
     /// 当前对话框（没有就是 `None`）：遮罩 + 居中卡片。
     pub(super) fn render_dialog(
@@ -440,7 +445,7 @@ impl SftpDemo {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                .bg(dialog_scrim_color())
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     click_entity.update(cx, |this, cx| this.close_dialog(window, cx));
                 })

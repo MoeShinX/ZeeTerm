@@ -1818,7 +1818,10 @@ impl SftpDemo {
         let can_resume_here = prompt.info.can_resume;
         let (source_line, target_line, hint_line) = conflict_compare(&prompt.info);
         let title = match host_prefix {
-            Some(host) => format!("[{host}] {}{target_name}", t(SftpViewMsg::ConflictTitlePrefix)),
+            Some(host) => format!(
+                "[{host}] {}{target_name}",
+                t(SftpViewMsg::ConflictTitlePrefix)
+            ),
             None => format!("{}{target_name}", t(SftpViewMsg::ConflictTitlePrefix)),
         };
         let action = |id: &'static str, label: &'static str, action: ConflictAction, all: bool| {
@@ -2142,12 +2145,7 @@ impl SftpDemo {
                 // 历史组收起时不为其下的几百条记录建元素（grouped.history 也是空的）。
                 if self.queue_history_open {
                     for &idx in &grouped.history {
-                        rows.push(self.render_history_row(
-                            all_rows[idx],
-                            narrow,
-                            &entity,
-                            tokens,
-                        ));
+                        rows.push(self.render_history_row(all_rows[idx], narrow, &entity, tokens));
                     }
                 }
             }
