@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ::gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use zeeterm_core::sftp::transfer::{ConflictAction, TransferState};
 
+use super::left_remote::relay_notice_text;
 use super::menu::{MenuAction, Side};
 use super::{Phase, SftpDemo};
 use crate::ssh_backend::{SshSessionFactory, runtime};
@@ -293,12 +294,37 @@ fn a_failed_copy_can_be_retried_after_the_source_reconnects(cx: &mut TestAppCont
 }
 
 #[::gpui::test]
+fn the_relay_notice_is_still_there_once_the_left_pane_is_connected(cx: &mut TestAppContext) {
+    let (web, db) = (
+        Server::start("dual-note-web"),
+        Server::start("dual-note-db"),
+    );
+    let mut dual = Dual::open(cx, web.dial(), db.dial());
+    let status = dual.read(|right, _| right.status.clone());
+    assert_eq!(status, relay_notice_text());
+
+    // 只说一次：之后左栏的状态照常显示。
+    let left = dual.left.clone();
+    dual.cx.update(|_, cx| {
+        left.update(cx, |view, cx| {
+            view.navigate(Side::Remote, "/", super::model::NavMode::Refresh, cx);
+            cx.notify();
+        });
+    });
+    dual.wait("左栏刷新完", |right, left| {
+        !left.remote.loading && right.status.starts_with("web-1 · ")
+    });
+}
+
+#[::gpui::test]
 fn one_server_in_both_panes_refuses_copying_a_folder_into_itself(cx: &mut TestAppContext) {
     let web = Server::start("dual-self");
     web.root.write("dir/one.txt", b"1");
     web.root.write("dir/sub/two.txt", b"2");
     let factory = web.dial();
     let mut dual = Dual::open(cx, factory.clone(), factory);
+    let status = dual.read(|right, _| right.status.clone());
+    assert_ne!(status, relay_notice_text(), "同一台服务器不经本机中转");
     let (right, left) = (dual.right.clone(), dual.left.clone());
     dual.cx.update(|_, cx| {
         let drag = left.update(cx, |view, cx| view.drag_payload(cx, Side::Remote, "/dir"));
