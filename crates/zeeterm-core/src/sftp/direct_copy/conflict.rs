@@ -88,7 +88,7 @@ pub fn suggest_free_top_name(
     remote_path::file_name(&copy_path(&fake_full, 1))
 }
 
-/// 类型冲突错误（P3 第 6 条：源是文件、目标是目录，或反过来 -> 直接报错，绝不删用户的目录）。
+/// 类型冲突错误（P3 第 6 条 / H15：源是文件、目标是目录/符号链接，或反过来 -> 直接报错，绝不删用户的任何东西）。
 pub fn type_conflict_reason(
     source_path: &str,
     src_kind: EntryKindTag,
@@ -107,6 +107,54 @@ pub fn type_conflict_reason(
     .with("target", target_path)
     .with("src_kind_en", src_en)
     .with("dst_kind_en", dst_en)
+}
+
+/// H15：合并子树中存在多处类型冲突时汇总列出冲突路径（单处直接走 [`type_conflict_reason`]）。
+pub fn nested_type_conflicts_reason(
+    conflicts: &[(String, EntryKindTag, String, EntryKindTag)],
+) -> Reason {
+    if let [(src_p, src_k, dst_p, dst_k)] = conflicts {
+        return type_conflict_reason(src_p, *src_k, dst_p, *dst_k);
+    }
+    let total = conflicts.len();
+    let shown_zh: Vec<String> = conflicts
+        .iter()
+        .take(4)
+        .map(|(_, sk, dp, dk)| {
+            let (s_zh, _) = kind_words(*sk);
+            let (d_zh, _) = kind_words(*dk);
+            format!("{dp}（源是{s_zh}，目标是{d_zh}）")
+        })
+        .collect();
+    let shown_en: Vec<String> = conflicts
+        .iter()
+        .take(4)
+        .map(|(_, sk, dp, dk)| {
+            let (_, s_en) = kind_words(*sk);
+            let (_, d_en) = kind_words(*dk);
+            format!("{dp} (source {s_en} vs target {d_en})")
+        })
+        .collect();
+    let suffix_zh = if total > 4 {
+        format!(" 等共 {total} 处")
+    } else {
+        String::new()
+    };
+    let paths_en = if total > 4 {
+        format!("{}, ... ({total} total)", shown_en.join(", "))
+    } else {
+        shown_en.join(", ")
+    };
+    Reason::new(
+        rk::DIRECT_NESTED_TYPE_CONFLICTS,
+        format!(
+            "类型冲突：发现 {total} 处源与目标类型不一致（{}{}），未改动目标",
+            shown_zh.join("；"),
+            suffix_zh
+        ),
+    )
+    .with("count", total)
+    .with("paths", paths_en)
 }
 
 fn kind_words(kind: EntryKindTag) -> (&'static str, &'static str) {

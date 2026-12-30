@@ -41,10 +41,10 @@ pub use command::{
     RsyncPassMode, RsyncPreserveOptions, DEFAULT_RSYNC_IO_TIMEOUT_SECS,
 };
 pub use conflict::{
-    ensure_direct_not_into_self, suggest_free_top_name, type_conflict_reason,
-    validate_renamed_top_name, verified_count_and_size_summary, DirectDirConflictChoice,
-    DirectFileConflictChoice, DirectScanProgress, DirectScanStage, DirectTopConflict,
-    DirectTopConflictDecision, NulScanStreamParser,
+    ensure_direct_not_into_self, nested_type_conflicts_reason, suggest_free_top_name,
+    type_conflict_reason, validate_renamed_top_name, verified_count_and_size_summary,
+    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
+    DirectTopConflict, DirectTopConflictDecision, NulScanStreamParser,
 };
 pub use journal::{DirectCopyJournal, JournalRecord, STALE_TEMP_MAX_AGE_SECS};
 pub use ledger::{

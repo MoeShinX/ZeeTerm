@@ -131,6 +131,7 @@ impl RealLocalShHost {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn to_posix_path(&self, host_path: &Path) -> String {
         if cfg!(unix) {
             return host_path.to_str().expect("utf8 path").to_owned();

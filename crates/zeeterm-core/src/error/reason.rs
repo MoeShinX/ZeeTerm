@@ -958,6 +958,7 @@ pub mod keys {
         DIRECT_UNAUTHORIZED_TARGET = "direct.unauthorized_target";
         DIRECT_NO_LN_T = "direct.no_ln_t";
         DIRECT_LINK_UNSUPPORTED = "direct.link_unsupported";
+        DIRECT_NESTED_TYPE_CONFLICTS = "direct.nested_type_conflicts";
         // @generated-keys-end
     }
 }

@@ -1166,6 +1166,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.link_unsupported" => {
             "Cannot create hard link to land {target} on {host} (the target filesystem may not support hard links: {detail}); the staged file was kept for retry"
         }
+        "direct.nested_type_conflicts" => {
+            "Type conflict on {count} path(s) ({paths}); target was left untouched"
+        }
         _ => return None,
     })
 }
@@ -1587,6 +1590,13 @@ mod opencode_v2_tests {
                     ("host", "srv-b"),
                     ("target", "/mnt/fat/a.txt"),
                     ("detail", "Operation not permitted"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_NESTED_TYPE_CONFLICTS,
+                &[
+                    ("count", "2"),
+                    ("paths", "/data/dst/dir/a, /data/dst/dir/b"),
                 ],
             ),
         ];

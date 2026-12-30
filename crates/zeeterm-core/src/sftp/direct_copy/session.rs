@@ -15,10 +15,10 @@ use crate::sftp::direct_copy::command::{
     RsyncPassMode, RsyncPreserveOptions,
 };
 use crate::sftp::direct_copy::conflict::{
-    ensure_direct_not_into_self, suggest_free_top_name, type_conflict_reason,
-    validate_renamed_top_name, verified_count_and_size_summary, DirectDirConflictChoice,
-    DirectFileConflictChoice, DirectScanProgress, DirectScanStage, DirectTopConflict,
-    DirectTopConflictDecision,
+    ensure_direct_not_into_self, nested_type_conflicts_reason, suggest_free_top_name,
+    type_conflict_reason, validate_renamed_top_name, verified_count_and_size_summary,
+    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
+    DirectTopConflict, DirectTopConflictDecision,
 };
 use crate::sftp::direct_copy::journal::{DirectCopyJournal, JournalRecord};
 use crate::sftp::direct_copy::ledger::{
@@ -419,6 +419,7 @@ struct PlannedJobRoutes {
     top_skipped_files: u64,
     top_skipped_bytes: u64,
     candidate_dst_dirs: Vec<String>,
+    dst_dir_to_src_rel: HashMap<String, String>,
     ordered_dst_files: Vec<String>,
     dst_to_src_rel: HashMap<String, String>,
     dst_file_policy: HashMap<String, ExistingFilePolicy>,
@@ -437,6 +438,7 @@ impl PlannedJobRoutes {
         let mut top_skipped_files = 0u64;
         let mut top_skipped_bytes = 0u64;
         let mut candidate_dst_dirs = Vec::new();
+        let mut dst_dir_to_src_rel = HashMap::new();
         let mut ordered_dst_files = Vec::new();
         let mut dst_to_src_rel = HashMap::new();
         let mut dst_file_policy = HashMap::new();
@@ -474,6 +476,8 @@ impl PlannedJobRoutes {
                             match entry.kind {
                                 EntryKindTag::Dir => {
                                     candidate_dst_dirs.push(entry.rel_path.clone());
+                                    dst_dir_to_src_rel
+                                        .insert(entry.rel_path.clone(), entry.rel_path.clone());
                                     authorized_target_paths.insert(dst_abs);
                                 }
                                 EntryKindTag::File => {
@@ -522,7 +526,8 @@ impl PlannedJobRoutes {
                                 remote_path::normalize(&remote_path::join(target_root, &dst_rel));
                             match entry.kind {
                                 EntryKindTag::Dir => {
-                                    candidate_dst_dirs.push(dst_rel);
+                                    candidate_dst_dirs.push(dst_rel.clone());
+                                    dst_dir_to_src_rel.insert(dst_rel, entry.rel_path.clone());
                                     authorized_target_paths.insert(dst_abs);
                                 }
                                 EntryKindTag::File => {
@@ -566,6 +571,7 @@ impl PlannedJobRoutes {
             top_skipped_files,
             top_skipped_bytes,
             candidate_dst_dirs,
+            dst_dir_to_src_rel,
             ordered_dst_files,
             dst_to_src_rel,
             dst_file_policy,
@@ -1720,6 +1726,7 @@ impl DirectCopySession {
         let top_skipped_files = planned.top_skipped_files;
         let top_skipped_bytes = planned.top_skipped_bytes;
         let candidate_dst_dirs = planned.candidate_dst_dirs;
+        let dst_dir_to_src_rel = planned.dst_dir_to_src_rel;
         let ordered_dst_files = planned.ordered_dst_files;
         let dst_to_src_rel = planned.dst_to_src_rel;
         let dst_file_policy = planned.dst_file_policy;
@@ -1743,6 +1750,61 @@ impl DirectCopySession {
             return self.state.clone();
         }
 
+        let mut existing_target_dirs: HashSet<String> = HashSet::new();
+        let mut current_targets: HashMap<String, (EntryKindTag, Option<FileStamp>)> =
+            HashMap::new();
+        for entry in &dst_entries {
+            if entry.kind == EntryKindTag::Dir {
+                existing_target_dirs.insert(entry.rel_path.clone());
+            }
+            current_targets.insert(entry.rel_path.clone(), (entry.kind, entry.stamp));
+        }
+
+        // H15：开始写之前把所有要合并的路径双向查清类型（含空目录、普通文件、符号链接、特殊文件）：
+        // 1. 源是目录（含空目录）、目标同一位置不是目录（文件 / 符号链接 / 特殊文件）；
+        // 2. 源是普通文件、目标同一位置不是普通文件（目录 / 符号链接 / 特殊文件）。
+        // 有任何冲突立即停在「需要处理」，统一报类型冲突并列出冲突路径，绝不删改用户的任何内容！
+        let mut type_conflicts: Vec<(String, EntryKindTag, String, EntryKindTag)> = Vec::new();
+        let mut seen_conflict_dst: HashSet<String> = HashSet::new();
+        for dst_rel in &candidate_dst_dirs {
+            if let Some(&(dst_kind, _)) = current_targets.get(dst_rel) {
+                if dst_kind != EntryKindTag::Dir && seen_conflict_dst.insert(dst_rel.clone()) {
+                    let src_rel = dst_dir_to_src_rel
+                        .get(dst_rel)
+                        .map(String::as_str)
+                        .unwrap_or(dst_rel.as_str());
+                    type_conflicts.push((
+                        remote_path::join(&self.input.source_root, src_rel),
+                        EntryKindTag::Dir,
+                        remote_path::join(&self.input.target_root, dst_rel),
+                        dst_kind,
+                    ));
+                }
+            }
+        }
+        for dst_rel in &ordered_dst_files {
+            if let Some(&(dst_kind, _)) = current_targets.get(dst_rel) {
+                if dst_kind != EntryKindTag::File && seen_conflict_dst.insert(dst_rel.clone()) {
+                    let src_rel = dst_to_src_rel
+                        .get(dst_rel)
+                        .map(String::as_str)
+                        .unwrap_or(dst_rel.as_str());
+                    type_conflicts.push((
+                        remote_path::join(&self.input.source_root, src_rel),
+                        EntryKindTag::File,
+                        remote_path::join(&self.input.target_root, dst_rel),
+                        dst_kind,
+                    ));
+                }
+            }
+        }
+        if !type_conflicts.is_empty() {
+            let reason = nested_type_conflicts_reason(&type_conflicts);
+            self.release_locks_after_confirmed_stop();
+            self.state = DirectJobState::NeedsAttention(reason);
+            return self.state.clone();
+        }
+
         // 红线检查：目标路径祖先及要写入的所有目标子目录上严禁存在符号链接目录！
         if let Err(err) = ensure_no_symlink_dirs_on_target(
             target_host,
@@ -1754,30 +1816,6 @@ impl DirectCopySession {
         .await
         {
             return self.handle_step_error(err, source_host, target_host).await;
-        }
-
-        let mut existing_target_dirs: HashSet<String> = HashSet::new();
-        let mut current_targets: HashMap<String, (EntryKindTag, Option<FileStamp>)> =
-            HashMap::new();
-        for entry in &dst_entries {
-            if entry.kind == EntryKindTag::Symlink && candidate_dst_dirs.contains(&entry.rel_path) {
-                let full_p = remote_path::join(&self.input.target_root, &entry.rel_path);
-                self.release_locks_after_confirmed_stop();
-                self.state = DirectJobState::NeedsAttention(
-                    Reason::new(
-                        rk::DIRECT_TARGET_SYMLINK_DIR,
-                        format!(
-                            "目标路径上存在符号链接目录（{full_p}），继续直传会改动或删除原有链接，已拒绝传输"
-                        ),
-                    )
-                    .with("path", full_p),
-                );
-                return self.state.clone();
-            }
-            if entry.kind == EntryKindTag::Dir {
-                existing_target_dirs.insert(entry.rel_path.clone());
-            }
-            current_targets.insert(entry.rel_path.clone(), (entry.kind, entry.stamp));
         }
 
         if !self.initial_snapshot_recorded {
@@ -5066,5 +5104,148 @@ mod tests {
             &["a.txt".to_owned()],
         )
         .is_ok());
+    }
+
+    /// H15：源是目录、目标同一位置是文件（在子目录里），开始写之前就要停下。
+    #[tokio::test]
+    async fn review_h15_nested_type_conflict_stops_before_writing() {
+        for choice in [
+            DirectDirConflictChoice::MergeSkipExisting,
+            DirectDirConflictChoice::MergeOverwrite,
+        ] {
+            for empty_subdir in [false, true] {
+                let (a, b) = review_pair();
+                a.put_dir("/srv/src/dir/sub", 0o755, "ops:ops", 10);
+                if !empty_subdir {
+                    a.put_file("/srv/src/dir/sub/x.txt", b"x", 0o644, 10, 10);
+                }
+                b.put_file("/data/dst/dir/sub", b"user file", 0o644, 5, 5);
+                let mut s = review_session("zt_h15", &["dir"], RsyncPreserveOptions::default());
+                s.set_top_decision("dir", DirectTopConflictDecision::Dir(choice.clone()));
+                let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+                let st = s
+                    .run(
+                        &DirectRouteCache::new(),
+                        a.as_ref(),
+                        &ea,
+                        b.as_ref(),
+                        &eb,
+                        &|_| {},
+                    )
+                    .await;
+                assert!(matches!(st, DirectJobState::NeedsAttention(_)), "{st:?}");
+                assert!(a.rsync_invocations.lock().unwrap().is_empty());
+                assert_eq!(b.node("/data/dst/dir/sub").unwrap().bytes, b"user file");
+            }
+        }
+    }
+
+    /// H15 补充：反方向（源是文件、目标是目录，首次传必须报「类型冲突」而非「重连或重试前目标变化」）、
+    /// 子路径符号链接冲突，以及多处类型冲突汇总列出。
+    #[tokio::test]
+    async fn h15_reverse_file_vs_dir_and_symlink_and_multi_conflicts_report_type_conflict() {
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+
+        // 1. 反方向：源 dir/sub 是文件，目标 dir/sub 是目录（不能提示「重连或重试前发现目标有变化」）
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/sub", b"file-data", 0o644, 10, 10);
+        b.put_dir("/data/dst/dir/sub", 0o755, "ops:ops", 5);
+        b.put_file("/data/dst/dir/sub/keep.txt", b"keep", 0o644, 5, 5);
+        let mut s = review_session("zt_h15_rev", &["dir"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "dir",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+        );
+        match s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await
+        {
+            DirectJobState::NeedsAttention(r) => {
+                assert_eq!(r.key(), rk::DIRECT_TYPE_CONFLICT);
+                assert!(r.zh().contains("类型冲突"), "{}", r.zh());
+                assert!(!r.zh().contains("重连"), "{}", r.zh());
+                assert!(r.zh().contains("/data/dst/dir/sub"));
+            }
+            other => panic!("expected DIRECT_TYPE_CONFLICT, got {other:?}"),
+        }
+        assert!(a.rsync_invocations.lock().unwrap().is_empty());
+        assert_eq!(b.node("/data/dst/dir/sub/keep.txt").unwrap().bytes, b"keep");
+
+        // 2. 符号链接冲突（源是文件 vs 目标是符号链接；源是目录 vs 目标是符号链接）
+        for src_is_dir in [false, true] {
+            let (a, b) = review_pair();
+            if src_is_dir {
+                a.put_dir("/srv/src/dir/link_spot", 0o755, "ops:ops", 10);
+            } else {
+                a.put_file("/srv/src/dir/link_spot", b"payload", 0o644, 10, 10);
+            }
+            b.put_dir("/data/dst/dir", 0o755, "ops:ops", 5);
+            b.put_symlink("/data/dst/dir/link_spot", "/etc/hosts");
+            let mut s = review_session("zt_h15_sym", &["dir"], RsyncPreserveOptions::default());
+            s.set_top_decision(
+                "dir",
+                DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+            );
+            match s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await
+            {
+                DirectJobState::NeedsAttention(r) => {
+                    assert_eq!(r.key(), rk::DIRECT_TYPE_CONFLICT);
+                    assert!(r.zh().contains("符号链接"), "{}", r.zh());
+                }
+                other => panic!("expected symlink type conflict, got {other:?}"),
+            }
+            assert!(a.rsync_invocations.lock().unwrap().is_empty());
+            assert_eq!(
+                b.node("/data/dst/dir/link_spot").unwrap().kind,
+                EntryKindTag::Symlink
+            );
+        }
+
+        // 3. 多处子路径类型冲突同时存在：一次列出所有冲突路径
+        let (a, b) = review_pair();
+        a.put_dir("/srv/src/dir/c1", 0o755, "ops:ops", 10);
+        a.put_file("/srv/src/dir/c2", b"f", 0o644, 10, 10);
+        b.put_file("/data/dst/dir/c1", b"user1", 0o644, 5, 5);
+        b.put_dir("/data/dst/dir/c2", 0o755, "ops:ops", 5);
+        let mut s = review_session("zt_h15_multi", &["dir"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "dir",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+        );
+        match s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await
+        {
+            DirectJobState::NeedsAttention(r) => {
+                assert_eq!(r.key(), rk::DIRECT_NESTED_TYPE_CONFLICTS);
+                assert!(r.zh().contains("/data/dst/dir/c1"), "{}", r.zh());
+                assert!(r.zh().contains("/data/dst/dir/c2"), "{}", r.zh());
+            }
+            other => panic!("expected multi nested type conflicts, got {other:?}"),
+        }
+        assert!(a.rsync_invocations.lock().unwrap().is_empty());
     }
 }
