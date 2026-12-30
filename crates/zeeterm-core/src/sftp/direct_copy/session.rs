@@ -25,8 +25,8 @@ use crate::sftp::direct_copy::ledger::{
     CompletionLedger, EntryKindTag, ExistingFilePolicy, FileStamp, PreTargetRecord,
 };
 use crate::sftp::direct_copy::ops::{
-    exclusive_link_staged_file, exclusive_mkdir_top_dir, resolve_remote_realpath_and_boot_id,
-    scan_remote_entries_streaming,
+    exclusive_link_staged_file, exclusive_mkdir_top_dir, replace_verified_staged_file,
+    resolve_remote_realpath_and_boot_id, scan_remote_entries_streaming,
 };
 use crate::sftp::direct_copy::probe::{
     resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome, DirectRoute,
@@ -397,6 +397,223 @@ enum TopWorkUnit {
     },
 }
 
+/// 单个文件在冲突消解后唯一确定的落盘投递方式（H14：源路径 → 目标路径只算一次，传输、重传、加锁、核对共用同一份）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileDeliveryRoute {
+    /// 直接从 `source_root/<rel>` 传往 `target_root/<rel>`。
+    DirectRoot { rel: String },
+    /// 顶层改名目录：从 `source_root/<src_top>/<sub_rel>` 传往 `target_root/<dst_top>/<sub_rel>`。
+    RenamedTopDir {
+        src_top: String,
+        dst_top: String,
+        sub_rel: String,
+    },
+    /// 顶层单文件（新建独占落位或顶层改名单文件 `src_name -> dst_name`）：
+    /// 一律先传进暂存目录再落位/核对后替换，绝不以原名直接写 `target_root`！
+    StagedTopFile { src_name: String, dst_name: String },
+}
+
+/// 一次运行里唯一确定的「源 → 目标」路径映射与授权目标集（H14）。
+struct PlannedJobRoutes {
+    top_skipped_files: u64,
+    top_skipped_bytes: u64,
+    candidate_dst_dirs: Vec<String>,
+    ordered_dst_files: Vec<String>,
+    dst_to_src_rel: HashMap<String, String>,
+    dst_file_policy: HashMap<String, ExistingFilePolicy>,
+    source_stamps_by_dst: HashMap<String, FileStamp>,
+    delivery_by_dst: HashMap<String, FileDeliveryRoute>,
+    authorized_top_targets: Vec<String>,
+    authorized_target_paths: HashSet<String>,
+}
+
+impl PlannedJobRoutes {
+    fn build(
+        target_root: &str,
+        work_units: &[TopWorkUnit],
+        src_entries: &[RemoteTreeEntry],
+    ) -> Self {
+        let mut top_skipped_files = 0u64;
+        let mut top_skipped_bytes = 0u64;
+        let mut candidate_dst_dirs = Vec::new();
+        let mut ordered_dst_files = Vec::new();
+        let mut dst_to_src_rel = HashMap::new();
+        let mut dst_file_policy = HashMap::new();
+        let mut source_stamps_by_dst = HashMap::new();
+        let mut delivery_by_dst = HashMap::new();
+        let mut authorized_top_targets = Vec::new();
+        let mut authorized_target_paths = HashSet::new();
+
+        for unit in work_units {
+            match unit {
+                TopWorkUnit::Skipped { files, bytes } => {
+                    top_skipped_files += *files;
+                    top_skipped_bytes += *bytes;
+                }
+                TopWorkUnit::InPlace {
+                    top_name,
+                    is_dir,
+                    policy,
+                    needs_exclusive_file_link,
+                    ..
+                } => {
+                    let top_abs = remote_path::normalize(&remote_path::join(target_root, top_name));
+                    if !authorized_top_targets.contains(&top_abs) {
+                        authorized_top_targets.push(top_abs.clone());
+                    }
+                    authorized_target_paths.insert(top_abs);
+
+                    let top_prefix = format!("{top_name}/");
+                    for entry in src_entries {
+                        if entry.rel_path == *top_name || entry.rel_path.starts_with(&top_prefix) {
+                            let dst_abs = remote_path::normalize(&remote_path::join(
+                                target_root,
+                                &entry.rel_path,
+                            ));
+                            match entry.kind {
+                                EntryKindTag::Dir => {
+                                    candidate_dst_dirs.push(entry.rel_path.clone());
+                                    authorized_target_paths.insert(dst_abs);
+                                }
+                                EntryKindTag::File => {
+                                    if let Some(st) = entry.stamp {
+                                        authorized_target_paths.insert(dst_abs);
+                                        ordered_dst_files.push(entry.rel_path.clone());
+                                        dst_to_src_rel
+                                            .insert(entry.rel_path.clone(), entry.rel_path.clone());
+                                        dst_file_policy.insert(entry.rel_path.clone(), *policy);
+                                        source_stamps_by_dst.insert(entry.rel_path.clone(), st);
+                                        let delivery = if !*is_dir && *needs_exclusive_file_link {
+                                            FileDeliveryRoute::StagedTopFile {
+                                                src_name: top_name.clone(),
+                                                dst_name: top_name.clone(),
+                                            }
+                                        } else {
+                                            FileDeliveryRoute::DirectRoot {
+                                                rel: entry.rel_path.clone(),
+                                            }
+                                        };
+                                        delivery_by_dst.insert(entry.rel_path.clone(), delivery);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                TopWorkUnit::Renamed {
+                    src_name,
+                    dst_name,
+                    is_dir,
+                } => {
+                    let top_abs = remote_path::normalize(&remote_path::join(target_root, dst_name));
+                    if !authorized_top_targets.contains(&top_abs) {
+                        authorized_top_targets.push(top_abs.clone());
+                    }
+                    authorized_target_paths.insert(top_abs);
+
+                    let src_prefix = format!("{src_name}/");
+                    for entry in src_entries {
+                        if entry.rel_path == *src_name || entry.rel_path.starts_with(&src_prefix) {
+                            let dst_rel =
+                                map_src_rel_to_dst_rel(&entry.rel_path, src_name, dst_name);
+                            let dst_abs =
+                                remote_path::normalize(&remote_path::join(target_root, &dst_rel));
+                            match entry.kind {
+                                EntryKindTag::Dir => {
+                                    candidate_dst_dirs.push(dst_rel);
+                                    authorized_target_paths.insert(dst_abs);
+                                }
+                                EntryKindTag::File => {
+                                    if let Some(st) = entry.stamp {
+                                        authorized_target_paths.insert(dst_abs);
+                                        ordered_dst_files.push(dst_rel.clone());
+                                        dst_to_src_rel
+                                            .insert(dst_rel.clone(), entry.rel_path.clone());
+                                        dst_file_policy
+                                            .insert(dst_rel.clone(), ExistingFilePolicy::Overwrite);
+                                        source_stamps_by_dst.insert(dst_rel.clone(), st);
+                                        let delivery = if *is_dir {
+                                            let sub_rel = entry
+                                                .rel_path
+                                                .strip_prefix(&src_prefix)
+                                                .unwrap_or(&entry.rel_path)
+                                                .to_owned();
+                                            FileDeliveryRoute::RenamedTopDir {
+                                                src_top: src_name.clone(),
+                                                dst_top: dst_name.clone(),
+                                                sub_rel,
+                                            }
+                                        } else {
+                                            FileDeliveryRoute::StagedTopFile {
+                                                src_name: src_name.clone(),
+                                                dst_name: dst_name.clone(),
+                                            }
+                                        };
+                                        delivery_by_dst.insert(dst_rel, delivery);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            top_skipped_files,
+            top_skipped_bytes,
+            candidate_dst_dirs,
+            ordered_dst_files,
+            dst_to_src_rel,
+            dst_file_policy,
+            source_stamps_by_dst,
+            delivery_by_dst,
+            authorized_top_targets,
+            authorized_target_paths,
+        }
+    }
+}
+
+/// H14 第 3 条保险：启动每一趟 `rsync` 之前，逐个核对这一趟会写到的所有目标路径，
+/// 必须全部位于本任务私有暂存目录 `temp_dir/...` 或用户已确认的 `authorized_targets` 内；有一个越界即停下！
+pub(crate) fn ensure_pass_targets_authorized(
+    temp_dir: &str,
+    authorized_targets: &HashSet<String>,
+    pass_target_root: &str,
+    list_entries: &[String],
+) -> Result<(), Reason> {
+    let norm_temp = remote_path::normalize(temp_dir);
+    let temp_prefix = format!("{norm_temp}/");
+    let norm_pass_root = remote_path::normalize(pass_target_root);
+    let inside_temp = norm_pass_root == norm_temp || norm_pass_root.starts_with(&temp_prefix);
+
+    for rel in list_entries {
+        let clean = rel.trim_end_matches('/');
+        if clean.is_empty() || clean == "." || clean == ".." || clean.split('/').any(|s| s == "..")
+        {
+            return Err(Reason::new(
+                rk::DIRECT_UNAUTHORIZED_TARGET,
+                format!("拒绝启动 rsync：即将写入的目标路径 {rel} 不在用户已确认的范围内"),
+            )
+            .with("path", rel.clone()));
+        }
+        let dst_abs = remote_path::normalize(&remote_path::join(pass_target_root, clean));
+        if inside_temp && dst_abs.starts_with(&temp_prefix) {
+            continue;
+        }
+        if !authorized_targets.contains(&dst_abs) {
+            return Err(Reason::new(
+                rk::DIRECT_UNAUTHORIZED_TARGET,
+                format!("拒绝启动 rsync：即将写入的目标路径 {dst_abs} 不在用户已确认的范围内"),
+            )
+            .with("path", dst_abs));
+        }
+    }
+    Ok(())
+}
+
 /// 把目标侧相对路径映射回源侧相对路径，或反向映射。
 fn map_src_rel_to_dst_rel(src_rel: &str, src_top: &str, dst_top: &str) -> String {
     if src_top == dst_top {
@@ -437,6 +654,8 @@ pub struct DirectCopySession {
     pending_top_conflicts: Vec<DirectTopConflict>,
     /// P3 第 4 条：本次任务已经成功独占 `mkdir` 创建过的顶层目标目录绝对路径集合（重试时允许继续往里写）。
     created_top_dirs: HashSet<String>,
+    /// H14：当前轮次唯一授权写入的目标绝对路径白名单（供每趟 `rsync` 启动前逐项硬校验）。
+    authorized_target_paths: HashSet<String>,
 
     initial_top_kinds: HashMap<String, EntryKindTag>,
     initial_targets: HashMap<String, PreTargetRecord>,
@@ -486,6 +705,7 @@ impl DirectCopySession {
             top_decisions: HashMap::new(),
             pending_top_conflicts: Vec::new(),
             created_top_dirs: HashSet::new(),
+            authorized_target_paths: HashSet::new(),
             initial_top_kinds: HashMap::new(),
             initial_targets: HashMap::new(),
             initial_snapshot_recorded: false,
@@ -593,6 +813,34 @@ impl DirectCopySession {
             }
         }
 
+        let mut new_guards = Vec::with_capacity(desired.len());
+        for full_target in &desired {
+            match self
+                .locks
+                .try_acquire_remote(&self.target_server_key, full_target)
+            {
+                Ok(g) => new_guards.push(g),
+                Err(busy) => {
+                    drop(new_guards);
+                    return Err(busy);
+                }
+            }
+        }
+        for p in desired {
+            self.locked_paths.insert(p);
+        }
+        self.held_guards.extend(new_guards);
+        Ok(())
+    }
+
+    fn acquire_exact_target_locks(&mut self, exact_tops: &[String]) -> Result<(), SftpError> {
+        let mut desired: Vec<String> = Vec::new();
+        for full_target in exact_tops {
+            let norm = remote_path::normalize(full_target);
+            if !self.locked_paths.contains(&norm) && !desired.contains(&norm) {
+                desired.push(norm);
+            }
+        }
         let mut new_guards = Vec::with_capacity(desired.len());
         for full_target in &desired {
             match self
@@ -1415,8 +1663,12 @@ impl DirectCopySession {
             return self.state.clone();
         }
 
-        // 确保改名后的目标路径也已加锁
-        if let Err(err) = self.acquire_target_locks() {
+        // H14：在用户选定后，「源路径 → 目标路径」只在这里计算一次，加锁、对账、重传、传输、核对全部共用这份 `planned`！
+        let planned = PlannedJobRoutes::build(&self.input.target_root, &work_units, &src_entries);
+        self.authorized_target_paths = planned.authorized_target_paths.clone();
+
+        // 确保唯一确定的所有顶层目标路径（含改名后的新目标路径）均已加锁
+        if let Err(err) = self.acquire_exact_target_locks(&planned.authorized_top_targets) {
             let path = match err {
                 SftpError::TargetBusy { path } => path,
                 other => other.to_string(),
@@ -1439,17 +1691,7 @@ impl DirectCopySession {
             }
         }
 
-        // 汇总跳过的顶层单元与实际参与传输的源->目标映射
         self.notes.clear();
-        let mut top_skipped_files = 0u64;
-        let mut top_skipped_bytes = 0u64;
-        let mut candidate_dst_dirs: Vec<String> = Vec::new();
-        // 键均为 target_root 下的相对路径（dst_rel），以便完成记录在改名与普通模式下统一对账
-        let mut ordered_dst_files: Vec<String> = Vec::new();
-        let mut dst_to_src_rel: HashMap<String, String> = HashMap::new();
-        let mut dst_file_policy: HashMap<String, ExistingFilePolicy> = HashMap::new();
-        let mut source_stamps_by_dst: HashMap<String, FileStamp> = HashMap::new();
-
         for entry in &src_entries {
             match entry.kind {
                 EntryKindTag::Symlink => {
@@ -1474,67 +1716,14 @@ impl DirectCopySession {
             }
         }
 
-        for unit in &work_units {
-            match unit {
-                TopWorkUnit::Skipped { files, bytes } => {
-                    top_skipped_files += *files;
-                    top_skipped_bytes += *bytes;
-                }
-                TopWorkUnit::InPlace {
-                    top_name, policy, ..
-                } => {
-                    for entry in &src_entries {
-                        if entry.rel_path == *top_name
-                            || entry.rel_path.starts_with(&format!("{top_name}/"))
-                        {
-                            match entry.kind {
-                                EntryKindTag::Dir => {
-                                    candidate_dst_dirs.push(entry.rel_path.clone());
-                                }
-                                EntryKindTag::File => {
-                                    if let Some(st) = entry.stamp {
-                                        ordered_dst_files.push(entry.rel_path.clone());
-                                        dst_to_src_rel
-                                            .insert(entry.rel_path.clone(), entry.rel_path.clone());
-                                        dst_file_policy.insert(entry.rel_path.clone(), *policy);
-                                        source_stamps_by_dst.insert(entry.rel_path.clone(), st);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                TopWorkUnit::Renamed {
-                    src_name, dst_name, ..
-                } => {
-                    for entry in &src_entries {
-                        if entry.rel_path == *src_name
-                            || entry.rel_path.starts_with(&format!("{src_name}/"))
-                        {
-                            let dst_rel =
-                                map_src_rel_to_dst_rel(&entry.rel_path, src_name, dst_name);
-                            match entry.kind {
-                                EntryKindTag::Dir => {
-                                    candidate_dst_dirs.push(dst_rel);
-                                }
-                                EntryKindTag::File => {
-                                    if let Some(st) = entry.stamp {
-                                        ordered_dst_files.push(dst_rel.clone());
-                                        dst_to_src_rel
-                                            .insert(dst_rel.clone(), entry.rel_path.clone());
-                                        dst_file_policy
-                                            .insert(dst_rel.clone(), ExistingFilePolicy::Overwrite);
-                                        source_stamps_by_dst.insert(dst_rel, st);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let top_skipped_files = planned.top_skipped_files;
+        let top_skipped_bytes = planned.top_skipped_bytes;
+        let candidate_dst_dirs = planned.candidate_dst_dirs;
+        let ordered_dst_files = planned.ordered_dst_files;
+        let dst_to_src_rel = planned.dst_to_src_rel;
+        let dst_file_policy = planned.dst_file_policy;
+        let source_stamps_by_dst = planned.source_stamps_by_dst;
+        let delivery_by_dst = planned.delivery_by_dst;
 
         // 如果所有顶层项都被用户选了「跳过 / 跳过整个目录」：0 次 rsync 调用，直接结束为 Skipped！
         if work_units
@@ -1785,35 +1974,52 @@ impl DirectCopySession {
                 }
             }
 
-            // 按是否是顶层改名目录拆分执行
-            for (dst_rel, _) in &modified_source_retransfers {
-                let src_rel = dst_to_src_rel
-                    .get(dst_rel)
-                    .cloned()
-                    .unwrap_or_else(|| dst_rel.clone());
-                let (pass_src_root, pass_dst_root, pass_rel) = if src_rel == *dst_rel {
-                    (
-                        self.input.source_root.clone(),
-                        self.input.target_root.clone(),
-                        dst_rel.clone(),
-                    )
-                } else {
-                    let src_top = src_rel.split('/').next().unwrap_or(&src_rel);
-                    let dst_top = dst_rel.split('/').next().unwrap_or(dst_rel);
-                    if let Some(sub) = src_rel.strip_prefix(&format!("{src_top}/")) {
-                        (
-                            remote_path::join(&self.input.source_root, src_top),
-                            remote_path::join(&self.input.target_root, dst_top),
-                            sub.to_owned(),
-                        )
-                    } else {
-                        (
-                            self.input.source_root.clone(),
-                            self.input.target_root.clone(),
-                            src_rel,
-                        )
+            // H14：严格按唯一确定的 `delivery_by_dst` 路由重传：
+            // 1. 顶层单文件（尤其是改名过的 `a.txt -> a-copy.txt`）：绝不直接写 `target_root`（否则会按源名盖掉用户原文件 `a.txt`！），
+            //    而是先传进 `temp_dir/__retransfer__/<src_name>`，再在目标机核对副本 `a-copy.txt` 快照未变后原子替换到 `a-copy.txt`！
+            // 2. 同一源目录、目标目录的重传项合并为一趟执行。
+            let mut direct_retransfers: Vec<(String, String)> = Vec::new(); // (dst_rel, rel)
+            let mut renamed_dir_retransfers: Vec<((String, String), Vec<(String, String)>)> =
+                Vec::new();
+            let mut staged_top_retransfers: Vec<(String, String, String, FileStamp)> = Vec::new();
+
+            for (dst_rel, expected_dst) in &modified_source_retransfers {
+                match delivery_by_dst.get(dst_rel) {
+                    Some(FileDeliveryRoute::StagedTopFile { src_name, dst_name }) => {
+                        staged_top_retransfers.push((
+                            dst_rel.clone(),
+                            src_name.clone(),
+                            dst_name.clone(),
+                            *expected_dst,
+                        ));
                     }
-                };
+                    Some(FileDeliveryRoute::RenamedTopDir {
+                        src_top,
+                        dst_top,
+                        sub_rel,
+                    }) => {
+                        let key = (src_top.clone(), dst_top.clone());
+                        if let Some((_, list)) =
+                            renamed_dir_retransfers.iter_mut().find(|(k, _)| *k == key)
+                        {
+                            list.push((dst_rel.clone(), sub_rel.clone()));
+                        } else {
+                            renamed_dir_retransfers
+                                .push((key, vec![(dst_rel.clone(), sub_rel.clone())]));
+                        }
+                    }
+                    Some(FileDeliveryRoute::DirectRoot { rel }) => {
+                        direct_retransfers.push((dst_rel.clone(), rel.clone()));
+                    }
+                    None => {}
+                }
+            }
+
+            let source_root_re = self.input.source_root.clone();
+            let target_root_re = self.input.target_root.clone();
+
+            if !direct_retransfers.is_empty() {
+                let rels: Vec<String> = direct_retransfers.iter().map(|(_, r)| r.clone()).collect();
                 if let Err(err) = self
                     .run_single_rsync_pass(
                         source_host,
@@ -1821,19 +2027,17 @@ impl DirectCopySession {
                         target_host,
                         target_spec,
                         &route,
-                        &pass_src_root,
-                        &pass_dst_root,
-                        &[pass_rel],
+                        &source_root_re,
+                        &target_root_re,
+                        &rels,
                         RsyncPassMode::IgnoreTimes,
                         cumulative_done,
                         on_progress,
                     )
                     .await
                 {
-                    let attempted: Vec<String> = modified_source_retransfers
-                        .iter()
-                        .map(|(r, _)| r.clone())
-                        .collect();
+                    let attempted: Vec<String> =
+                        direct_retransfers.iter().map(|(d, _)| d.clone()).collect();
                     self.harvest_completed_into_ledger(
                         target_host,
                         &target_spec.label,
@@ -1844,8 +2048,102 @@ impl DirectCopySession {
                     .await;
                     return self.handle_step_error(err, source_host, target_host).await;
                 }
-                if let Some(st) = source_stamps_by_dst.get(dst_rel) {
-                    cumulative_done = cumulative_done.saturating_add(st.size);
+                for (dst_rel, _) in &direct_retransfers {
+                    if let Some(st) = source_stamps_by_dst.get(dst_rel) {
+                        cumulative_done = cumulative_done.saturating_add(st.size);
+                    }
+                }
+            }
+
+            for ((src_top, dst_top), pairs) in &renamed_dir_retransfers {
+                let pass_src_root = remote_path::join(&source_root_re, src_top);
+                let pass_dst_root = remote_path::join(&target_root_re, dst_top);
+                let rels: Vec<String> = pairs.iter().map(|(_, s)| s.clone()).collect();
+                if let Err(err) = self
+                    .run_single_rsync_pass(
+                        source_host,
+                        source_spec,
+                        target_host,
+                        target_spec,
+                        &route,
+                        &pass_src_root,
+                        &pass_dst_root,
+                        &rels,
+                        RsyncPassMode::IgnoreTimes,
+                        cumulative_done,
+                        on_progress,
+                    )
+                    .await
+                {
+                    let attempted: Vec<String> = pairs.iter().map(|(d, _)| d.clone()).collect();
+                    self.harvest_completed_into_ledger(
+                        target_host,
+                        &target_spec.label,
+                        &target_scan_tops,
+                        &attempted,
+                        &source_stamps_by_dst,
+                    )
+                    .await;
+                    return self.handle_step_error(err, source_host, target_host).await;
+                }
+                for (dst_rel, _) in pairs {
+                    if let Some(st) = source_stamps_by_dst.get(dst_rel) {
+                        cumulative_done = cumulative_done.saturating_add(st.size);
+                    }
+                }
+            }
+
+            if !staged_top_retransfers.is_empty() {
+                let restage_dir = remote_path::join(&self.temp_dir, "__retransfer__");
+                let mk_stage = format!(
+                    "# zt-op: prepare-stage-dir\nmkdir -p -- {} && chmod 700 -- {}\n",
+                    shell_quote(&restage_dir),
+                    shell_quote(&restage_dir),
+                );
+                let _ = target_host
+                    .exec_script(&mk_stage, Duration::from_secs(10), cancel_flag.as_ref())
+                    .await;
+                let src_names: Vec<String> = staged_top_retransfers
+                    .iter()
+                    .map(|(_, src_name, _, _)| src_name.clone())
+                    .collect();
+                if let Err(err) = self
+                    .run_single_rsync_pass(
+                        source_host,
+                        source_spec,
+                        target_host,
+                        target_spec,
+                        &route,
+                        &source_root_re,
+                        &restage_dir,
+                        &src_names,
+                        RsyncPassMode::IgnoreTimes,
+                        cumulative_done,
+                        on_progress,
+                    )
+                    .await
+                {
+                    return self.handle_step_error(err, source_host, target_host).await;
+                }
+                for (dst_rel, src_name, dst_name, expected_dst) in &staged_top_retransfers {
+                    let staged_file = remote_path::join(&restage_dir, src_name);
+                    let final_file = remote_path::join(&target_root_re, dst_name);
+                    if let Err(err) = replace_verified_staged_file(
+                        target_host,
+                        &target_spec.label,
+                        &staged_file,
+                        &final_file,
+                        dst_rel,
+                        *expected_dst,
+                        cancel_flag.as_ref(),
+                    )
+                    .await
+                    {
+                        return self.handle_step_error(err, source_host, target_host).await;
+                    }
+                    if let Some(st) = source_stamps_by_dst.get(dst_rel) {
+                        cumulative_done = cumulative_done.saturating_add(st.size);
+                    }
                 }
             }
         }
@@ -2232,6 +2530,15 @@ impl DirectCopySession {
         if list_entries.is_empty() {
             return Ok(());
         }
+        // H14 第 3 条保险：启动 rsync 之前逐项检查本趟会写到的目标路径，越出授权范围立即拒绝！
+        ensure_pass_targets_authorized(
+            &self.temp_dir,
+            &self.authorized_target_paths,
+            pass_target_root,
+            list_entries,
+        )
+        .map_err(SessionStepError::Failed)?;
+
         let (runner, runner_label) = match route.direction {
             DirectDirection::Push => (source_host, source_spec.label.as_str()),
             DirectDirection::Pull => (target_host, target_spec.label.as_str()),
@@ -2727,6 +3034,8 @@ mod tests {
         fs: Mutex<BTreeMap<String, FakeNode>>,
         procs: Mutex<Vec<(u32, String)>>,
         next_pid: AtomicU32,
+        write_clock: std::sync::atomic::AtomicI64,
+        deny_outgoing_ssh: AtomicBool,
         peer: Mutex<Option<std::sync::Weak<FakeExecHost>>>,
         rsync_behavior: Mutex<RsyncBehavior>,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
@@ -2750,6 +3059,8 @@ mod tests {
                 fs: Mutex::new(fs),
                 procs: Mutex::new(Vec::new()),
                 next_pid: AtomicU32::new(5000),
+                write_clock: std::sync::atomic::AtomicI64::new(300),
+                deny_outgoing_ssh: AtomicBool::new(false),
                 peer: Mutex::new(None),
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 race_mkdir_target: Mutex::new(None),
@@ -2967,6 +3278,14 @@ mod tests {
                 }
 
                 if script.starts_with("# zt-op: ssh-probe\n") {
+                    if self.deny_outgoing_ssh.load(Ordering::SeqCst) {
+                        return Ok(ExecCapture {
+                            stdout: String::new(),
+                            stderr: "Permission denied (publickey).\n".to_owned(),
+                            exit_code: Some(255),
+                            ..ok_cap("")
+                        });
+                    }
                     let pos = script.find(".zeeterm-direct-id-").unwrap();
                     let token_name: String = script[pos..]
                         .chars()
@@ -3092,6 +3411,40 @@ mod tests {
                     self.fs.lock().unwrap().remove(&st);
                     self.fs.lock().unwrap().insert(fn_p, staged_node);
                     return Ok(ok_cap("RESULT=LINKED\n"));
+                }
+
+                if script.starts_with("# zt-op: replace-verified-staged-file\n") {
+                    let st = remote_path::normalize(&extract_quoted_var(script, "st=").unwrap());
+                    let fn_p = remote_path::normalize(&extract_quoted_var(script, "fn=").unwrap());
+                    let exp = extract_quoted_var(script, "exp=").unwrap();
+                    let Some(mut staged_node) = self.node(&st) else {
+                        return Ok(ok_cap("RESULT=MISSING_STAGE\n"));
+                    };
+                    let Some(cur_node) = self.node(&fn_p) else {
+                        self.fs.lock().unwrap().remove(&st);
+                        return Ok(ok_cap("RESULT=CHANGED\n"));
+                    };
+                    if cur_node.kind != EntryKindTag::File {
+                        self.fs.lock().unwrap().remove(&st);
+                        return Ok(ok_cap("RESULT=CHANGED\n"));
+                    }
+                    let cur_spec = format!(
+                        "{}|{}.{:09}|{}.{:09}",
+                        cur_node.bytes.len(),
+                        cur_node.mtime,
+                        0,
+                        cur_node.ctime,
+                        0
+                    );
+                    if cur_spec != exp {
+                        self.fs.lock().unwrap().remove(&st);
+                        return Ok(ok_cap("RESULT=CHANGED\n"));
+                    }
+                    let tick = self.write_clock.fetch_add(1, Ordering::SeqCst) + 1;
+                    staged_node.ctime = tick;
+                    self.fs.lock().unwrap().remove(&st);
+                    self.fs.lock().unwrap().insert(fn_p, staged_node);
+                    return Ok(ok_cap("RESULT=REPLACED\n"));
                 }
 
                 if script.starts_with("# zt-op: remove-temp-dir\n") {
@@ -3313,10 +3666,21 @@ mod tests {
                 on_chunk(ExecStreamKind::Stdout, pid_msg.as_bytes());
 
                 let after_sep = rsync_line.split(" -- ").nth(1).unwrap();
-                let src_root = extract_quoted_var(after_sep, "").unwrap();
+                let first_arg = extract_quoted_var(after_sep, "").unwrap();
                 let second_start = after_sep.find("' ").unwrap() + 2;
-                let dst_spec = extract_quoted_var(&after_sep[second_start..], "").unwrap();
-                let dst_root = dst_spec.rsplit_once(':').unwrap().1.to_owned();
+                let second_arg = extract_quoted_var(&after_sep[second_start..], "").unwrap();
+                // 同时支持 Push（self 是源、peer 是目标）和 Pull（B 拉 A：peer 是源、self 是目标）！
+                let (src_host_ref, src_root, dst_host_ref, dst_root): (
+                    &FakeExecHost,
+                    String,
+                    &FakeExecHost,
+                    String,
+                ) = if let Some((_, r_src)) = first_arg.rsplit_once(':') {
+                    (peer.as_ref(), r_src.to_owned(), self, second_arg)
+                } else {
+                    let r_dst = second_arg.rsplit_once(':').unwrap().1.to_owned();
+                    (self, first_arg, peer.as_ref(), r_dst)
+                };
                 let preserve_p = rsync_line.contains(" -p ");
                 let preserve_t = rsync_line.contains(" -t ");
                 let ignore_existing = rsync_line.contains("--ignore-existing");
@@ -3364,12 +3728,12 @@ mod tests {
                 for rel in &entries {
                     let src_path = remote_path::join(&src_root, rel);
                     let dst_path = remote_path::join(&dst_root, rel);
-                    let Some(src_node) = self.node(&src_path) else {
+                    let Some(src_node) = src_host_ref.node(&src_path) else {
                         continue;
                     };
                     match src_node.kind {
                         EntryKindTag::Dir => {
-                            let existing = peer.node(&dst_path);
+                            let existing = dst_host_ref.node(&dst_path);
                             let mode = if preserve_p {
                                 src_node.mode & 0o0777
                             } else {
@@ -3380,10 +3744,10 @@ mod tests {
                                 .map_or("ops:ops", |e| e.owner.as_str())
                                 .to_owned();
                             let mtime = existing.as_ref().map_or(200, |e| e.mtime);
-                            peer.put_dir(&dst_path, mode, &owner, mtime);
+                            dst_host_ref.put_dir(&dst_path, mode, &owner, mtime);
                         }
                         EntryKindTag::File => {
-                            if let Some(existing) = peer.node(&dst_path) {
+                            if let Some(existing) = dst_host_ref.node(&dst_path) {
                                 if ignore_existing {
                                     continue;
                                 }
@@ -3397,10 +3761,11 @@ mod tests {
                             let mode = if preserve_p {
                                 src_node.mode & 0o0777
                             } else {
-                                peer.node(&dst_path).map_or(0o644, |e| e.mode)
+                                dst_host_ref.node(&dst_path).map_or(0o644, |e| e.mode)
                             };
-                            let mtime = if preserve_t { src_node.mtime } else { 300 };
-                            peer.put_file(&dst_path, &src_node.bytes, mode, mtime, 300);
+                            let tick = dst_host_ref.write_clock.fetch_add(1, Ordering::SeqCst);
+                            let mtime = if preserve_t { src_node.mtime } else { tick };
+                            dst_host_ref.put_file(&dst_path, &src_node.bytes, mode, mtime, tick);
                             sent_bytes += src_node.bytes.len() as u64;
                             files_written += 1;
 
@@ -3445,9 +3810,15 @@ mod tests {
                         } => (abs_source_file.clone(), extra_bytes.clone()),
                         _ => unreachable!(),
                     };
-                    if let Some(mut node) = self.node(&abs_src) {
+                    if let Some(mut node) = src_host_ref.node(&abs_src) {
                         node.bytes.extend_from_slice(&extra);
-                        self.put_file(&abs_src, &node.bytes, node.mode, node.mtime, node.ctime + 1);
+                        src_host_ref.put_file(
+                            &abs_src,
+                            &node.bytes,
+                            node.mode,
+                            node.mtime,
+                            node.ctime + 1,
+                        );
                     }
                 }
 
@@ -3459,7 +3830,7 @@ mod tests {
                         } => (abs_target_file.clone(), raced_bytes.clone()),
                         _ => unreachable!(),
                     };
-                    peer.put_file(&abs_dst, &raced_bytes, 0o644, 777, 777);
+                    dst_host_ref.put_file(&abs_dst, &raced_bytes, 0o644, 777, 777);
                 }
 
                 self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
@@ -4483,5 +4854,216 @@ mod tests {
             assert!(summary.zh().contains("10500") && summary.zh().contains("105000"));
             assert!(!summary.zh().contains("内容已校验"));
         }
+    }
+
+    // ---- U80 审核复现与回归 ----
+
+    fn review_pair() -> (Arc<FakeExecHost>, Arc<FakeExecHost>) {
+        let a = FakeExecHost::new("ops@a:22", "boot-a");
+        let b = FakeExecHost::new("ops@b:22", "boot-b");
+        a.link_peer(&b);
+        b.link_peer(&a);
+        (a, b)
+    }
+
+    fn review_session(
+        tag: &str,
+        tops: &[&str],
+        preserve: RsyncPreserveOptions,
+    ) -> DirectCopySession {
+        let mut s = DirectCopySession::new(
+            tag.to_owned(),
+            "ops@b:22".to_owned(),
+            DirectTransferInput {
+                source_root: "/srv/src".to_owned(),
+                top_entries: tops.iter().map(|t| (*t).to_owned()).collect(),
+                target_root: "/data/dst".to_owned(),
+                preserve,
+                existing_policy: ExistingFilePolicy::NeedsPrompt,
+                io_timeout_secs: 30,
+            },
+            Arc::new(TargetLocks::default()),
+            None,
+        )
+        .unwrap();
+        s.set_term_grace(Duration::from_millis(20));
+        s
+    }
+
+    async fn review_retry(
+        s: &mut DirectCopySession,
+        a: &Arc<FakeExecHost>,
+        b: &Arc<FakeExecHost>,
+    ) -> DirectJobState {
+        s.retry(
+            &DirectRouteCache::new(),
+            a.as_ref(),
+            &ep("srv-a", "198.51.100.1"),
+            b.as_ref(),
+            &ep("srv-b", "198.51.100.2"),
+            &|_| {},
+        )
+        .await
+        .unwrap()
+    }
+
+    /// H14：选了改名的单文件，重试时只能更新改名后的副本，原文件一个字节都不能动。
+    #[tokio::test]
+    async fn review_h14_retry_of_renamed_file_never_touches_the_original() {
+        for fresh in [&b"NEW1"[..], &b"NEW-longer"[..]] {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/a.txt", b"src1", 0o644, 10, 10);
+            a.put_file("/srv/src/b.txt", b"bbb", 0o644, 10, 10);
+            b.put_file("/data/dst/a.txt", b"KEEP", 0o644, 5, 5);
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::GrowSourceMidFlight {
+                abs_source_file: "/srv/src/b.txt".to_owned(),
+                extra_bytes: b"+".to_vec(),
+            };
+            let mut s = review_session(
+                "zt_h14",
+                &["a.txt", "b.txt"],
+                RsyncPreserveOptions::default(),
+            );
+            s.set_top_decision(
+                "a.txt",
+                DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(
+                    "a-copy.txt".to_owned(),
+                )),
+            );
+            let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+            let st = s
+                .run(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await;
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+            assert_eq!(b.node("/data/dst/a-copy.txt").unwrap().bytes, b"src1");
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+            b.fs.lock().unwrap().remove("/data/dst/b.txt");
+            a.put_file("/srv/src/a.txt", fresh, 0o644, 10, 55);
+            let st = review_retry(&mut s, &a, &b).await;
+            assert_eq!(
+                b.node("/data/dst/a.txt").unwrap().bytes,
+                b"KEEP",
+                "用户要保留的原文件被覆盖，状态 {st:?}"
+            );
+            assert!(
+                st != DirectJobState::Done
+                    || b.node("/data/dst/a-copy.txt").unwrap().bytes == fresh
+            );
+            assert_eq!(st, DirectJobState::Done);
+        }
+    }
+
+    /// H14 补充：B 拉 A（Pull）方向、断线重连恢复，以及启动 rsync 前的授权目标白名单守卫。
+    #[tokio::test]
+    async fn h14_pull_direction_reconnect_and_unauthorized_target_guard_protect_original() {
+        // 1. B 拉 A（禁掉 A -> B 的免密，让探测走 B 拉 A）+ 断线重连更新改名副本
+        let (a, b) = review_pair();
+        a.deny_outgoing_ssh.store(true, Ordering::SeqCst);
+        a.put_file("/srv/src/a.txt", b"pull-v1", 0o644, 10, 10);
+        a.put_file("/srv/src/b.txt", b"bbb", 0o644, 10, 10);
+        b.put_file("/data/dst/a.txt", b"KEEP-ORIG", 0o644, 5, 5);
+        *b.rsync_behavior.lock().unwrap() = RsyncBehavior::GrowSourceMidFlight {
+            abs_source_file: "/srv/src/b.txt".to_owned(),
+            extra_bytes: b"+".to_vec(),
+        };
+        let mut s = review_session(
+            "zt_h14_pull",
+            &["a.txt", "b.txt"],
+            RsyncPreserveOptions::default(),
+        );
+        s.set_top_decision(
+            "a.txt",
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(
+                "a-copy.txt".to_owned(),
+            )),
+        );
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let st = s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await;
+        assert_eq!(s.snapshot().route.unwrap().direction, DirectDirection::Pull);
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        assert_eq!(b.node("/data/dst/a-copy.txt").unwrap().bytes, b"pull-v1");
+
+        // 模拟重试中途断线，再重连恢复，期间源 a.txt 又更新成 pull-v2
+        b.fs.lock().unwrap().remove("/data/dst/b.txt");
+        a.put_file("/srv/src/a.txt", b"pull-v2-updated", 0o644, 10, 88);
+        *b.rsync_behavior.lock().unwrap() = RsyncBehavior::HangWithLiveProcesses;
+        let before = b.rsync_invocations.lock().unwrap().len();
+        let drop_b = async {
+            while b.rsync_invocations.lock().unwrap().len() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            b.disconnect();
+        };
+        let (st_drop, ()) = tokio::join!(
+            async {
+                s.retry(
+                    &DirectRouteCache::new(),
+                    a.as_ref(),
+                    &ea,
+                    b.as_ref(),
+                    &eb,
+                    &|_| {},
+                )
+                .await
+                .unwrap()
+            },
+            drop_b
+        );
+        assert_eq!(st_drop, DirectJobState::StatusUnknown);
+        *b.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        b.reconnect();
+        s.channel_cancel = Arc::new(AtomicBool::new(false));
+        let st_rec = s
+            .handle_reconnected(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await;
+        assert_eq!(st_rec, DirectJobState::Done);
+        assert_eq!(b.node("/data/dst/a.txt").unwrap().bytes, b"KEEP-ORIG");
+        assert_eq!(
+            b.node("/data/dst/a-copy.txt").unwrap().bytes,
+            b"pull-v2-updated"
+        );
+
+        // 2. 启动前白名单守卫：哪怕有人把原文件名 `a.txt` 塞进直写目标目录的列表，也会在启动 rsync 前直接拦截！
+        let mut authorized = HashSet::new();
+        authorized.insert("/data/dst/a-copy.txt".to_owned());
+        let blocked = ensure_pass_targets_authorized(
+            "/data/dst/.zeeterm-direct-tmp-zt_h14_pull",
+            &authorized,
+            "/data/dst",
+            &["a.txt".to_owned()],
+        )
+        .expect_err("未授权的原文件路径必须被拦下");
+        assert_eq!(blocked.key(), rk::DIRECT_UNAUTHORIZED_TARGET);
+        // 写进私有暂存目录则放行
+        assert!(ensure_pass_targets_authorized(
+            "/data/dst/.zeeterm-direct-tmp-zt_h14_pull",
+            &authorized,
+            "/data/dst/.zeeterm-direct-tmp-zt_h14_pull/__retransfer__",
+            &["a.txt".to_owned()],
+        )
+        .is_ok());
     }
 }

@@ -9,6 +9,7 @@ use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::conflict::{
     DirectScanProgress, DirectScanStage, NulScanStreamParser,
 };
+use crate::sftp::direct_copy::ledger::FileStamp;
 use crate::sftp::direct_copy::session::{RemoteTreeEntry, SessionStepError};
 use crate::sftp::direct_copy::{DirectHost, DIRECT_STREAM_TAIL_BYTES};
 use crate::sftp::server_copy::shell_quote;
@@ -394,4 +395,136 @@ pub(crate) async fn resolve_remote_realpath_and_boot_id(
         }
     }
     (!rp.is_empty()).then_some((rp, bid))
+}
+
+/// H14：重传顶层改名单文件（或已落盘独占顶层单文件）时，先由 `rsync` 传进暂存目录 `staged_path`，
+/// 再在目标机上核对最终副本 `final_path` 仍是上一轮本任务落盘的快照 `expected_target`（普通文件、非链接、
+/// `(size, mtime, ctime)` 一致），核对通过后以 `mv -f -- "$st" "$fn"` 原子替换副本，绝不碰原文件！
+pub(crate) async fn replace_verified_staged_file(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    staged_path: &str,
+    final_path: &str,
+    dst_rel: &str,
+    expected_target: FileStamp,
+    cancel: &AtomicBool,
+) -> Result<(), SessionStepError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if target_host.is_closed() {
+        return Err(SessionStepError::Disconnected);
+    }
+
+    let expected_spec = format!(
+        "{}|{}.{:09}|{}.{:09}",
+        expected_target.size,
+        expected_target.mtime_sec,
+        expected_target.mtime_nsec,
+        expected_target.ctime_sec,
+        expected_target.ctime_nsec
+    );
+
+    let script = format!(
+        concat!(
+            "# zt-op: replace-verified-staged-file\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "st={quoted_staged}\n",
+            "fn={quoted_final}\n",
+            "exp={quoted_exp}\n",
+            "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then printf 'RESULT=MISSING_STAGE\\n'; exit 0; fi\n",
+            "if [ -L \"$fn\" ] || [ ! -f \"$fn\" ]; then\n",
+            "  rm -f -- \"$st\" 2>/dev/null || true\n",
+            "  printf 'RESULT=CHANGED\\n'\n",
+            "  exit 0\n",
+            "fi\n",
+            "norm_ts() {{\n",
+            "  case \"$1\" in\n",
+            "    *.*)\n",
+            "      sec=${{1%%.*}}\n",
+            "      frac=\"${{1#*.}}000000000\"\n",
+            "      frac=$(printf '%.9s' \"$frac\")\n",
+            "      printf '%s.%s' \"$sec\" \"$frac\"\n",
+            "      ;;\n",
+            "    *)\n",
+            "      printf '%s.000000000' \"$1\"\n",
+            "      ;;\n",
+            "  esac\n",
+            "}}\n",
+            "if [ \"{exp_nsecs_zero}\" = '1' ]; then\n",
+            "  raw=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%Ts|%Cs' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
+            "else\n",
+            "  raw=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
+            "fi\n",
+            "sz=${{raw%%|*}}\n",
+            "rest=${{raw#*|}}\n",
+            "mt=${{rest%%|*}}\n",
+            "ct=${{rest#*|}}\n",
+            "cur=\"$sz|$(norm_ts \"$mt\")|$(norm_ts \"$ct\")\"\n",
+            "if [ \"$cur\" != \"$exp\" ]; then\n",
+            "  rm -f -- \"$st\" 2>/dev/null || true\n",
+            "  printf 'RESULT=CHANGED\\n'\n",
+            "  exit 0\n",
+            "fi\n",
+            "if mv -f -- \"$st\" \"$fn\" 2>/dev/null; then\n",
+            "  printf 'RESULT=REPLACED\\n'\n",
+            "else\n",
+            "  rm -f -- \"$st\" 2>/dev/null || true\n",
+            "  printf 'RESULT=ERR\\n'\n",
+            "fi\n",
+        ),
+        quoted_staged = shell_quote(staged_path),
+        quoted_final = shell_quote(final_path),
+        quoted_exp = shell_quote(&expected_spec),
+        exp_nsecs_zero = if expected_target.mtime_nsec == 0 && expected_target.ctime_nsec == 0 {
+            "1"
+        } else {
+            "0"
+        },
+    );
+
+    let cap = target_host
+        .exec_script(&script, Duration::from_secs(15), cancel)
+        .await
+        .map_err(|_| {
+            if target_host.is_closed() {
+                SessionStepError::Disconnected
+            } else {
+                SessionStepError::Failed(
+                    Reason::new(
+                        rk::DIRECT_EXEC_FAILED,
+                        format!("在 {target_label} 上更新文件 {final_path} 失败"),
+                    )
+                    .with("host", target_label)
+                    .with("detail", "replace verified staged file failed"),
+                )
+            }
+        })?;
+    if cap.cancelled || cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if cap.timed_out {
+        return Err(SessionStepError::Disconnected);
+    }
+    if cap.stdout.contains("RESULT=REPLACED") {
+        return Ok(());
+    }
+    if cap.stdout.contains("RESULT=CHANGED") {
+        return Err(SessionStepError::Failed(
+            Reason::new(
+                rk::DIRECT_RECONNECT_TARGET_CHANGED,
+                format!("覆盖前发现目标文件 {dst_rel} 已被外部修改，已停止覆盖"),
+            )
+            .with("detail", dst_rel.to_owned()),
+        ));
+    }
+    Err(SessionStepError::Failed(
+        Reason::new(
+            rk::DIRECT_EXEC_FAILED,
+            format!("在 {target_label} 上更新文件 {final_path} 失败"),
+        )
+        .with("host", target_label)
+        .with("detail", cap.stdout.trim().to_owned()),
+    ))
 }

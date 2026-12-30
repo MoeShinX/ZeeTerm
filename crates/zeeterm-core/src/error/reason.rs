@@ -955,6 +955,7 @@ pub mod keys {
         DIRECT_VERIFY_MISMATCH = "direct.verify_mismatch";
         DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER = "direct.note_source_changed_mid_transfer";
         DIRECT_VERIFY_COUNT_SIZE_SUMMARY = "direct.verify_count_size_summary";
+        DIRECT_UNAUTHORIZED_TARGET = "direct.unauthorized_target";
         // @generated-keys-end
     }
 }

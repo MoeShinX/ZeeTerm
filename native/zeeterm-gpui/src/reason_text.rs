@@ -1157,6 +1157,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.verify_count_size_summary" => {
             "Verified file count ({files}) and total size ({bytes} bytes)"
         }
+        "direct.unauthorized_target" => {
+            "Refusing to start rsync: target path {path} is outside the user-confirmed destination scope"
+        }
         _ => return None,
     })
 }
@@ -1566,6 +1569,10 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
                 &[("files", "10500"), ("bytes", "43008000")],
+            ),
+            (
+                reason_keys::DIRECT_UNAUTHORIZED_TARGET,
+                &[("path", "/data/dst/a.txt")],
             ),
         ];
 
