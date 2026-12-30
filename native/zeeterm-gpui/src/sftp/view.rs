@@ -2991,27 +2991,35 @@ impl SftpDemo {
                         )
                     })
                     .when(cols.speed && has_progress_bar, |line| {
+                        let is_verifying = direct_meta.as_ref().is_some_and(|dm| {
+                            dm.state == zeeterm_core::sftp::direct_copy::DirectJobState::Verifying
+                        });
                         line.child(
                             div()
                                 .w(px(76.0))
                                 .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_right()
-                                .child(if matches!(state, TransferState::Running) {
-                                    queue::speed_text(row.speed_bps)
-                                } else {
-                                    String::new()
-                                }),
+                                .child(
+                                    if matches!(state, TransferState::Running) && !is_verifying {
+                                        queue::speed_text(row.speed_bps)
+                                    } else {
+                                        String::new()
+                                    },
+                                ),
                         )
                     })
                     .when(cols.eta && has_progress_bar, |line| {
+                        let is_verifying = direct_meta.as_ref().is_some_and(|dm| {
+                            dm.state == zeeterm_core::sftp::direct_copy::DirectJobState::Verifying
+                        });
                         line.child(
                             div()
                                 .w(px(72.0))
                                 .flex_none()
                                 .typo(Role::Caption, tokens)
                                 .text_right()
-                                .child(if state == TransferState::Running {
+                                .child(if state == TransferState::Running && !is_verifying {
                                     queue::eta_text(row.eta_secs)
                                 } else {
                                     String::new()

@@ -2288,3 +2288,41 @@ fn h13_3_ui_retry_probe_failure_opens_two_direction_unavailable_dialog(cx: &mut 
         assert_eq!(r.transfers.len(), 1);
     });
 }
+
+/// H13.7：「无法直传」原因行由真实的 `classify_ssh_probe_error` + `format_attempts_lines` 生成（中英双语一致，不手写假格式）。
+#[test]
+fn h13_7_unavailable_lines_come_from_real_probe_classifier() {
+    use super::direct_ui::format_attempts_lines;
+    use zeeterm_core::sftp::direct_copy::{
+        DirectionAttempt, classify_ssh_probe_error, validate_address,
+    };
+
+    let push_addr = validate_address("db-1", "10.20.1.12").unwrap();
+    let pull_addr = validate_address("web-1", "10.20.1.11").unwrap();
+    let push = [DirectionAttempt {
+        target: Some(push_addr.display_host_port(22)),
+        reason: classify_ssh_probe_error(
+            "web-1",
+            &push_addr,
+            22,
+            "deploy",
+            "Host key verification failed.\r\n",
+        ),
+    }];
+    let pull = [DirectionAttempt {
+        target: Some(pull_addr.display_host_port(22)),
+        reason: classify_ssh_probe_error(
+            "db-1",
+            &pull_addr,
+            22,
+            "deploy",
+            "deploy@10.20.1.11: Permission denied (publickey,password).\r\n",
+        ),
+    }];
+    let push_lines = format_attempts_lines(&push);
+    let pull_lines = format_attempts_lines(&pull);
+    assert!(push_lines[0].starts_with("10.20.1.12:22: "));
+    assert!(push_lines[0].contains("ssh deploy@10.20.1.12"));
+    assert!(!push_lines[0].contains("10.20.1.12 (22)"));
+    assert!(pull_lines[0].starts_with("10.20.1.11:22: "));
+}

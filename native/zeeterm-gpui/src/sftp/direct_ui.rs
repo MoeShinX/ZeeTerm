@@ -186,6 +186,9 @@ pub(super) enum DirectUiMsg {
     // ---- 状态栏反馈 ----
     StatusProbingStarted,
     StatusDirectQueued,
+    StatusDirectPreparingPrefix,
+    StatusDirectTransferringPrefix,
+    StatusDirectVerifyingPrefix,
     StatusDirectCancelling,
     StatusDirectCancelled,
     StatusDirectDonePrefix,
@@ -276,6 +279,9 @@ impl Msg for DirectUiMsg {
             Self::ChoiceMergeOverwrite => "合并，同名文件覆盖",
             Self::StatusProbingStarted => "正在检测能否直传…",
             Self::StatusDirectQueued => "已有 2 个直传在运行，已加入直传排队",
+            Self::StatusDirectPreparingPrefix => "正在准备直传文件：",
+            Self::StatusDirectTransferringPrefix => "正在直传：",
+            Self::StatusDirectVerifyingPrefix => "正在核对直传文件数量与总大小：",
             Self::StatusDirectCancelling => "正在取消直传并停止两边服务器上的进程…",
             Self::StatusDirectCancelled => "直传已取消",
             Self::StatusDirectDonePrefix => "直传完成：",
@@ -372,6 +378,9 @@ impl Msg for DirectUiMsg {
             Self::StatusDirectQueued => {
                 "2 direct transfers are already running; queued for direct transfer"
             }
+            Self::StatusDirectPreparingPrefix => "Preparing direct transfer: ",
+            Self::StatusDirectTransferringPrefix => "Direct transfer in progress: ",
+            Self::StatusDirectVerifyingPrefix => "Verifying file count and size: ",
             Self::StatusDirectCancelling => {
                 "Cancelling direct transfer and stopping processes on both servers…"
             }
@@ -1766,13 +1775,45 @@ impl SftpDemo {
                             row.finished = None;
                             row.cancelling = false;
                         }
-                        DirectJobState::Probing | DirectJobState::Preparing => {
+                        DirectJobState::Probing => {
                             row.state = TransferState::Planning;
                             row.finished = None;
                         }
-                        DirectJobState::Transferring | DirectJobState::Verifying => {
+                        DirectJobState::Preparing => {
+                            row.state = TransferState::Planning;
+                            row.finished = None;
+                            status_msg = Some((
+                                format!(
+                                    "{}{}",
+                                    t(DirectUiMsg::StatusDirectPreparingPrefix),
+                                    row.name
+                                ),
+                                false,
+                            ));
+                        }
+                        DirectJobState::Transferring => {
                             row.state = TransferState::Running;
                             row.finished = None;
+                            status_msg = Some((
+                                format!(
+                                    "{}{}",
+                                    t(DirectUiMsg::StatusDirectTransferringPrefix),
+                                    row.name
+                                ),
+                                false,
+                            ));
+                        }
+                        DirectJobState::Verifying => {
+                            row.state = TransferState::Running;
+                            row.finished = None;
+                            status_msg = Some((
+                                format!(
+                                    "{}{}",
+                                    t(DirectUiMsg::StatusDirectVerifyingPrefix),
+                                    row.name
+                                ),
+                                false,
+                            ));
                         }
                         DirectJobState::Cancelling => {
                             row.state = TransferState::Running;
