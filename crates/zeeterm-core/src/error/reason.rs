@@ -954,6 +954,10 @@ pub mod keys {
         DIRECT_EXCLUSIVE_TARGET_TAKEN = "direct.exclusive_target_taken";
         DIRECT_VERIFY_MISMATCH = "direct.verify_mismatch";
         DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER = "direct.note_source_changed_mid_transfer";
+        DIRECT_NOTE_SOURCE_GONE_AT_VERIFY = "direct.note_source_gone_at_verify";
+        DIRECT_NOTE_SOURCE_NOT_FILE_AT_VERIFY = "direct.note_source_not_file_at_verify";
+        DIRECT_RENAME_DUPLICATE = "direct.rename_duplicate";
+        DIRECT_TRANSFER_CHANNEL_FAILED = "direct.transfer_channel_failed";
         DIRECT_VERIFY_COUNT_SIZE_SUMMARY = "direct.verify_count_size_summary";
         DIRECT_UNAUTHORIZED_TARGET = "direct.unauthorized_target";
         DIRECT_NO_LN_T = "direct.no_ln_t";

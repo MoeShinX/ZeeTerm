@@ -1154,6 +1154,18 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.note_source_changed_mid_transfer" => {
             "Source file changed while the transfer was running: {path}"
         }
+        "direct.note_source_gone_at_verify" => {
+            "Source file no longer exists; checked against its size before the transfer: {path}"
+        }
+        "direct.note_source_not_file_at_verify" => {
+            "Source path is no longer a regular file; checked against its size before the transfer: {path}"
+        }
+        "direct.rename_duplicate" => {
+            "Two items would get the same name ({detail}); pick another name for the renamed one"
+        }
+        "direct.transfer_channel_failed" => {
+            "Failed to run the transfer command on {host}: {detail}"
+        }
         "direct.verify_count_size_summary" => {
             "Verified file count ({files}) and total size ({size})"
         }
@@ -1581,6 +1593,19 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER,
                 &[("path", "a.bin")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_GONE_AT_VERIFY,
+                &[("path", "a.bin")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_NOT_FILE_AT_VERIFY,
+                &[("path", "a.bin")],
+            ),
+            (reason_keys::DIRECT_RENAME_DUPLICATE, &[("detail", "a.txt")]),
+            (
+                reason_keys::DIRECT_TRANSFER_CHANNEL_FAILED,
+                &[("host", "srv-a"), ("detail", "channel closed")],
             ),
             (
                 reason_keys::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
