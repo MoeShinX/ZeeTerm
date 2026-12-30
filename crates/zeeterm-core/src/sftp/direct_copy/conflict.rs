@@ -52,6 +52,10 @@ pub struct DirectTopConflict {
     pub target_mtime: Option<u32>,
     /// 目标目录下第一个未被占用的自动改名建议（相对名，例如 `report - 副本` 或 `report (2)`）。
     pub suggested_new_name: String,
+    /// H4.2：目录内文件有变化或新冒出冲突时列出的前几条文件相对路径（最多 4 条）。
+    pub changed_files: Vec<String>,
+    /// H4.2：该顶层目录下有变化或冲突的文件总数。
+    pub changed_total: usize,
 }
 
 /// 校验用户在冲突面板里填的新顶层名字（不能是空、`.`、`..`，不能含 `/` 或 `\0`）。

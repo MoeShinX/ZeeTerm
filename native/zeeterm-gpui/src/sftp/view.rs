@@ -2143,6 +2143,22 @@ impl SftpDemo {
                 }),
         );
 
+        let changed_files_line = (!conflict.changed_files.is_empty()).then(|| {
+            let joined = conflict.changed_files.join(", ");
+            let more = if conflict.changed_total > conflict.changed_files.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!(
+                "{}{joined}{more}{}{}{}",
+                t(DirectUiMsg::ConflictChangedFilesPrefix),
+                t(DirectUiMsg::ConflictChangedFilesTotalPrefix),
+                conflict.changed_total,
+                t(DirectUiMsg::ConflictChangedFilesTotalSuffix),
+            )
+        });
+
         Some(
             v_flex()
                 .mx_2()
@@ -2171,6 +2187,17 @@ impl SftpDemo {
                             format!("{}{}", t(SftpViewMsg::TargetPrefix), conflict.target_path),
                         )),
                 )
+                .when_some(changed_files_line, |card, detail| {
+                    card.child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .typo(Role::Caption, tokens)
+                            .text_color(tokens.caution)
+                            .truncate()
+                            .child(detail),
+                    )
+                })
                 .child(choice_row)
                 .into_any_element(),
         )

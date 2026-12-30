@@ -110,6 +110,14 @@ impl CompletionLedger {
         self.records.get(rel_path)
     }
 
+    pub fn remove(&mut self, rel_path: &str) -> Option<LedgerRecord> {
+        self.records.remove(rel_path)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.records.keys()
+    }
+
     /// 记录一个已确认完成落盘的文件（`source_before` 必须是传输开始前读到的源快照）。
     pub fn record_completed(
         &mut self,

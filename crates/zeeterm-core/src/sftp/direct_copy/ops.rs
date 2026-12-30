@@ -266,9 +266,55 @@ pub(crate) async fn exclusive_mkdir_top_dir(
     ))
 }
 
-/// 顶层新文件 / 改名文件的独占无覆盖落位（P3 第 4 条、H17 与 H13.5）：
+pub(crate) fn parse_stamp_spec(spec: &str) -> Option<FileStamp> {
+    let mut parts = spec.trim().split('|');
+    let size: u64 = parts.next()?.trim().parse().ok()?;
+    let (mtime_sec, mtime_nsec) = parse_sec_nsec(parts.next()?)?;
+    let (ctime_sec, ctime_nsec) = parse_sec_nsec(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(FileStamp {
+        size,
+        mtime_sec,
+        mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+    })
+}
+
+pub(crate) fn parse_sec_nsec(raw: &str) -> Option<(i64, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once('.') {
+        Some((sec_part, frac_part)) => {
+            let sec: i64 = sec_part.parse().ok()?;
+            if !frac_part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let mut nine = String::with_capacity(9);
+            for ch in frac_part.chars().take(9) {
+                nine.push(ch);
+            }
+            while nine.len() < 9 {
+                nine.push('0');
+            }
+            let nsec: u32 = nine.parse().ok()?;
+            Some((sec, nsec))
+        }
+        None => {
+            let sec: i64 = trimmed.parse().ok()?;
+            Some((sec, 0))
+        }
+    }
+}
+
+/// 顶层新文件 / 改名文件的独占无覆盖落位（P3 第 4 条、H5、H17 与 H13.5）：
 /// - 必须使用 `ln -T -- "$st" "$fn"`，将最后一个参数严格视为准确目标文件名：
 ///   即使别人抢先在同一路径建了**目录**或**指向目录的符号链接**，`ln -T` 也必定失败而绝不会把文件塞进该目录里；
+/// - 落位成功后立即读回落地文件的 `(size, mtime, ctime)` 快照，供会话当场写入 `CompletionLedger`（H5：落位成功一个就记一个）；
 /// - 若因目标已存在（文件、目录、链接）失败：删掉 `staged_path`、保留目标原样不动，返回 `DIRECT_EXCLUSIVE_TARGET_TAKEN`；
 /// - 若目标并不存在但 `ln -T` 失败（如目标文件系统不支持硬链接，H13.5）：**保留 `staged_path` 暂存文件给重试用**，
 ///   并返回 `DIRECT_LINK_UNSUPPORTED` 明确说明原因。
@@ -278,7 +324,7 @@ pub(crate) async fn exclusive_link_staged_file(
     staged_path: &str,
     final_path: &str,
     cancel: &AtomicBool,
-) -> Result<(), SessionStepError> {
+) -> Result<Option<FileStamp>, SessionStepError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(SessionStepError::Cancelled);
     }
@@ -296,6 +342,8 @@ pub(crate) async fn exclusive_link_staged_file(
             "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then printf 'RESULT=MISSING_STAGE\\n'; exit 0; fi\n",
             "if err_msg=$(ln -T -- \"$st\" \"$fn\" 2>&1); then\n",
             "  rm -f -- \"$st\" 2>/dev/null || true\n",
+            "  stamp=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
+            "  if [ -n \"$stamp\" ]; then printf 'STAMP=%s\\n' \"$stamp\"; fi\n",
             "  printf 'RESULT=LINKED\\n'\n",
             "else\n",
             "  if [ -e \"$fn\" ] || [ -L \"$fn\" ]; then\n",
@@ -335,7 +383,12 @@ pub(crate) async fn exclusive_link_staged_file(
         return Err(SessionStepError::Disconnected);
     }
     if cap.stdout.contains("RESULT=LINKED") {
-        return Ok(());
+        let parsed_stamp = cap
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("STAMP="))
+            .and_then(parse_stamp_spec);
+        return Ok(parsed_stamp);
     }
     if cap.stdout.contains("RESULT=TAKEN") {
         return Err(SessionStepError::Failed(

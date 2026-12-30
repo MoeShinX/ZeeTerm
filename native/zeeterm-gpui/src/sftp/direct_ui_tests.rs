@@ -771,6 +771,8 @@ impl DirectHost for UiFakeDirectHost {
                 if fs.contains_key(&fn_p) {
                     return Ok(ok_exec("RESULT=TAKEN\n"));
                 }
+                let stamp_line =
+                    format!("STAMP={}|{}|{}\n", node.bytes.len(), node.mtime, node.mtime);
                 let bytes = node.bytes.clone();
                 fs.insert(fn_p.clone(), node);
                 drop(fs);
@@ -781,7 +783,7 @@ impl DirectHost for UiFakeDirectHost {
                     }
                     let _ = std::fs::write(local_p, bytes);
                 }
-                return Ok(ok_exec("RESULT=LINKED\n"));
+                return Ok(ok_exec(format!("{stamp_line}RESULT=LINKED\n")));
             }
             if script.starts_with("# zt-op: remove-temp-dir\n") {
                 let d = remote_path::normalize(&unquote_var(script, "d=").unwrap());
@@ -1822,4 +1824,72 @@ fn review_h1b_ui_disconnect_while_probing_recovers(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
+}
+
+/// H4（界面）：合并已有目录时，中断期间目标目录里冒出别人放的文件，重连后在「需要处理」列出变化文件并让用户重新选择，选「合并，同名覆盖」后传完。
+#[::gpui::test]
+fn h4_ui_rechoosing_on_nested_dir_change_completes(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-h4ui-l"),
+        InProcServer::start("u80-h4ui-r"),
+    );
+    s_left.root.write("cfg/app.toml", b"new-app");
+    s_right.root.write("cfg/existing.toml", b"keep-me");
+
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_dir("/cfg");
+    h.host_left.put_file("/cfg/app.toml", b"new-app");
+    h.host_right.put_dir("/cfg");
+    h.host_right.put_file("/cfg/existing.toml", b"keep-me");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+
+    h.click_direct_to_right("cfg");
+    h.wait("初次同名目录面板", |r, _| {
+        r.front_direct_conflict().is_some()
+    });
+    let right = h.right.clone();
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.answer_direct_conflict(DirectUiConflictAction::DirMergeSkipExisting, window, cx);
+        });
+    });
+    h.wait("进入传输中", |r, _| {
+        review_state(r) == Some(DirectJobState::Transferring)
+    });
+
+    // 断线期间目标目录里被外部放进了同名 cfg/app.toml
+    h.host_right.put_file("/cfg/app.toml", b"foreign-app");
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    h.wait("进入状态未知", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    review_reconnect_right(&mut h);
+    h.wait(
+        "重连后弹出包含变化文件清单的目录重选面板",
+        |r, _| {
+            r.front_direct_conflict()
+                .is_some_and(|(_, c, _)| c.changed_files == vec!["cfg/app.toml".to_owned()])
+        },
+    );
+
+    // 用户在「需要处理」重新选「合并，同名文件覆盖」-> 顺利完成！
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.answer_direct_conflict(DirectUiConflictAction::DirMergeOverwrite, window, cx);
+        });
+    });
+    h.wait("重选后完成", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    assert_eq!(
+        h.host_right.read_file("/cfg/app.toml").as_deref(),
+        Some(&b"new-app"[..])
+    );
+    assert_eq!(
+        h.host_right.read_file("/cfg/existing.toml").as_deref(),
+        Some(&b"keep-me"[..])
+    );
 }
