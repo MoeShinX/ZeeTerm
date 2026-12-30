@@ -7,12 +7,16 @@
 //! - [`progress`]：P2 `--info=progress2` 流式进度解析与退出码分类；
 //! - [`journal`]：P2 本机异常退出残留临时目录记录与 7 天超期安全清理；
 //! - [`ledger`]：P2 `(size, mtime, ctime)` 完成记录与重连/重试四分支对账；
-//! - [`session`]：P2 流式执行、目标路径符号链接目录拦截、`ZT_TASK` 双端进程取消、粘性取消标记、断线重连与 `TargetLocks` 占用管理。
+//! - [`conflict`]：P3 顶层同名冲突（文件 3 选 / 目录 4 选）、类型冲突、防复制进自己与流式万级文件扫描解析；
+//! - [`ops`]：P3 流式目录扫描、独占顶层 `mkdir` 与 `ln` 无覆盖落位；
+//! - [`session`]：P2/P3 会话执行、符号链接目录拦截、`ZT_TASK` 双端进程取消、粘性取消标记、断线重连与收尾核对。
 
 pub mod address;
 pub mod command;
+pub mod conflict;
 pub mod journal;
 pub mod ledger;
+pub(crate) mod ops;
 pub mod probe;
 pub mod progress;
 pub mod session;
@@ -33,6 +37,12 @@ pub use command::{
     DEFAULT_RSYNC_IO_TIMEOUT_SECS, PlannedSourceItem, RsyncCommandParams, RsyncPassMode,
     RsyncPreserveOptions, build_rsync_command, encode_files_from_zero, filter_files_from_entries,
     temp_dir_for_task, validate_relative_entry, validate_task_tag,
+};
+pub use conflict::{
+    DirectDirConflictChoice, DirectFileConflictChoice, DirectScanProgress, DirectScanStage,
+    DirectTopConflict, DirectTopConflictDecision, NulScanStreamParser,
+    ensure_direct_not_into_self, suggest_free_top_name, type_conflict_reason,
+    validate_renamed_top_name, verified_count_and_size_summary,
 };
 pub use journal::{DirectCopyJournal, JournalRecord, STALE_TEMP_MAX_AGE_SECS};
 pub use ledger::{

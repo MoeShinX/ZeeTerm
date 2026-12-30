@@ -950,6 +950,11 @@ pub mod keys {
         DIRECT_NOTE_SKIPPED_SPECIAL = "direct.note_skipped_special";
         DIRECT_NOTE_SOURCE_UPDATED = "direct.note_source_updated";
         DIRECT_TEMP_DIR_LEFTOVER = "direct.temp_dir_leftover";
+        DIRECT_TYPE_CONFLICT = "direct.type_conflict";
+        DIRECT_EXCLUSIVE_TARGET_TAKEN = "direct.exclusive_target_taken";
+        DIRECT_VERIFY_MISMATCH = "direct.verify_mismatch";
+        DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER = "direct.note_source_changed_mid_transfer";
+        DIRECT_VERIFY_COUNT_SIZE_SUMMARY = "direct.verify_count_size_summary";
         // @generated-keys-end
     }
 }

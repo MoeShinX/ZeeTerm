@@ -1142,6 +1142,21 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.temp_dir_leftover" => {
             "Not connected to {host}; temporary directory remains at {path}"
         }
+        "direct.type_conflict" => {
+            "Type conflict: source {source} is a {src_kind_en}, while target {target} already exists as a {dst_kind_en}; target was left untouched"
+        }
+        "direct.exclusive_target_taken" => {
+            "Target {target} was created by another operation right before landing; transfer stopped so you can choose how to handle the conflict"
+        }
+        "direct.verify_mismatch" => {
+            "Post-transfer file count or total size verification failed: {detail}"
+        }
+        "direct.note_source_changed_mid_transfer" => {
+            "Source file changed while the transfer was running: {path}"
+        }
+        "direct.verify_count_size_summary" => {
+            "Verified file count ({files}) and total size ({bytes} bytes)"
+        }
         _ => return None,
     })
 }
@@ -1526,6 +1541,31 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_TEMP_DIR_LEFTOVER,
                 &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
+            ),
+            (
+                reason_keys::DIRECT_TYPE_CONFLICT,
+                &[
+                    ("source", "/srv/app"),
+                    ("target", "/data/app"),
+                    ("src_kind_en", "file"),
+                    ("dst_kind_en", "directory"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_EXCLUSIVE_TARGET_TAKEN,
+                &[("target", "/data/app_copy")],
+            ),
+            (
+                reason_keys::DIRECT_VERIFY_MISMATCH,
+                &[("detail", "a.bin size mismatch")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER,
+                &[("path", "a.bin")],
+            ),
+            (
+                reason_keys::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
+                &[("files", "10500"), ("bytes", "43008000")],
             ),
         ];
 
