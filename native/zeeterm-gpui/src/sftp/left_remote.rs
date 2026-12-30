@@ -540,10 +540,6 @@ impl SftpDemo {
                     )
                 });
                 self.attach_left_child(id, host_label, child, cx);
-                if !self.relay_notice_shown {
-                    self.relay_notice_shown = true;
-                    self.say(t(LeftRemoteMsg::RelayNotice));
-                }
             }
         }
     }
@@ -592,6 +588,7 @@ impl SftpDemo {
                     }
                 }
             }
+            this.show_relay_notice_once(cx);
             cx.notify();
         });
         let events = cx.subscribe(&child, |_this, _child, event: &SftpUiEvent, cx| {
@@ -608,7 +605,34 @@ impl SftpDemo {
             _observe: observe,
             _events: events,
         });
+        self.show_relay_notice_once(cx);
         cx.notify();
+    }
+
+    /// 左栏第一次连上另一台服务器时，说一句文件要经本机中转（每个视图只说一次）。
+    ///
+    /// 等左栏读出首个目录再说：连接过程里状态栏一直在变，说早了马上被「N 项」盖掉，连不上时又会
+    /// 盖掉错误。左右是同一台时在服务器上直接复制，不经过本机，不说。
+    fn show_relay_notice_once(&mut self, cx: &App) {
+        if self.relay_notice_shown {
+            return;
+        }
+        let Some(left) = &self.left_remote else {
+            return;
+        };
+        let child = left.view.read(cx);
+        if child.phase != Phase::Ready {
+            return;
+        }
+        let same_server = match (&child.channel, &self.channel) {
+            (Some(left), Some(right)) => left.server_key() == right.server_key(),
+            _ => left.host_id == self.host_id,
+        };
+        if same_server {
+            return;
+        }
+        self.relay_notice_shown = true;
+        self.say(t(LeftRemoteMsg::RelayNotice));
     }
 
     /// 关闭并移除左侧服务器视图（不改动 `self.local`）。
@@ -1094,6 +1118,11 @@ impl SftpDemo {
                 .into_any_element(),
         )
     }
+}
+
+#[cfg(test)]
+pub(super) fn relay_notice_text() -> &'static str {
+    t(LeftRemoteMsg::RelayNotice)
 }
 
 #[cfg(test)]
