@@ -18,6 +18,7 @@ use gpui_kit::*;
 use zeeterm_core::model::{Group, Host};
 
 use super::header;
+use super::menu::Side;
 use super::{NEXT_SFTP, Phase, SftpDemo, SftpUiEvent};
 use crate::app_theme::Tokens;
 use crate::i18n::{Msg, t};
@@ -507,6 +508,7 @@ impl SftpDemo {
         match target {
             LeftTarget::Local => {
                 // 原 `self.local` 状态一直在内存里，换回本地直接恢复原目录与选区。
+                self.focus_pane(Side::Local, window, cx);
                 cx.notify();
             }
             LeftTarget::Host { id, label } => {
@@ -539,7 +541,8 @@ impl SftpDemo {
                         fixture,
                     )
                 });
-                self.attach_left_child(id, host_label, child, cx);
+                self.attach_left_child(id, host_label, child.clone(), cx);
+                child.update(cx, |view, cx| view.focus_pane(Side::Remote, window, cx));
             }
         }
     }
@@ -633,6 +636,41 @@ impl SftpDemo {
         }
         self.relay_notice_shown = true;
         self.say(t(LeftRemoteMsg::RelayNotice));
+    }
+
+    /// 左右都是服务器时，键盘在哪一栏（列表或过滤框），哪一栏就是当前栏；键盘在别处时保持原样。
+    /// 两栏各是一个视图、各自的 `focused_side` 都是远端栏，只看它会两边都画成选中。
+    pub(super) fn sync_left_active(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(left) = self.left_remote_entity() else {
+            return;
+        };
+        let has_keyboard = |view: &SftpDemo, cx: &App| {
+            view.remote.focus.is_focused(window)
+                || view
+                    .remote
+                    .filter_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+        };
+        if has_keyboard(left.read(cx), cx) {
+            self.left_active = true;
+        } else if has_keyboard(self, cx) {
+            self.left_active = false;
+        }
+        let active = self.left_active;
+        left.update(cx, |view, _| view.left_active = active);
+    }
+
+    /// `side` 是不是当前栏（画选中边框和行光标）。
+    pub(super) fn is_active_pane(&self, side: Side) -> bool {
+        if self.is_left_child {
+            self.left_active
+        } else if self.has_left_remote() {
+            side == Side::Remote && !self.left_active
+        } else {
+            self.focused_side == side
+        }
     }
 
     /// 关闭并移除左侧服务器视图（不改动 `self.local`）。

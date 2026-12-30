@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ::gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use ::gpui::{App, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 use zeeterm_core::sftp::transfer::{ConflictAction, TransferState};
 
 use super::left_remote::relay_notice_text;
@@ -314,6 +314,61 @@ fn the_relay_notice_is_still_there_once_the_left_pane_is_connected(cx: &mut Test
     dual.wait("左栏刷新完", |right, left| {
         !left.remote.loading && right.status.starts_with("web-1 · ")
     });
+}
+
+/// 左右都是服务器时只有一栏是当前栏，跟着键盘走；键盘去了别处（队列、对话框）保持原样。
+#[::gpui::test]
+fn only_the_pane_with_the_keyboard_is_the_active_one(cx: &mut TestAppContext) {
+    let (web, db) = (
+        Server::start("dual-focus-web"),
+        Server::start("dual-focus-db"),
+    );
+    let mut dual = Dual::open(cx, web.dial(), db.dial());
+    let active = |dual: &mut Dual| {
+        dual.cx.run_until_parked();
+        dual.read(|right, left| {
+            (
+                left.is_active_pane(Side::Remote),
+                right.is_active_pane(Side::Remote),
+            )
+        })
+    };
+    let (right, left) = (dual.right.clone(), dual.left.clone());
+    dual.cx.update(|window, cx| {
+        left.update(cx, |view, cx| view.focus_pane(Side::Remote, window, cx));
+    });
+    assert_eq!(active(&mut dual), (true, false));
+    dual.cx.update(|window, cx| {
+        right.update(cx, |view, cx| view.focus_pane(Side::Remote, window, cx));
+    });
+    assert_eq!(active(&mut dual), (false, true));
+    dual.cx.update(|window, cx| {
+        let filter = left.read(cx).remote.filter_input.clone();
+        let handle = filter.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    assert_eq!(
+        active(&mut dual),
+        (true, false),
+        "在左栏过滤框里打字也算左栏"
+    );
+    dual.cx.update(|window, cx| window.blur(cx));
+    assert_eq!(active(&mut dual), (true, false), "键盘去了别处不改当前栏");
+
+    // 换回本地：键盘交给本地栏，按原来的规则画。
+    dual.cx.update(|window, cx| {
+        right.update(cx, |view, cx| {
+            view.request_left_target(super::left_remote::LeftTarget::Local, window, cx);
+        });
+    });
+    let sides = dual.cx.update(|_, cx| {
+        let view = right.read(cx);
+        (
+            view.is_active_pane(Side::Local),
+            view.is_active_pane(Side::Remote),
+        )
+    });
+    assert_eq!(sides, (true, false));
 }
 
 #[::gpui::test]

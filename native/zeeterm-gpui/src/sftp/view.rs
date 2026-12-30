@@ -81,6 +81,7 @@ enum SftpViewMsg {
     Collapse,
     Expand,
     QueueEmpty,
+    QueueEmptyDual,
     ClearFinished,
     Pause,
     ResumeTransfer,
@@ -150,6 +151,9 @@ impl Msg for SftpViewMsg {
             Self::Expand => "展开",
             Self::QueueEmpty => {
                 "还没有传输任务。右键选“上传到远端 / 下载到本地”，或者把文件拖进来。"
+            }
+            Self::QueueEmptyDual => {
+                "还没有传输任务。右键选“传到左侧 / 传到右侧”，或者把文件拖到另一栏。"
             }
             Self::ClearFinished => "清除历史",
             Self::Pause => "暂停",
@@ -222,6 +226,9 @@ impl Msg for SftpViewMsg {
             Self::Expand => "Expand",
             Self::QueueEmpty => {
                 "No transfers yet. Right-click and choose \"Upload to Remote / Download to Local\", or drag files in."
+            }
+            Self::QueueEmptyDual => {
+                "No transfers yet. Right-click and choose \"Transfer to Left / Transfer to Right\", or drag files to the other pane."
             }
             Self::ClearFinished => "Clear History",
             Self::Pause => "Pause",
@@ -590,6 +597,7 @@ impl Render for SftpDemo {
             .child(div().flex_1())
             .child(self.local_toggle(&tokens, cx));
 
+        self.sync_left_active(window, cx);
         let show_pane_headers = !self.local_hidden && self.can_switch_left();
         let right_header = show_pane_headers.then(|| self.render_right_pane_header(&tokens));
         let remote_pane = self.render_pane(Side::Remote, right_header, &tokens, cx);
@@ -841,7 +849,7 @@ impl SftpDemo {
     ) -> AnyElement {
         let entity = cx.entity();
         let dock = self.dock;
-        let focused = self.focused_side == side;
+        let focused = self.is_active_pane(side);
         let is_remote = side == Side::Remote;
         let has_pane_header = pane_header.is_some();
         let offset = crate::datetime::local_utc_offset();
@@ -1441,7 +1449,7 @@ impl SftpDemo {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let pane = self.pane(side);
-        let focused_pane = self.focused_side == side;
+        let focused_pane = self.is_active_pane(side);
         let id_name = if self.is_left_child {
             "sftp-row-left-remote"
         } else {
@@ -2177,7 +2185,11 @@ impl SftpDemo {
                         .py_3()
                         .typo(Role::Body, tokens)
                         .text_color(tokens.text_muted)
-                        .child(t(SftpViewMsg::QueueEmpty))
+                        .child(t(if left_entity.is_some() {
+                            SftpViewMsg::QueueEmptyDual
+                        } else {
+                            SftpViewMsg::QueueEmpty
+                        }))
                         .into_any_element()
                 } else {
                     v_flex()
