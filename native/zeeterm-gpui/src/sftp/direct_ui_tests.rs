@@ -2326,3 +2326,52 @@ fn h13_7_unavailable_lines_come_from_real_probe_classifier() {
     assert!(!push_lines[0].contains("10.20.1.12 (22)"));
     assert!(pull_lines[0].starts_with("10.20.1.11:22: "));
 }
+
+// ---- U80 二审复现 ----
+
+/// J5（界面）：还在排队时目标断线又重连，轮到它时要能传，不能停在「状态未知」。
+#[::gpui::test]
+fn review2_j5_ui_queued_job_survives_a_reconnect_while_waiting(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-rj5-l"),
+        InProcServer::start("u80-rj5-r"),
+    );
+    s_left.root.write("rj5.bin", b"part1");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/rj5.bin", b"part1");
+    // 两个名额被别的服务器的任务占着
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            super::direct_ui::direct_semaphore()
+                .clone()
+                .try_acquire_owned()
+                .expect("名额")
+        })
+        .collect();
+    h.click_direct_to_right("rj5.bin");
+    h.wait("排队中", |r, _| {
+        review_state(r) == Some(DirectJobState::Queued)
+    });
+    // 旧连接断开（以后一直是断开的），换一条新连接
+    let old = Arc::clone(&h.host_right);
+    old.closed.store(true, Ordering::SeqCst);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.handle_direct_disconnect(cx)));
+    let fresh = UiFakeDirectHost::new(
+        &old.key,
+        "boot-db-1",
+        "10.20.1.12",
+        Some(s_right.root.path().to_path_buf()),
+    );
+    UiFakeDirectHost::link(&h.host_left, &fresh);
+    h.host_right = fresh;
+    review_reconnect_right(&mut h);
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && h.read(|r, _| review_state(r)) != Some(DirectJobState::Done)
+    {
+        h.wait("推进事件", |_, _| true);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
+}

@@ -6166,6 +6166,106 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn review_extra_created_directory_does_not_own_future_files() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/folder/later", b"new", 0o644, 10, 10);
+        let mut s = review_session("rev_created", &["folder"], RsyncPreserveOptions::default());
+        assert_eq!(
+            run_then_drop(&mut s, &a, &b, &[], true, false).await,
+            DirectJobState::StatusUnknown
+        );
+        assert!(b.node("/data/dst/folder").is_some());
+        assert!(b.node("/data/dst/folder/later").is_none());
+        assert!(!s
+            .attempt_touched_dst_files
+            .lock()
+            .unwrap()
+            .contains("folder/later"));
+        b.put_file("/data/dst/folder/later", b"external", 0o644, 50, 50);
+        let status = review_reconnect(&mut s, &a, &b).await;
+        let intact = b.node("/data/dst/folder/later").unwrap().bytes == b"external";
+        eprintln!("K1 state={status:?}, external_intact={intact}");
+        assert!(intact && matches!(status, DirectJobState::NeedsAttention(_)));
+    }
+
+    #[tokio::test]
+    async fn review_extra_first_prompt_must_bind_to_displayed_target() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/item", b"new", 0o644, 10, 10);
+        b.put_file("/data/dst/item", b"old", 0o644, 5, 5);
+        let mut s = review_session("rev_first", &["item"], RsyncPreserveOptions::default());
+        let cache = DirectRouteCache::new();
+        let (ea, eb) = (
+            ep("source", "source.invalid"),
+            ep("target", "target.invalid"),
+        );
+        let _ = s.run(&cache, &*a, &ea, &*b, &eb, &|_| {}).await;
+        assert_eq!(s.pending_top_conflicts()[0].target_size, Some(3));
+        b.put_file("/data/dst/item", b"external", 0o644, 50, 50);
+        s.set_top_decision(
+            "item",
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Overwrite),
+        );
+        let status = s.run(&cache, &*a, &ea, &*b, &eb, &|_| {}).await;
+        let intact = b.node("/data/dst/item").unwrap().bytes == b"external";
+        eprintln!("K2 state={status:?}, external_intact={intact}");
+        assert!(intact && matches!(status, DirectJobState::NeedsAttention(_)));
+    }
+
+    #[tokio::test]
+    async fn review_extra_source_deleted_during_verification_requires_notice() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/item", b"new", 0o644, 10, 10);
+        let mut s = review_session("rev_ver", &["item"], RsyncPreserveOptions::default());
+        let cache = DirectRouteCache::new();
+        let (ea, eb) = (
+            ep("source", "source.invalid"),
+            ep("target", "target.invalid"),
+        );
+        let cb = |snap: DirectJobSnapshot| {
+            if snap.state == DirectJobState::Verifying {
+                a.fs.lock().unwrap().remove("/srv/src/item");
+            }
+        };
+        let status = s
+            .run_with_callbacks(&cache, &*a, &ea, &*b, &eb, None, Some(&cb), &|_| {})
+            .await;
+        assert!(a.node("/srv/src/item").is_none());
+        let notes = s.snapshot().notes.len();
+        eprintln!("K3 state={status:?}, notes={notes}");
+        assert!(status != DirectJobState::Done || notes > 0);
+    }
+
+    #[tokio::test]
+    async fn review_extra_two_top_dirs_same_rename_must_not_merge() {
+        let (a, b) = review_pair();
+        for (name, body) in [("one", b"111"), ("two", b"222")] {
+            a.put_file(&format!("/srv/src/{name}/shared"), body, 0o644, 10, 10);
+            b.put_dir(&format!("/data/dst/{name}"), 0o755, "existing", 5);
+        }
+        let mut s = review_session("rev_dup", &["one", "two"], RsyncPreserveOptions::default());
+        for name in ["one", "two"] {
+            s.set_top_decision(
+                name,
+                DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename("same".into())),
+            );
+        }
+        let cache = DirectRouteCache::new();
+        let (ea, eb) = (
+            ep("source", "source.invalid"),
+            ep("target", "target.invalid"),
+        );
+        let status = s.run(&cache, &*a, &ea, &*b, &eb, &|_| {}).await;
+        let writes = a.rsync_invocations.lock().unwrap().len();
+        eprintln!(
+            "K4 state={status:?}, writes={writes}, verified_files={}",
+            s.snapshot().done_files
+        );
+        assert!(status != DirectJobState::Done && writes == 0);
+    }
+
     // ---- U80 审核复现与回归 ----
 
     fn review_pair() -> (Arc<FakeExecHost>, Arc<FakeExecHost>) {
@@ -7616,5 +7716,173 @@ mod tests {
             assert!(clean_ok.is_none());
             assert!(b.node(&tmp_path).is_none());
         }
+    }
+
+    // ---- U80 二审复现 ----
+
+    /// J1：合并进已有目录，传到一半点取消（文件已经报过名、还没落盘）。之后用户自己在目标放了同名文件，
+    /// 再点重试必须先问，不能直接盖掉。
+    #[tokio::test]
+    async fn review2_j1_file_placed_after_cancel_is_never_overwritten_silently() {
+        for pre_existing in [false, true] {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/big.iso", b"from-source", 0o644, 10, 10);
+            b.put_dir("/data/dst/dir", 0o755, "ops:ops", 5);
+            if pre_existing {
+                b.put_file("/data/dst/dir/big.iso", b"old", 0o644, 5, 5);
+            }
+            let mut s = review_session("zt_j1", &["dir"], RsyncPreserveOptions::default());
+            s.set_top_decision(
+                "dir",
+                DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+            );
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::HangWithLiveProcesses;
+            let chan = s.channel_cancel_handle();
+            // rsync 的 --out-format 在开始传这个文件时就会报名，不代表已经落盘
+            let touched = Arc::clone(&s.attempt_touched_dst_files);
+            let a2 = Arc::clone(&a);
+            let interrupt = async move {
+                while a2.rsync_invocations.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                touched.lock().unwrap().insert("dir/big.iso".to_owned());
+                chan.store(true, Ordering::SeqCst);
+            };
+            let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+            let cache = DirectRouteCache::new();
+            let (_, ()) = tokio::join!(
+                s.run(&cache, a.as_ref(), &ea, b.as_ref(), &eb, &|_| {}),
+                interrupt
+            );
+            assert_eq!(
+                s.cancel(a.as_ref(), b.as_ref()).await,
+                DirectJobState::Cancelled
+            );
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+
+            // 取消之后，用户自己放了一份
+            b.put_file("/data/dst/dir/big.iso", b"users-own-file", 0o644, 900, 900);
+            let st = review_retry(&mut s, &a, &b).await;
+            assert_eq!(
+                b.node("/data/dst/dir/big.iso").unwrap().bytes,
+                b"users-own-file",
+                "取消之后用户自己放的文件被直接覆盖（原来就有={pre_existing}），状态 {st:?}"
+            );
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        }
+    }
+
+    /// J2：「合并，同名跳过」时，扫描之后、rsync 之前别人放进来同大小的文件，rsync 会跳过它，
+    /// 收尾核对不能把它算成自己传好的。
+    #[tokio::test]
+    async fn review2_j2_verify_never_claims_a_file_rsync_did_not_send() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/f.txt", b"MINE", 0o644, 10, 10);
+        b.put_dir("/data/dst/dir", 0o755, "ops:ops", 5);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::NoOpExitZero;
+        let mut s = review_session("zt_j2", &["dir"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "dir",
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeSkipExisting),
+        );
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let cache = DirectRouteCache::new();
+        let b2 = Arc::clone(&b);
+        let placed = AtomicBool::new(false);
+        let on_state = move |snap: DirectJobSnapshot| {
+            if snap.state == DirectJobState::Transferring && !placed.swap(true, Ordering::SeqCst) {
+                b2.put_file("/data/dst/dir/f.txt", b"THEM", 0o644, 700, 700);
+            }
+        };
+        let st = s
+            .run_with_callbacks(
+                &cache,
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                None,
+                Some(&on_state),
+                &|_| {},
+            )
+            .await;
+        assert_eq!(b.node("/data/dst/dir/f.txt").unwrap().bytes, b"THEM");
+        assert_ne!(st, DirectJobState::Done, "别人的文件被算成自己传好的");
+    }
+
+    /// J3：落位被抢占、同时又确认不了旧进程停没停时，答完同名询问也不能直接开新的 rsync。
+    #[tokio::test]
+    async fn review2_j3_answering_conflict_never_starts_rsync_while_unconfirmed() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/f.txt", b"mine", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::RaceCreateTargetBeforeLink {
+            abs_target_file: "/data/dst/f.txt".to_owned(),
+            raced_bytes: b"other".to_vec(),
+        };
+        b.refuse_stop_task.store(true, Ordering::SeqCst);
+        let mut s = review_session("zt_j3", &["f.txt"], RsyncPreserveOptions::default());
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let cache = DirectRouteCache::new();
+        let st = s
+            .run(&cache, a.as_ref(), &ea, b.as_ref(), &eb, &|_| {})
+            .await;
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        assert!(s.process_stop_unconfirmed());
+        assert_eq!(s.pending_top_conflicts().len(), 1);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        let before = a.rsync_invocations.lock().unwrap().len();
+        // 界面答完同名询问后走的就是这条路
+        s.set_top_decision(
+            "f.txt",
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Overwrite),
+        );
+        let st = s
+            .run(&cache, a.as_ref(), &ea, b.as_ref(), &eb, &|_| {})
+            .await;
+        assert_eq!(
+            a.rsync_invocations.lock().unwrap().len(),
+            before,
+            "旧进程还没确认停掉就开了新的 rsync，状态 {st:?}"
+        );
+    }
+
+    /// J4：选了改名，重试时原来的同名文件已经不在了，仍然要传到改名后的位置。
+    #[tokio::test]
+    async fn review2_j4_rename_choice_survives_when_original_disappears() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/a.txt", b"src1", 0o644, 10, 10);
+        b.put_file("/data/dst/a.txt", b"KEEP", 0o644, 5, 5);
+        let mut s = review_session("zt_j4", &["a.txt"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "a.txt",
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(
+                "a-copy.txt".to_owned(),
+            )),
+        );
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+            exit_code: 23,
+            stderr: "boom".to_owned(),
+        };
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let st = s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await;
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        b.fs.lock().unwrap().remove("/data/dst/a.txt");
+        let st = review_retry(&mut s, &a, &b).await;
+        assert_eq!(st, DirectJobState::Done);
+        assert!(
+            b.node("/data/dst/a.txt").is_none(),
+            "选了改名，重试却用原名写了一份"
+        );
+        assert_eq!(b.node("/data/dst/a-copy.txt").unwrap().bytes, b"src1");
     }
 }
