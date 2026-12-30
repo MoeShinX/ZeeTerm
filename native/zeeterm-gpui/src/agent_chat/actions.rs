@@ -164,9 +164,9 @@ impl AgentChatDemo {
         }
     }
 
-    /// 渲染输入框顶部的已粘贴图片附件标签条（没有图片时返回 `None`）。
+    /// 渲染输入框顶部的已粘贴图片附件标签条（没有图片、也没有在读的时返回 `None`）。
     pub(super) fn render_pending_images(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.pending_images.is_empty() {
+        if self.pending_images.is_empty() && self.loading_image_slots == 0 {
             return None;
         }
         use crate::icons::Ico;
@@ -226,6 +226,16 @@ impl AgentChatDemo {
                 .px_2()
                 .pt_1p5()
                 .children(chips)
+                .when(self.loading_image_slots > 0, |bar| {
+                    bar.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .text_xs_ui()
+                            .text_color(tokens.text_muted)
+                            .child(t(ChatMsg::ImagesLoading)),
+                    )
+                })
                 .into_any_element(),
         )
     }
