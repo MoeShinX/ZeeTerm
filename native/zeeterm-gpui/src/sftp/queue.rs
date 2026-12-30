@@ -147,6 +147,9 @@ pub(super) enum QueueGroup {
 /// 这一行归到哪一组。
 pub(super) fn row_group(row: &RowFacts<'_>) -> QueueGroup {
     if let Some(d) = &row.direct {
+        if d.process_stop_unconfirmed {
+            return QueueGroup::Attention;
+        }
         return match &d.state {
             DirectJobState::NeedsAttention(_) => QueueGroup::Attention,
             DirectJobState::Probing

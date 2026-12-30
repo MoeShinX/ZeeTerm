@@ -866,15 +866,20 @@ pub(super) fn build_transfer_menu(
 /// 直传队列行的右键菜单（绝不出现暂停按钮；`StatusUnknown` 期间只允许「不再跟踪」，禁止重试、改中转和移除）。
 pub(super) fn build_direct_transfer_menu(meta: &super::direct_ui::DirectRowMeta) -> Vec<MenuNode> {
     use super::direct_ui::DirectUiMsg;
-    if meta.switching_to_relay {
+    if meta.switching_to_relay || meta.removing {
         return Vec::new();
     }
     let mut nodes = Vec::new();
     let mut add = |action, label: &str| nodes.push(item(action, label, None, None));
-    if meta.state.can_retry() && !meta.waiting_conflict {
-        add(MenuAction::TransferRetry, t(DirectUiMsg::MenuRetryDirect));
+    if meta.can_retry_or_recheck_row() && !meta.waiting_conflict {
+        let label = if meta.is_process_unconfirmed() {
+            t(DirectUiMsg::MenuRecheckProcess)
+        } else {
+            t(DirectUiMsg::MenuRetryDirect)
+        };
+        add(MenuAction::TransferRetry, label);
     }
-    if meta.state.can_switch_to_relay() && !meta.waiting_conflict {
+    if meta.can_switch_to_relay_row() && !meta.waiting_conflict {
         add(
             MenuAction::TransferSwitchToRelay,
             t(DirectUiMsg::MenuUseLocalRelay),
@@ -886,13 +891,13 @@ pub(super) fn build_direct_transfer_menu(meta: &super::direct_ui::DirectRowMeta)
             t(super::SftpMsg::MenuTransferCancel),
         );
     }
-    if meta.state.can_abandon_tracking() {
+    if meta.can_abandon_row() {
         add(
             MenuAction::TransferAbandonTracking,
             t(DirectUiMsg::MenuAbandonTracking),
         );
     }
-    if meta.state.can_remove() && !meta.waiting_conflict {
+    if meta.can_remove_row() && !meta.waiting_conflict {
         add(
             MenuAction::TransferRemove,
             t(super::SftpMsg::MenuTransferRemove),

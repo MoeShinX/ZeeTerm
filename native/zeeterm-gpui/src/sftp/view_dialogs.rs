@@ -1233,6 +1233,11 @@ impl SftpDemo {
         let entity = cx.entity();
         let (cancel, ok) = (entity.clone(), entity.clone());
         let pair_badge = format!("{} → {}", d.source_host, d.target_host);
+        let body_msg = if d.unconfirmed_while_connected {
+            t(DirectUiMsg::AbandonUnconfirmedBody)
+        } else {
+            t(DirectUiMsg::AbandonBody)
+        };
         v_flex()
             .gap_3()
             .child(dialog_header(
@@ -1241,7 +1246,7 @@ impl SftpDemo {
                 tokens,
             ))
             .child(name_list(vec![d.name.clone()], None, tokens))
-            .child(error_note(t(DirectUiMsg::AbandonBody), tokens.caution))
+            .child(error_note(body_msg, tokens.caution))
             .child(buttons(vec![
                 text_button(
                     "sftp-direct-abandon-cancel",

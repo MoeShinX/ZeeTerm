@@ -2125,6 +2125,7 @@ impl TransferRow {
             direct: self.direct.as_ref().map(|m| direct_ui::DirectRowFacts {
                 state: m.state.clone(),
                 needs_answer: m.is_needs_answer(),
+                process_stop_unconfirmed: m.is_process_unconfirmed(),
             }),
             direct_verified_summary: self
                 .direct

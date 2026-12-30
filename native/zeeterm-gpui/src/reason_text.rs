@@ -1169,6 +1169,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.nested_type_conflicts" => {
             "Type conflict on {count} path(s) ({paths}); target was left untouched"
         }
+        "direct.temp_cleanup_failed" => {
+            "Failed to automatically remove temporary directory {path} on {host}; please check it manually"
+        }
         _ => return None,
     })
 }
@@ -1598,6 +1601,10 @@ mod opencode_v2_tests {
                     ("count", "2"),
                     ("paths", "/data/dst/dir/a, /data/dst/dir/b"),
                 ],
+            ),
+            (
+                reason_keys::DIRECT_TEMP_CLEANUP_FAILED,
+                &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
             ),
         ];
 

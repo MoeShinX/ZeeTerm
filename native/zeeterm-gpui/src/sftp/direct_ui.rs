@@ -88,6 +88,7 @@ pub(super) enum DirectUiMsg {
     MenuReasonSourceDisconnected,
     MenuReasonRemoteOnly,
     MenuRetryDirect,
+    MenuRecheckProcess,
     MenuUseLocalRelay,
     MenuAbandonTracking,
     // ---- 队列徽标与状态 ----
@@ -133,6 +134,7 @@ pub(super) enum DirectUiMsg {
     // ---- 不再跟踪确认框 ----
     AbandonTitle,
     AbandonBody,
+    AbandonUnconfirmedBody,
     AbandonConfirmBtn,
     // ---- 顶层同名冲突面板（文件 3 选 / 目录 4 选） ----
     ConflictFileTitlePrefix,
@@ -173,6 +175,7 @@ impl Msg for DirectUiMsg {
             Self::MenuReasonSourceDisconnected => "源服务器未连接",
             Self::MenuReasonRemoteOnly => "只有两台远端服务器之间才能直传",
             Self::MenuRetryDirect => "重试直传",
+            Self::MenuRecheckProcess => "重新检查",
             Self::MenuUseLocalRelay => "改用本机中转",
             Self::MenuAbandonTracking => "不再跟踪",
             Self::BadgeDirect => "直传",
@@ -217,6 +220,9 @@ impl Msg for DirectUiMsg {
             Self::AbandonBody => {
                 "当前连接已断开，服务器上可能还在传。选择「不再跟踪」只会从队列移除这条记录并释放本机目标占用，不会停止远端进程。"
             }
+            Self::AbandonUnconfirmedBody => {
+                "仍无法确认远端服务器上的旧传输进程是否已退出，服务器上可能还在传。选择「不再跟踪」只会从队列移除这条记录并释放本机目标占用，不会停止远端进程。"
+            }
             Self::AbandonConfirmBtn => "不再跟踪",
             Self::ConflictFileTitlePrefix => "[直传] 同名文件：",
             Self::ConflictDirTitlePrefix => "[直传] 同名文件夹：",
@@ -257,6 +263,7 @@ impl Msg for DirectUiMsg {
                 "Direct transfer is only available between two remote servers"
             }
             Self::MenuRetryDirect => "Retry Direct Transfer",
+            Self::MenuRecheckProcess => "Recheck",
             Self::MenuUseLocalRelay => "Use Local Relay",
             Self::MenuAbandonTracking => "Stop Tracking",
             Self::BadgeDirect => "Direct",
@@ -302,6 +309,9 @@ impl Msg for DirectUiMsg {
             Self::AbandonTitle => "Stop tracking this direct transfer?",
             Self::AbandonBody => {
                 "The connection was lost and the transfer may still be running on the server. Choosing \"Stop Tracking\" only removes this entry from the queue and releases the local target lock without stopping remote processes."
+            }
+            Self::AbandonUnconfirmedBody => {
+                "Cannot confirm whether the old transfer process on the server has exited; it may still be running. Choosing \"Stop Tracking\" only removes this entry from the queue and releases the local target lock without stopping remote processes."
             }
             Self::AbandonConfirmBtn => "Stop Tracking",
             Self::ConflictFileTitlePrefix => "[Direct] File exists: ",
@@ -377,6 +387,11 @@ pub(super) struct DirectRowMeta {
     pub(super) is_resuming: bool,
     /// 正在停止远端并准备切换中转中（禁用按钮防连点）。
     pub(super) switching_to_relay: bool,
+    /// 正在停止远端进程并清理临时目录后移除记录中。
+    pub(super) removing: bool,
+    /// H6：独立标记「远端进程尚未确认停掉」（不靠失败原因来猜）。
+    pub(super) process_stop_unconfirmed: bool,
+    pub(super) temp_dir_prepared: bool,
     pub(super) direction_used: Option<DirectDirection>,
     pub(super) address_used: Option<String>,
     /// 已知总量时才有百分比；`None` 时界面不画假百分比（P2「总量还没算完时不显示百分比」）。
@@ -388,6 +403,39 @@ pub(super) struct DirectRowMeta {
 }
 
 impl DirectRowMeta {
+    pub(super) fn is_process_unconfirmed(&self) -> bool {
+        self.process_stop_unconfirmed
+            || matches!(
+                &self.state,
+                DirectJobState::NeedsAttention(r) if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+            )
+    }
+
+    pub(super) fn can_retry_or_recheck_row(&self) -> bool {
+        !self.switching_to_relay
+            && !self.removing
+            && (self.is_process_unconfirmed() || self.state.can_retry())
+    }
+
+    pub(super) fn can_remove_row(&self) -> bool {
+        !self.switching_to_relay
+            && !self.removing
+            && !self.is_process_unconfirmed()
+            && self.state.can_remove()
+    }
+
+    pub(super) fn can_switch_to_relay_row(&self) -> bool {
+        !self.switching_to_relay
+            && !self.removing
+            && !self.is_process_unconfirmed()
+            && self.state.can_switch_to_relay()
+    }
+
+    pub(super) fn can_abandon_row(&self) -> bool {
+        !self.switching_to_relay
+            && !self.removing
+            && (self.is_process_unconfirmed() || self.state.can_abandon_tracking())
+    }
     pub(super) fn direction_detail_line(
         &self,
         source_host: Option<&str>,
@@ -452,6 +500,8 @@ impl DirectRowMeta {
             DirectJobState::NeedsAttention(reason) => {
                 if self.waiting_conflict {
                     t(DirectUiMsg::StateWaitingConflict).to_owned()
+                } else if self.is_process_unconfirmed() {
+                    t(DirectUiMsg::StateProcessUnconfirmed).to_owned()
                 } else {
                     match reason.key() {
                         rk::DIRECT_VERIFY_MISMATCH => {
@@ -504,6 +554,7 @@ impl DirectRowMeta {
 pub(super) struct DirectRowFacts {
     pub(super) state: DirectJobState,
     pub(super) needs_answer: bool,
+    pub(super) process_stop_unconfirmed: bool,
 }
 
 /// 「无法在两台服务器之间直传」对话框数据（P4 第 4 条）。
@@ -526,6 +577,7 @@ pub(super) struct DirectAbandonDialog {
     pub(super) name: String,
     pub(super) source_host: String,
     pub(super) target_host: String,
+    pub(super) unconfirmed_while_connected: bool,
 }
 
 /// 后台直传任务发回界面线程的事件。
@@ -557,6 +609,14 @@ pub(super) enum DirectEvent {
         id: TransferId,
     },
     SwitchToRelayBlocked {
+        id: TransferId,
+        snapshot: DirectJobSnapshot,
+    },
+    RemoveCompleted {
+        id: TransferId,
+        warning: Option<Reason>,
+    },
+    RemoveBlocked {
         id: TransferId,
         snapshot: DirectJobSnapshot,
     },
@@ -1003,6 +1063,9 @@ impl SftpDemo {
             waiting_conflict: false,
             is_resuming: false,
             switching_to_relay: false,
+            removing: false,
+            process_stop_unconfirmed: false,
+            temp_dir_prepared: false,
             direction_used: None,
             address_used: None,
             percent: None,
@@ -1472,6 +1535,9 @@ impl SftpDemo {
                     && let Some(meta) = row.direct.as_mut()
                 {
                     meta.state = snapshot.state.clone();
+                    meta.removing = false;
+                    meta.process_stop_unconfirmed = snapshot.process_stop_unconfirmed;
+                    meta.temp_dir_prepared = snapshot.temp_dir_prepared;
                     meta.waiting_conflict = waiting_conflict;
                     meta.is_resuming = is_resuming;
                     meta.percent = snapshot.percent;
@@ -1633,17 +1699,56 @@ impl SftpDemo {
                 );
             }
             DirectEvent::SwitchToRelayBlocked { id, snapshot } => {
+                let mut warn_msg = t(DirectUiMsg::StatusBlockedWhileUnknown).to_owned();
                 if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
                     && let Some(meta) = row.direct.as_mut()
                 {
                     meta.switching_to_relay = false;
+                    meta.process_stop_unconfirmed = snapshot.process_stop_unconfirmed;
+                    meta.temp_dir_prepared = snapshot.temp_dir_prepared;
                     meta.state = snapshot.state.clone();
-                    if snapshot.state == DirectJobState::StatusUnknown {
-                        row.state = TransferState::WaitingReconnect;
+                    match &snapshot.state {
+                        DirectJobState::StatusUnknown => {
+                            row.state = TransferState::WaitingReconnect;
+                        }
+                        DirectJobState::NeedsAttention(reason) => {
+                            let msg = reason_text(reason);
+                            row.state = TransferState::Failed(msg.clone());
+                            warn_msg = msg;
+                        }
+                        _ => {}
                     }
                 }
                 self.sync_install_state();
-                self.warn(t(DirectUiMsg::StatusBlockedWhileUnknown));
+                self.warn(warn_msg);
+            }
+            DirectEvent::RemoveCompleted { id, warning } => {
+                self.transfers.retain(|r| r.id != id);
+                self.queue_expanded_history.remove(&id);
+                self.direct_jobs.remove(&id);
+                self.sync_install_state();
+                match warning {
+                    Some(w) => self.warn(reason_text(&w)),
+                    None => self.say(t(SftpMsg::TransferRemoved)),
+                }
+            }
+            DirectEvent::RemoveBlocked { id, snapshot } => {
+                let mut warn_msg = t(DirectUiMsg::StatusBlockedWhileUnknown).to_owned();
+                if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
+                    && let Some(meta) = row.direct.as_mut()
+                {
+                    meta.removing = false;
+                    meta.process_stop_unconfirmed = snapshot.process_stop_unconfirmed;
+                    meta.temp_dir_prepared = snapshot.temp_dir_prepared;
+                    meta.state = snapshot.state.clone();
+                    if let DirectJobState::NeedsAttention(reason) = &snapshot.state {
+                        let msg = reason_text(reason);
+                        row.state = TransferState::Failed(msg.clone());
+                        warn_msg = msg;
+                    }
+                }
+                self.sync_install_state();
+                self.warn(warn_msg);
             }
         }
         cx.notify();
@@ -1745,7 +1850,7 @@ impl SftpDemo {
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.direct.as_ref())
-            .is_some_and(|m| m.state.can_retry() && !m.switching_to_relay);
+            .is_some_and(|m| m.can_retry_or_recheck_row());
         if !can_retry {
             self.warn(t(DirectUiMsg::StatusBlockedWhileUnknown));
             cx.notify();
@@ -1780,7 +1885,13 @@ impl SftpDemo {
         ctrl.pending_conflicts.clear();
         ctrl.run_gen += 1;
         let run_gen = ctrl.run_gen;
-        let has_attempted = ctrl.has_attempted_transfer;
+        let has_attempted = ctrl.has_attempted_transfer
+            || self
+                .transfers
+                .iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.direct.as_ref())
+                .is_some_and(|m| m.remote_started || m.is_process_unconfirmed());
 
         if let Some(row) = super::transfer::find_row(&mut self.transfers, id)
             && let Some(meta) = row.direct.as_mut()
@@ -1820,7 +1931,7 @@ impl SftpDemo {
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.direct.as_ref())
-            .is_some_and(|m| m.state.can_switch_to_relay() && !m.switching_to_relay);
+            .is_some_and(|m| m.can_switch_to_relay_row());
         if !allowed {
             self.warn(t(DirectUiMsg::StatusBlockedWhileUnknown));
             cx.notify();
@@ -1845,13 +1956,13 @@ impl SftpDemo {
             return;
         };
 
-        let remote_started = self
+        let needs_remote_cleanup = self
             .transfers
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.direct.as_ref())
-            .is_some_and(|m| m.remote_started);
-        if !remote_started && !ctrl.has_attempted_transfer {
+            .is_some_and(|m| m.remote_started || m.temp_dir_prepared);
+        if !needs_remote_cleanup && !ctrl.has_attempted_transfer {
             let Some(ctrl) = self.direct_jobs.remove(&id) else {
                 return;
             };
@@ -1883,7 +1994,7 @@ impl SftpDemo {
         ctrl.cancel_notify.notify_waiters();
         ctrl.run_gen += 1;
         let session_arc = Arc::clone(&ctrl.session);
-        let task_tag = ctrl.task_tag.clone();
+        let source_label = ctrl.source_host_label.clone();
         let target_label = self.host_label.clone();
         let sender = self.sender.clone();
         self.say(t(DirectUiMsg::StatusStoppingBeforeRelay));
@@ -1891,31 +2002,11 @@ impl SftpDemo {
         if let Ok(rt) = runtime() {
             rt.spawn(async move {
                 let mut s = session_arc.lock().await;
-                let grace = if cfg!(test) {
-                    Duration::from_millis(40)
-                } else {
-                    Duration::from_secs(5)
-                };
-                let s1 =
-                    stop_task_processes_on_host(source_ep.host.as_ref(), &task_tag, None, grace)
-                        .await;
-                let s2 =
-                    stop_task_processes_on_host(target_ep.host.as_ref(), &task_tag, None, grace)
-                        .await;
-                if s1 != ProcessStopStatus::ConfirmedStopped
-                    || s2 != ProcessStopStatus::ConfirmedStopped
-                {
-                    s.mark_disconnected();
-                    let _ = sender.send(SftpEvent::Direct(DirectEvent::SwitchToRelayBlocked {
-                        id,
-                        snapshot: s.snapshot(),
-                    }));
-                    return;
-                }
                 match s
                     .cleanup_before_remove_or_relay(
-                        source_ep.host.as_ref(),
-                        target_ep.host.as_ref(),
+                        Some(source_ep.host.as_ref()),
+                        &source_label,
+                        Some(target_ep.host.as_ref()),
                         &target_label,
                     )
                     .await
@@ -1984,7 +2075,7 @@ impl SftpDemo {
         let Some(meta) = &row.direct else {
             return;
         };
-        if !meta.state.can_abandon_tracking() {
+        if !meta.can_abandon_row() {
             return;
         }
         self.dialog = Some(Dialog::DirectAbandon(DirectAbandonDialog {
@@ -1995,6 +2086,7 @@ impl SftpDemo {
                 .target_host
                 .clone()
                 .unwrap_or_else(|| self.host_label.clone()),
+            unconfirmed_while_connected: meta.is_process_unconfirmed(),
         }));
         window.focus(&self.dialog_focus, cx);
         cx.notify();
@@ -2034,8 +2126,9 @@ impl SftpDemo {
         cx.notify();
     }
 
-    /// 移除一条已处于终态或 `NeedsAttention` 的直传记录（`StatusUnknown` 严禁直接移除！）。
-    /// 若失败任务留有远端临时目录：已连接则在后台清理，未连接则在状态栏告知残留在哪个目录（P2「续传和临时文件」）。
+    /// 移除一条已处于终态或 `NeedsAttention` 的直传记录（`StatusUnknown` 与 `process_stop_unconfirmed` 严禁直接移除！）。
+    /// H6.3：对失败任务必须**先**在后台停掉进程、清理临时目录，全部确认成功后才删行、释放本机 `TargetLocks`；
+    /// 若停不掉远端进程，保留该行与本机目标锁，并将标记转为 `process_stop_unconfirmed`！
     pub(super) fn remove_direct_transfer(
         &mut self,
         id: TransferId,
@@ -2052,7 +2145,7 @@ impl SftpDemo {
         let Some(meta) = self.transfers[pos].direct.clone() else {
             return false;
         };
-        if !meta.state.can_remove() || meta.switching_to_relay {
+        if !meta.can_remove_row() {
             self.warn(t(DirectUiMsg::StatusBlockedWhileUnknown));
             cx.notify();
             return false;
@@ -2062,65 +2155,82 @@ impl SftpDemo {
             .target_host
             .clone()
             .unwrap_or_else(|| self.host_label.clone());
-        let needs_temp_cleanup =
-            meta.remote_started && matches!(meta.state, DirectJobState::NeedsAttention(_));
+        let source_host_label = self.transfers[pos].source_host.clone().unwrap_or_default();
 
-        self.transfers.remove(pos);
-        self.queue_expanded_history.remove(&id);
-        let removed_ctrl = self.direct_jobs.remove(&id);
-        self.sync_install_state();
+        let is_clean_terminal = matches!(
+            meta.state,
+            DirectJobState::Done | DirectJobState::Cancelled | DirectJobState::Skipped
+        ) && !meta.remote_started
+            && !meta.temp_dir_prepared;
 
-        if needs_temp_cleanup {
-            let src_ep_opt = removed_ctrl.as_ref().and_then(|ctrl| {
-                ctrl.source_slot
-                    .upgrade()
-                    .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            });
-            match (
-                removed_ctrl,
-                src_ep_opt,
-                self.current_direct_endpoint(),
-                runtime(),
-            ) {
-                (Some(ctrl), Some(src_ep), Some(target_ep), Ok(rt)) => {
-                    let lbl = target_host_label.clone();
-                    let tag = ctrl.task_tag.clone();
-                    rt.spawn(async move {
-                        let mut s = ctrl.session.lock().await;
-                        let grace = if cfg!(test) {
-                            Duration::from_millis(40)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        let _ =
-                            stop_task_processes_on_host(src_ep.host.as_ref(), &tag, None, grace)
-                                .await;
-                        let _ =
-                            stop_task_processes_on_host(target_ep.host.as_ref(), &tag, None, grace)
-                                .await;
-                        let _ = s
-                            .cleanup_before_remove_or_relay(
-                                src_ep.host.as_ref(),
-                                target_ep.host.as_ref(),
-                                &lbl,
-                            )
-                            .await;
-                    });
-                    self.say(t(SftpMsg::TransferRemoved));
+        if is_clean_terminal || !self.direct_jobs.contains_key(&id) {
+            self.transfers.remove(pos);
+            self.queue_expanded_history.remove(&id);
+            self.direct_jobs.remove(&id);
+            self.sync_install_state();
+            self.say(t(SftpMsg::TransferRemoved));
+            cx.notify();
+            return true;
+        }
+
+        let Some(ctrl) = self.direct_jobs.get_mut(&id) else {
+            return false;
+        };
+        let Ok(rt) = runtime() else {
+            self.warn(t(SftpMsg::OpsNoRuntime));
+            cx.notify();
+            return false;
+        };
+
+        if let Some(meta_mut) = self.transfers[pos].direct.as_mut() {
+            meta_mut.removing = true;
+        }
+        ctrl.cancel_flag.store(true, Ordering::SeqCst);
+        ctrl.session_channel_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store(true, Ordering::SeqCst);
+        ctrl.cancel_notify.notify_waiters();
+        ctrl.run_gen += 1;
+
+        let session_arc = Arc::clone(&ctrl.session);
+        let src_ep_opt = ctrl
+            .source_slot
+            .upgrade()
+            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let src_lbl = if source_host_label.is_empty() {
+            ctrl.source_host_label.clone()
+        } else {
+            source_host_label
+        };
+        let dst_ep_opt = self.current_direct_endpoint();
+        let sender = self.sender.clone();
+
+        rt.spawn(async move {
+            let mut s = session_arc.lock().await;
+            match s
+                .cleanup_before_remove_or_relay(
+                    src_ep_opt.as_ref().map(|e| e.host.as_ref()),
+                    &src_lbl,
+                    dst_ep_opt.as_ref().map(|e| e.host.as_ref()),
+                    &target_host_label,
+                )
+                .await
+            {
+                Ok(warning) => {
+                    let _ = sender.send(SftpEvent::Direct(DirectEvent::RemoveCompleted {
+                        id,
+                        warning,
+                    }));
                 }
-                (ctrl_opt, _, _, _) => {
-                    drop(ctrl_opt);
-                    self.warn(format!(
-                        "{}{target_host_label}{}{}",
-                        t(DirectUiMsg::StatusResidualTempPrefix),
-                        t(DirectUiMsg::StatusResidualTempMiddle),
-                        meta.temp_dir
-                    ));
+                Err(_) => {
+                    let _ = sender.send(SftpEvent::Direct(DirectEvent::RemoveBlocked {
+                        id,
+                        snapshot: s.snapshot(),
+                    }));
                 }
             }
-        } else {
-            self.say(t(SftpMsg::TransferRemoved));
-        }
+        });
         cx.notify();
         true
     }

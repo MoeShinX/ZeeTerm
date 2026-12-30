@@ -959,6 +959,7 @@ pub mod keys {
         DIRECT_NO_LN_T = "direct.no_ln_t";
         DIRECT_LINK_UNSUPPORTED = "direct.link_unsupported";
         DIRECT_NESTED_TYPE_CONFLICTS = "direct.nested_type_conflicts";
+        DIRECT_TEMP_CLEANUP_FAILED = "direct.temp_cleanup_failed";
         // @generated-keys-end
     }
 }

@@ -82,17 +82,21 @@ impl DirectJobState {
         )
     }
 
-    /// 是否允许点「改用本机中转」。`StatusUnknown` 严禁改中转（服务器上可能还在写同一个目标）。
+    /// 是否允许点「改用本机中转」。`StatusUnknown` 与进程未确认停掉期间严禁改中转（服务器上可能还在写同一个目标）。
     pub fn can_switch_to_relay(&self) -> bool {
-        matches!(self, Self::NeedsAttention(_))
+        match self {
+            Self::NeedsAttention(r) => r.key() != rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+            _ => false,
+        }
     }
 
-    /// 是否允许从队列单条移除。`StatusUnknown` 期间严禁直接移除（须走「不再跟踪」二次确认）。
+    /// 是否允许从队列单条移除。`StatusUnknown` 与进程未确认停掉期间严禁直接移除（须走「不再跟踪」二次确认）。
     pub fn can_remove(&self) -> bool {
-        matches!(
-            self,
-            Self::Done | Self::Cancelled | Self::Skipped | Self::NeedsAttention(_)
-        )
+        match self {
+            Self::Done | Self::Cancelled | Self::Skipped => true,
+            Self::NeedsAttention(r) => r.key() != rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+            _ => false,
+        }
     }
 
     /// 是否属于 U78「历史」组（「清除历史」只清这一组，绝不清 `StatusUnknown` 与 `NeedsAttention`）。
@@ -100,9 +104,13 @@ impl DirectJobState {
         matches!(self, Self::Done | Self::Cancelled | Self::Skipped)
     }
 
-    /// 是否提供「不再跟踪」（仅在 `StatusUnknown` 时显示，点后弹「服务器上可能还在传」确认框）。
+    /// 是否提供「不再跟踪」（`StatusUnknown` 或进程未确认停掉时显示，点后弹「服务器上可能还在传」确认框）。
     pub fn can_abandon_tracking(&self) -> bool {
-        matches!(self, Self::StatusUnknown)
+        match self {
+            Self::StatusUnknown => true,
+            Self::NeedsAttention(r) => r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+            _ => false,
+        }
     }
 
     /// 是否计入应用退出前的未完成活跃任务。
@@ -140,6 +148,8 @@ pub struct DirectJobSnapshot {
     pub task_tag: String,
     pub state: DirectJobState,
     pub cancel_requested: bool,
+    pub process_stop_unconfirmed: bool,
+    pub temp_dir_prepared: bool,
     pub locks_held: bool,
     pub route: Option<DirectRoute>,
     pub runner_pid: Option<u32>,
@@ -182,18 +192,13 @@ pub async fn stop_task_processes_on_host(
 
     let grace_ms = u64::try_from(term_grace.as_millis())
         .unwrap_or(5_000)
-        .max(50);
-    let polls = 25u64;
-    let sleep_secs_str = if grace_ms >= 1000 {
-        "0.2".to_owned()
+        .max(40);
+    let (sleep_secs_str, frac_iters) = if grace_ms >= 300 {
+        ("0.3", (grace_ms / 300).max(1))
     } else {
-        "0.02".to_owned()
+        ("0.02", (grace_ms / 20).max(1))
     };
-    let max_iters = if grace_ms >= 1000 {
-        polls
-    } else {
-        (grace_ms / 20).max(1)
-    };
+    let int_iters = (grace_ms / 1000).max(1);
     let pid_hint = known_pid.map(|p| p.to_string()).unwrap_or_default();
 
     let script = format!(
@@ -204,46 +209,95 @@ pub async fn stop_task_processes_on_host(
             "tag={quoted_tag}\n",
             "hint={quoted_pid}\n",
             "if [ ! -d /proc ]; then printf 'STOP_RESULT=UNCONFIRMED\\n'; exit 0; fi\n",
+            "has_grep_z=0\n",
+            "if printf 'a\\0b\\0' | grep -z -Fx -- 'a' >/dev/null 2>&1; then has_grep_z=1; fi\n",
             "has_tag() {{\n",
             "  p=\"$1\"\n",
             "  [ \"$p\" = \"$$\" ] && return 1\n",
             "  [ -r \"/proc/$p/environ\" ] || return 1\n",
-            "  tr '\\0' '\\n' <\"/proc/$p/environ\" 2>/dev/null | grep -Fx -- \"ZT_TASK=$tag\" >/dev/null 2>&1\n",
+            "  if [ \"$has_grep_z\" = '1' ]; then\n",
+            "    grep -z -Fx -- \"ZT_TASK=$tag\" \"/proc/$p/environ\" >/dev/null 2>&1\n",
+            "  else\n",
+            "    tr '\\0' '\\n' <\"/proc/$p/environ\" 2>/dev/null | grep -Fx -- \"ZT_TASK=$tag\" >/dev/null 2>&1\n",
+            "  fi\n",
             "}}\n",
             "find_matching() {{\n",
             "  found=''\n",
             "  if [ -n \"$hint\" ] && has_tag \"$hint\"; then found=\"$hint\"; fi\n",
-            "  for envf in /proc/[0-9]*/environ; do\n",
-            "    [ -r \"$envf\" ] || continue\n",
-            "    p=${{envf#/proc/}}\n",
-            "    p=${{p%/environ}}\n",
-            "    if [ \"$p\" != \"$hint\" ] && has_tag \"$p\"; then\n",
-            "      found=\"$found $p\"\n",
-            "    fi\n",
-            "  done\n",
+            "  if [ \"$has_grep_z\" = '1' ]; then\n",
+            "    for envf in $(grep -l -z -Fx -- \"ZT_TASK=$tag\" /proc/[0-9]*/environ 2>/dev/null); do\n",
+            "      p=${{envf#/proc/}}\n",
+            "      p=${{p%/environ}}\n",
+            "      if [ \"$p\" != \"$$\" ] && [ \"$p\" != \"$hint\" ]; then\n",
+            "        found=\"$found $p\"\n",
+            "      fi\n",
+            "    done\n",
+            "  else\n",
+            "    for envf in /proc/[0-9]*/environ; do\n",
+            "      [ -r \"$envf\" ] || continue\n",
+            "      p=${{envf#/proc/}}\n",
+            "      p=${{p%/environ}}\n",
+            "      if [ \"$p\" != \"$hint\" ] && has_tag \"$p\"; then\n",
+            "        found=\"$found $p\"\n",
+            "      fi\n",
+            "    done\n",
+            "  fi\n",
             "  printf '%s' \"$found\"\n",
+            "}}\n",
+            "any_dir_alive() {{\n",
+            "  for p in $1; do\n",
+            "    if [ -d \"/proc/$p\" ]; then return 0; fi\n",
+            "  done\n",
+            "  return 1\n",
             "}}\n",
             "pids=$(find_matching)\n",
             "if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
             "for p in $pids; do\n",
             "  if has_tag \"$p\"; then kill -TERM \"$p\" 2>/dev/null || true; fi\n",
             "done\n",
-            "i=0\n",
-            "while [ \"$i\" -lt {max_iters} ]; do\n",
+            "if ! any_dir_alive \"$pids\"; then\n",
             "  pids=$(find_matching)\n",
             "  if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
-            "  sleep {sleep_secs} 2>/dev/null || sleep 1\n",
+            "fi\n",
+            "if sleep {sleep_secs} 2>/dev/null; then\n",
+            "  use_frac=1\n",
+            "  max_iters={frac_iters}\n",
+            "  i=1\n",
+            "else\n",
+            "  use_frac=0\n",
+            "  max_iters={int_iters}\n",
+            "  sleep 1 2>/dev/null || true\n",
+            "  i=1\n",
+            "fi\n",
+            "while [ \"$i\" -lt \"$max_iters\" ]; do\n",
+            "  if ! any_dir_alive \"$pids\"; then\n",
+            "    pids=$(find_matching)\n",
+            "    if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
+            "  fi\n",
+            "  if [ \"$use_frac\" = '1' ]; then\n",
+            "    sleep {sleep_secs} 2>/dev/null || true\n",
+            "  else\n",
+            "    sleep 1 2>/dev/null || true\n",
+            "  fi\n",
             "  i=$((i + 1))\n",
             "done\n",
             "pids=$(find_matching)\n",
+            "if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
             "for p in $pids; do\n",
             "  if has_tag \"$p\"; then kill -KILL \"$p\" 2>/dev/null || true; fi\n",
             "done\n",
             "j=0\n",
             "while [ \"$j\" -lt 5 ]; do\n",
-            "  pids=$(find_matching)\n",
-            "  if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
-            "  sleep {sleep_secs} 2>/dev/null || true\n",
+            "  if ! any_dir_alive \"$pids\"; then\n",
+            "    pids=$(find_matching)\n",
+            "    if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
+            "  fi\n",
+            "  if [ \"$use_frac\" = '1' ]; then\n",
+            "    sleep {sleep_secs} 2>/dev/null || true\n",
+            "  else\n",
+            "    sleep 1 2>/dev/null || true\n",
+            "    break\n",
+            "  fi\n",
             "  j=$((j + 1))\n",
             "done\n",
             "if [ -z \"$(find_matching)\" ]; then\n",
@@ -254,7 +308,8 @@ pub async fn stop_task_processes_on_host(
         ),
         quoted_tag = shell_quote(task_tag),
         quoted_pid = shell_quote(&pid_hint),
-        max_iters = max_iters,
+        frac_iters = frac_iters,
+        int_iters = int_iters,
         sleep_secs = sleep_secs_str,
     );
 
@@ -654,6 +709,11 @@ pub struct DirectCopySession {
     route: Option<DirectRoute>,
     runner_pid: Option<u32>,
     remote_started: bool,
+    ever_remote_started: bool,
+    temp_dir_prepared: bool,
+    /// H6：独立追踪「远端进程是否尚未确认停掉」，不靠失败原因来猜。
+    process_stop_unconfirmed: bool,
+    last_unconfirmed_is_source: bool,
 
     /// P3 第 1 条：每个顶层条目的同名冲突选择（`top_name -> DirectTopConflictDecision`）。
     top_decisions: HashMap<String, DirectTopConflictDecision>,
@@ -718,6 +778,10 @@ impl DirectCopySession {
             route: None,
             runner_pid: None,
             remote_started: false,
+            ever_remote_started: false,
+            temp_dir_prepared: false,
+            process_stop_unconfirmed: false,
+            last_unconfirmed_is_source: false,
             top_decisions: HashMap::new(),
             pending_top_conflicts: Vec::new(),
             created_top_dirs: HashSet::new(),
@@ -777,6 +841,14 @@ impl DirectCopySession {
         self.cancel_requested
     }
 
+    pub fn process_stop_unconfirmed(&self) -> bool {
+        self.process_stop_unconfirmed
+    }
+
+    pub fn temp_dir_prepared(&self) -> bool {
+        self.temp_dir_prepared
+    }
+
     pub fn locks_held(&self) -> bool {
         !self.held_guards.is_empty()
     }
@@ -794,6 +866,8 @@ impl DirectCopySession {
             task_tag: self.task_tag.clone(),
             state: self.state.clone(),
             cancel_requested: self.cancel_requested,
+            process_stop_unconfirmed: self.process_stop_unconfirmed,
+            temp_dir_prepared: self.temp_dir_prepared,
             locks_held: self.locks_held(),
             route: self.route.clone(),
             runner_pid: self.runner_pid,
@@ -888,6 +962,7 @@ impl DirectCopySession {
         self.held_guards.clear();
         self.locked_paths.clear();
         self.remote_started = false;
+        self.process_stop_unconfirmed = false;
     }
 
     /// 连接断开通知（P2「断线和重连」第 1 条）。
@@ -905,9 +980,9 @@ impl DirectCopySession {
         }
     }
 
-    /// 状态未知期间一直连不上，用户在确认框点确认「不再跟踪（服务器上可能还在传）」。
+    /// 状态未知或进程未确认停掉期间，用户在二次确认框点确认「不再跟踪（服务器上可能还在传）」。
     pub fn abandon_tracking_confirmed(&mut self) -> bool {
-        if !self.state.can_abandon_tracking() {
+        if !self.process_stop_unconfirmed && !self.state.can_abandon_tracking() {
             return false;
         }
         self.release_locks_after_confirmed_stop();
@@ -931,7 +1006,10 @@ impl DirectCopySession {
             return self.state.clone();
         }
 
-        if !self.remote_started {
+        if !self.remote_started && !self.process_stop_unconfirmed {
+            if self.temp_dir_prepared {
+                let _ = self.clean_target_temp_dir(target_host).await;
+            }
             self.release_locks_after_confirmed_stop();
             self.state = DirectJobState::Cancelled;
             return self.state.clone();
@@ -943,8 +1021,23 @@ impl DirectCopySession {
             let _ = self.clean_target_temp_dir(target_host).await;
             self.release_locks_after_confirmed_stop();
             self.state = DirectJobState::Cancelled;
-        } else {
+        } else if source_host.is_closed() || target_host.is_closed() {
             self.state = DirectJobState::StatusUnknown;
+        } else {
+            let bad_host = if self.last_unconfirmed_is_source {
+                "source".to_owned()
+            } else if self.attempt_target_label.is_empty() {
+                "target".to_owned()
+            } else {
+                self.attempt_target_label.clone()
+            };
+            self.state = DirectJobState::NeedsAttention(
+                Reason::new(
+                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                    format!("无法确认 {bad_host} 上的旧传输进程是否已退出"),
+                )
+                .with("host", bad_host),
+            );
         }
         self.state.clone()
     }
@@ -964,7 +1057,11 @@ impl DirectCopySession {
         }
 
         if !self.stop_both_hosts(source_host, target_host).await {
-            let bad_host = if source_host.is_closed() {
+            if source_host.is_closed() || target_host.is_closed() {
+                self.state = DirectJobState::StatusUnknown;
+                return self.state.clone();
+            }
+            let bad_host = if self.last_unconfirmed_is_source {
                 source_spec.label.clone()
             } else {
                 target_spec.label.clone()
@@ -1002,7 +1099,7 @@ impl DirectCopySession {
         .await
     }
 
-    /// 用户在失败 / 已取消 / 需要处理（含答完同名冲突面板）状态点击继续或重试。
+    /// 用户在失败 / 已取消 / 需要处理（含答完同名冲突面板、或「重新检查」旧进程状态）状态点击继续或重试。
     pub async fn retry(
         &mut self,
         cache: &DirectRouteCache,
@@ -1012,11 +1109,39 @@ impl DirectCopySession {
         target_spec: &DirectEndpointSpec,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> Result<DirectJobState, Reason> {
-        if !self.state.can_retry() {
+        if !self.state.can_retry() && !self.process_stop_unconfirmed {
             return Err(Reason::new(
                 rk::DIRECT_STATUS_UNKNOWN,
                 "当前状态不能重试直传",
             ));
+        }
+        // H6：重试或重新检查之前，必须先停掉两台服务器上的旧进程并确认它们已经退出！
+        // 确认不了就留在原状态，绝不开新的 rsync！
+        let had_unconfirmed_reason = matches!(
+            &self.state,
+            DirectJobState::NeedsAttention(r) if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+        );
+        if self.remote_started || self.process_stop_unconfirmed || had_unconfirmed_reason {
+            if !self.stop_both_hosts(source_host, target_host).await {
+                if source_host.is_closed() || target_host.is_closed() {
+                    self.mark_disconnected();
+                } else {
+                    let bad_host = if self.last_unconfirmed_is_source {
+                        source_spec.label.clone()
+                    } else {
+                        target_spec.label.clone()
+                    };
+                    self.state = DirectJobState::NeedsAttention(
+                        Reason::new(
+                            rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                            format!("仍无法确认 {bad_host} 上的旧传输进程是否已退出"),
+                        )
+                        .with("host", bad_host),
+                    );
+                }
+                return Ok(self.state.clone());
+            }
+            self.harvest_attempt_into_ledger(target_host).await;
         }
         self.cancel_requested = false;
         self.channel_cancel = Arc::new(AtomicBool::new(false));
@@ -1083,52 +1208,145 @@ impl DirectCopySession {
         .await
     }
 
-    /// 改用本机中转前或移除失败记录时的清理。
+    /// 改用本机中转前或移除失败记录时的清理（H6.3、H13.1、H13.2）：
+    /// - 先停进程（确认停了才继续；确认不了则置 `process_stop_unconfirmed = true`、保留锁与状态并返回 `Err`）；
+    /// - 再清理建过的目标端临时目录（即便只建了临时目录尚未启动 rsync 也会清；区分未连接目标 vs 清理失败）；
+    /// - 全部确认后才释放本机 `TargetLocks`。
     pub async fn cleanup_before_remove_or_relay(
         &mut self,
-        source_host: &dyn DirectHost,
-        target_host: &dyn DirectHost,
+        source_host: Option<&dyn DirectHost>,
+        source_label: &str,
+        target_host: Option<&dyn DirectHost>,
         target_label: &str,
     ) -> Result<Option<Reason>, Reason> {
-        if !self.state.can_remove() {
+        if self.process_stop_unconfirmed || !self.state.can_remove() {
+            if self.process_stop_unconfirmed
+                || matches!(
+                    &self.state,
+                    DirectJobState::NeedsAttention(r)
+                        if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+                )
+            {
+                let host = if self.last_unconfirmed_is_source {
+                    source_label
+                } else {
+                    target_label
+                };
+                return Err(Reason::new(
+                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                    format!("无法确认 {host} 上的直传进程已退出"),
+                )
+                .with("host", host));
+            }
             return Err(Reason::new(
                 rk::DIRECT_STATUS_UNKNOWN,
                 "状态未知期间不能移除记录或改用本机中转",
             ));
         }
-        if self.remote_started && !self.stop_both_hosts(source_host, target_host).await {
-            return Err(Reason::new(
-                rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
-                format!("无法确认 {target_label} 上的直传进程已退出"),
-            )
-            .with("host", target_label));
+
+        if self.remote_started {
+            let Some(sh) = source_host.filter(|h| !h.is_closed()) else {
+                self.process_stop_unconfirmed = true;
+                self.last_unconfirmed_is_source = true;
+                let err = Reason::new(
+                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                    format!("当前未连接 {source_label}，无法确认其上的直传进程已退出"),
+                )
+                .with("host", source_label);
+                self.state = DirectJobState::NeedsAttention(err.clone());
+                return Err(err);
+            };
+            let Some(th) = target_host.filter(|h| !h.is_closed()) else {
+                self.process_stop_unconfirmed = true;
+                self.last_unconfirmed_is_source = false;
+                let err = Reason::new(
+                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                    format!("当前未连接 {target_label}，无法确认其上的直传进程已退出"),
+                )
+                .with("host", target_label);
+                self.state = DirectJobState::NeedsAttention(err.clone());
+                return Err(err);
+            };
+            if !self.stop_both_hosts(sh, th).await {
+                let bad = if self.last_unconfirmed_is_source {
+                    source_label
+                } else {
+                    target_label
+                };
+                let err = Reason::new(
+                    rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                    format!("无法确认 {bad} 上的直传进程已退出"),
+                )
+                .with("host", bad);
+                self.state = DirectJobState::NeedsAttention(err.clone());
+                return Err(err);
+            }
+        } else if self.ever_remote_started {
+            // 纵深防御：之前已确认过一次退出，但在移除/改用中转前对仍在线的主机再按 ZT_TASK 查停一次！
+            if let Some(sh) = source_host.filter(|h| !h.is_closed()) {
+                if stop_task_processes_on_host(sh, &self.task_tag, None, self.term_grace).await
+                    != ProcessStopStatus::ConfirmedStopped
+                {
+                    self.process_stop_unconfirmed = true;
+                    self.last_unconfirmed_is_source = true;
+                    let err = Reason::new(
+                        rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                        format!("无法确认 {source_label} 上的直传进程已退出"),
+                    )
+                    .with("host", source_label);
+                    self.state = DirectJobState::NeedsAttention(err.clone());
+                    return Err(err);
+                }
+            }
+            if let Some(th) = target_host.filter(|h| !h.is_closed()) {
+                if stop_task_processes_on_host(th, &self.task_tag, None, self.term_grace).await
+                    != ProcessStopStatus::ConfirmedStopped
+                {
+                    self.process_stop_unconfirmed = true;
+                    self.last_unconfirmed_is_source = false;
+                    let err = Reason::new(
+                        rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                        format!("无法确认 {target_label} 上的直传进程已退出"),
+                    )
+                    .with("host", target_label);
+                    self.state = DirectJobState::NeedsAttention(err.clone());
+                    return Err(err);
+                }
+            }
         }
-        let leftover = if target_host.is_closed() {
-            Some(
-                Reason::new(
-                    rk::DIRECT_TEMP_DIR_LEFTOVER,
-                    format!(
-                        "当前未连接 {target_label}，临时目录仍留在 {target_label}:{}",
-                        self.temp_dir
-                    ),
-                )
-                .with("host", target_label)
-                .with("path", &self.temp_dir),
-            )
+
+        let leftover = if self.temp_dir_prepared {
+            match target_host.filter(|h| !h.is_closed()) {
+                None => Some(
+                    Reason::new(
+                        rk::DIRECT_TEMP_DIR_LEFTOVER,
+                        format!(
+                            "当前未连接 {target_label}，临时目录仍留在 {target_label}:{}",
+                            self.temp_dir
+                        ),
+                    )
+                    .with("host", target_label)
+                    .with("path", &self.temp_dir),
+                ),
+                Some(th) => {
+                    let ok = self.clean_target_temp_dir(th).await;
+                    (!ok).then(|| {
+                        Reason::new(
+                            rk::DIRECT_TEMP_CLEANUP_FAILED,
+                            format!(
+                                "自动清理 {target_label}:{} 上的临时目录失败，请手动检查该目录",
+                                self.temp_dir
+                            ),
+                        )
+                        .with("host", target_label)
+                        .with("path", &self.temp_dir)
+                    })
+                }
+            }
         } else {
-            let ok = self.clean_target_temp_dir(target_host).await;
-            (!ok).then(|| {
-                Reason::new(
-                    rk::DIRECT_TEMP_DIR_LEFTOVER,
-                    format!(
-                        "未能自动清理临时目录，请检查 {target_label}:{}",
-                        self.temp_dir
-                    ),
-                )
-                .with("host", target_label)
-                .with("path", &self.temp_dir)
-            })
+            None
         };
+
         self.release_locks_after_confirmed_stop();
         Ok(leftover)
     }
@@ -1146,10 +1364,17 @@ impl DirectCopySession {
             .await;
         let s2 = stop_task_processes_on_host(target_host, &self.task_tag, dst_pid, self.term_grace)
             .await;
-        s1 == ProcessStopStatus::ConfirmedStopped && s2 == ProcessStopStatus::ConfirmedStopped
+        let ok =
+            s1 == ProcessStopStatus::ConfirmedStopped && s2 == ProcessStopStatus::ConfirmedStopped;
+        self.process_stop_unconfirmed = !ok;
+        self.last_unconfirmed_is_source = s1 != ProcessStopStatus::ConfirmedStopped;
+        if ok {
+            self.remote_started = false;
+        }
+        ok
     }
 
-    async fn clean_target_temp_dir(&self, target_host: &dyn DirectHost) -> bool {
+    async fn clean_target_temp_dir(&mut self, target_host: &dyn DirectHost) -> bool {
         if target_host.is_closed() {
             return false;
         }
@@ -1176,6 +1401,7 @@ impl DirectCopySession {
             .map(|c| !c.timed_out && c.exit_code == Some(0) && c.stdout.contains("CLEANED=1"))
             .unwrap_or(false);
         if ok {
+            self.temp_dir_prepared = false;
             if let Some(j) = &self.journal {
                 let _ = j.record_cleaned(&self.task_tag, &self.target_server_key);
             }
@@ -1994,6 +2220,7 @@ impl DirectCopySession {
 
         self.state = DirectJobState::Transferring;
         self.remote_started = true;
+        self.ever_remote_started = true;
         let mut cumulative_done = self.done_bytes;
 
         let mut final_scan_tops = target_scan_tops.clone();
@@ -2486,7 +2713,7 @@ impl DirectCopySession {
     }
 
     async fn prepare_target_temp_dir(
-        &self,
+        &mut self,
         target_host: &dyn DirectHost,
         target_label: &str,
         cancel: &AtomicBool,
@@ -2561,6 +2788,7 @@ impl DirectCopySession {
                 .with("detail", cap.stderr.trim().to_owned()),
             ));
         }
+        self.temp_dir_prepared = true;
         Ok(())
     }
 
@@ -3015,10 +3243,28 @@ impl DirectCopySession {
                         self.harvest_attempt_into_ledger(target_host).await;
                         self.release_locks_after_confirmed_stop();
                         self.state = DirectJobState::NeedsAttention(reason);
-                    } else {
+                    } else if source_host.is_closed() || target_host.is_closed() {
                         self.state = DirectJobState::StatusUnknown;
+                    } else {
+                        let bad_host = if self.last_unconfirmed_is_source {
+                            "source".to_owned()
+                        } else if self.attempt_target_label.is_empty() {
+                            "target".to_owned()
+                        } else {
+                            self.attempt_target_label.clone()
+                        };
+                        self.state = DirectJobState::NeedsAttention(
+                            Reason::new(
+                                rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                                format!("传输失败后仍无法确认 {bad_host} 上的旧传输进程是否已退出"),
+                            )
+                            .with("host", bad_host),
+                        );
                     }
                 } else {
+                    if self.temp_dir_prepared {
+                        let _ = self.clean_target_temp_dir(target_host).await;
+                    }
                     self.release_locks_after_confirmed_stop();
                     self.state = DirectJobState::NeedsAttention(reason);
                 }
@@ -3189,6 +3435,7 @@ mod tests {
         next_pid: AtomicU32,
         write_clock: std::sync::atomic::AtomicI64,
         deny_outgoing_ssh: AtomicBool,
+        refuse_stop_task: AtomicBool,
         peer: Mutex<Option<std::sync::Weak<FakeExecHost>>>,
         rsync_behavior: Mutex<RsyncBehavior>,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
@@ -3214,6 +3461,7 @@ mod tests {
                 next_pid: AtomicU32::new(5000),
                 write_clock: std::sync::atomic::AtomicI64::new(1000),
                 deny_outgoing_ssh: AtomicBool::new(false),
+                refuse_stop_task: AtomicBool::new(false),
                 peer: Mutex::new(None),
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 race_mkdir_target: Mutex::new(None),
@@ -3625,6 +3873,9 @@ mod tests {
                 }
 
                 if script.starts_with("# zt-op: stop-task\n") {
+                    if self.refuse_stop_task.load(Ordering::SeqCst) {
+                        return Ok(ok_cap("STOP_RESULT=UNCONFIRMED\n"));
+                    }
                     let tag = extract_quoted_var(script, "tag=").unwrap();
                     self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
                     return Ok(ok_cap("STOP_RESULT=STOPPED\n"));
@@ -5545,5 +5796,155 @@ mod tests {
             }
             other => panic!("要求重传但目标未更新时必须核对失败，实际: {other:?}"),
         }
+    }
+
+    /// H6：重连后确认不了旧进程，用户点重试时必须先停旧进程，再开新的。
+    #[tokio::test]
+    async fn review_h6_retry_stops_old_processes_before_starting_again() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        let mut s = review_session("zt_h6", &["dir"], RsyncPreserveOptions::default());
+        s.acquire_target_locks().unwrap();
+        s.remote_started = true;
+        s.state = DirectJobState::NeedsAttention(Reason::new(
+            rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+            "unconfirmed",
+        ));
+        let old = b.spawn_fake_proc("zt_h6");
+        let overlap = AtomicBool::new(false);
+        let _ = s
+            .retry(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ep("srv-a", "198.51.100.1"),
+                b.as_ref(),
+                &ep("srv-b", "198.51.100.2"),
+                &|_| {
+                    if b.procs.lock().unwrap().iter().any(|(p, _)| *p == old) {
+                        overlap.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !overlap.load(Ordering::SeqCst),
+            "旧进程还活着就开了新的 rsync"
+        );
+    }
+
+    /// H6 补充：进程没确认停掉时，重试、移除、改用中转都不能点。
+    #[test]
+    fn review_h6b_unconfirmed_processes_block_every_other_action() {
+        let st = DirectJobState::NeedsAttention(Reason::new(
+            rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+            "unconfirmed",
+        ));
+        assert!(!st.can_remove());
+        assert!(!st.can_switch_to_relay());
+        assert!(st.can_abandon_tracking());
+    }
+
+    /// H6 补充：确认不了旧进程退出时，`retry()` 与 `cleanup_before_remove_or_relay()` 都必须拒绝往下走并保住锁与本机记录。
+    #[tokio::test]
+    async fn h6_retry_and_cleanup_stay_blocked_when_unconfirmed_and_keep_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Arc::new(DirectCopyJournal::new(tmp.path().join("journal.json")));
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        let locks = Arc::new(TargetLocks::default());
+        let mut s = DirectCopySession::new(
+            "zt_h6_block".to_owned(),
+            "ops@b:22".to_owned(),
+            DirectTransferInput {
+                source_root: "/srv/src".to_owned(),
+                top_entries: vec!["dir".to_owned()],
+                target_root: "/data/dst".to_owned(),
+                preserve: RsyncPreserveOptions::default(),
+                existing_policy: ExistingFilePolicy::Overwrite,
+                io_timeout_secs: 30,
+            },
+            Arc::clone(&locks),
+            Some(Arc::clone(&journal)),
+        )
+        .unwrap();
+        s.set_term_grace(Duration::from_millis(20));
+
+        // 传输失败且目标端进程停不掉：连接仍在时必须进 NeedsAttention + process_stop_unconfirmed = true（H6 / H12.2）
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+            exit_code: 23,
+            stderr: "io error".to_owned(),
+        };
+        b.refuse_stop_task.store(true, Ordering::SeqCst);
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let st = s
+            .run(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                &|_| {},
+            )
+            .await;
+        assert!(s.process_stop_unconfirmed());
+        assert!(s.locks_held());
+        assert!(matches!(
+            &st,
+            DirectJobState::NeedsAttention(r) if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+        ));
+
+        // 此时移除 / 改用中转清理必须失败并保留锁与本机 journal 记录
+        assert!(s
+            .cleanup_before_remove_or_relay(Some(a.as_ref()), "srv-a", Some(b.as_ref()), "srv-b")
+            .await
+            .is_err());
+        assert!(s.locks_held());
+        assert_eq!(journal.load_all().len(), 1);
+
+        // 点重试/重新检查：旧进程仍确认不了时，绝不能启动新的 rsync！
+        a.rsync_invocations.lock().unwrap().clear();
+        let st2 = review_retry(&mut s, &a, &b).await;
+        assert!(s.process_stop_unconfirmed());
+        assert!(s.locks_held());
+        assert!(a.rsync_invocations.lock().unwrap().is_empty());
+        assert!(matches!(
+            &st2,
+            DirectJobState::NeedsAttention(r) if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+        ));
+    }
+
+    /// H6.4 真跑脚本：宽限 1.2 秒、子进程忽略 TERM 时，必须在 3 秒退出时限内发出 KILL 并确认退出。
+    #[tokio::test]
+    async fn h6_real_sh_grace_1200ms_delivers_sigkill_under_3_seconds() {
+        let Some(host) = crate::sftp::direct_copy::real_sh::RealLocalShHost::try_new() else {
+            return;
+        };
+        let tag = format!("zt_h6_kill_{}", uuid::Uuid::new_v4().simple());
+        let waiter = host.spawn_tagged_ready_process(&tag, "while :; do sleep 1; done");
+
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            stop_task_processes_on_host(&host, &tag, None, Duration::from_millis(1200)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            res,
+            Ok(ProcessStopStatus::ConfirmedStopped),
+            "1.2s 宽限必须在 3 秒内发出 KILL 并确认退出，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "不能跳过 1.2 秒 TERM 宽限期直接发 KILL，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "总耗时必须小于 3 秒退出上限，实际耗时 {elapsed:?}"
+        );
+        let exit = waiter.join().expect("join reaper").expect("wait child");
+        assert!(!exit.success(), "忽略 TERM 的进程应被 KILL 终止");
     }
 }

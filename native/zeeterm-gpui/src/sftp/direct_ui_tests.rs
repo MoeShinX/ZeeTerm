@@ -250,11 +250,18 @@ fn make_direct_test_row(id: u64, dstate: DirectJobState, waiting_conflict: bool)
         DirectJobState::Cancelled => TransferState::Cancelled,
         DirectJobState::Skipped => TransferState::Skipped,
     };
+    let unconfirmed = matches!(
+        &dstate,
+        DirectJobState::NeedsAttention(r) if r.key() == rk::DIRECT_PROCESS_STOP_UNCONFIRMED
+    );
     row.direct = Some(DirectRowMeta {
         state: dstate,
         waiting_conflict,
         is_resuming: false,
         switching_to_relay: false,
+        removing: false,
+        process_stop_unconfirmed: unconfirmed,
+        temp_dir_prepared: false,
         direction_used: Some(DirectDirection::Push),
         address_used: Some("deploy@10.20.1.12:22".to_owned()),
         percent: None,
@@ -441,6 +448,7 @@ struct UiFakeDirectHost {
     home_dir: String,
     internal_ip: String,
     closed: AtomicBool,
+    refuse_stop_task: AtomicBool,
     mode: Mutex<UiFakeMode>,
     fs: Mutex<BTreeMap<String, MemNode>>,
     write_clock: std::sync::atomic::AtomicI64,
@@ -475,6 +483,7 @@ impl UiFakeDirectHost {
             home_dir: "/home/deploy".to_owned(),
             internal_ip: internal_ip.to_owned(),
             closed: AtomicBool::new(false),
+            refuse_stop_task: AtomicBool::new(false),
             mode: Mutex::new(UiFakeMode::Normal),
             fs: Mutex::new(fs),
             write_clock: std::sync::atomic::AtomicI64::new(100),
@@ -785,6 +794,9 @@ impl DirectHost for UiFakeDirectHost {
                 return Ok(ok_exec("CLEANED=1\n"));
             }
             if script.starts_with("# zt-op: stop-task\n") {
+                if self.refuse_stop_task.load(Ordering::SeqCst) {
+                    return Ok(ok_exec("STOP_RESULT=UNCONFIRMED\n"));
+                }
                 let tag = unquote_var(script, "tag=").unwrap();
                 self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
                 return Ok(ok_exec("STOP_RESULT=STOPPED\n"));
@@ -1044,7 +1056,11 @@ impl InProcServer {
     }
 }
 
+/// 直传名额是全进程共用的：用到它的测试一个一个跑，互不抢名额。
+static DIRECT_SERIAL: Mutex<()> = Mutex::new(());
+
 struct DirectDualHarness<'a> {
+    _serial: std::sync::MutexGuard<'static, ()>,
     right: Entity<SftpDemo>,
     left: Entity<SftpDemo>,
     host_left: Arc<UiFakeDirectHost>,
@@ -1054,6 +1070,7 @@ struct DirectDualHarness<'a> {
 
 impl<'a> DirectDualHarness<'a> {
     fn open(cx: &'a mut TestAppContext, s_left: &InProcServer, s_right: &InProcServer) -> Self {
+        let serial = DIRECT_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::settings_store::AppSettings::init_for_test(cx);
@@ -1112,6 +1129,7 @@ impl<'a> DirectDualHarness<'a> {
         });
 
         let mut h = Self {
+            _serial: serial,
             right,
             left,
             host_left,
@@ -1563,4 +1581,97 @@ fn mid_transfer_failure_never_auto_relays_and_switch_cleans_remote_first_plus_co
                 .is_some_and(|m| m.state == DirectJobState::Cancelled)
         })
     });
+}
+
+/// H6.1 & H6.3（界面）：移除失败任务时若停不掉远端进程，行和本机目标锁都必须留在原处，
+/// 且转入 `process_stop_unconfirmed`（禁移除、禁改中转、清除历史不清，提供「重新检查」和带确认框的「不再跟踪」）。
+#[::gpui::test]
+fn h6_ui_remove_keeps_row_and_locks_when_process_stop_fails(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-h6rm-l"),
+        InProcServer::start("u80-h6rm-r"),
+    );
+    s_left.root.write("stuck.bin", b"payload");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/stuck.bin", b"payload");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("stuck.bin");
+    h.wait("先进入普通失败态", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| {
+                matches!(m.state, DirectJobState::NeedsAttention(_)) && !m.is_process_unconfirmed()
+            })
+    });
+
+    // 重新给该会话挂上目标锁并令目标主机拒绝确认停进程，模拟移除时远端进程停不掉！
+    let (job_id, target_key) = h.read(|r, _| {
+        let id = r.transfers[0].id;
+        let key = r.current_direct_endpoint().unwrap().server_key;
+        r.direct_jobs[&id]
+            .session
+            .try_lock()
+            .unwrap()
+            .acquire_target_locks()
+            .unwrap();
+        (id, key)
+    });
+    h.host_right.refuse_stop_task.store(true, Ordering::SeqCst);
+
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            let _ = v.remove_direct_transfer(job_id, cx);
+        });
+    });
+
+    h.wait("移除被拦下并转入进程状态未确认", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| m.is_process_unconfirmed() && !m.removing)
+    });
+
+    // 行还在、锁也还在；不能移除、不能改中转、清除历史也不清；菜单提供「重新检查」与「不再跟踪」
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.clear_finished(cx));
+    });
+    h.read(|r, _| {
+        assert_eq!(r.transfers.len(), 1, "停不掉进程时绝不能先把行删掉");
+        let meta = r.transfers[0].direct.as_ref().unwrap();
+        assert!(meta.is_process_unconfirmed());
+        assert!(!meta.can_remove_row());
+        assert!(!meta.can_switch_to_relay_row());
+        assert!(meta.can_abandon_row());
+        let menu = build_direct_transfer_menu(meta);
+        assert!(find_menu_item(&menu, MenuAction::TransferRemove).is_none());
+        assert!(find_menu_item(&menu, MenuAction::TransferSwitchToRelay).is_none());
+        assert!(find_menu_item(&menu, MenuAction::TransferAbandonTracking).is_some());
+        assert!(find_menu_item(&menu, MenuAction::TransferRetry).is_some());
+    });
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/stuck.bin")
+            .is_err(),
+        "停不掉进程时本机目标锁必须继续占住"
+    );
+
+    // 远端进程恢复可停后，点「重新检查」（retry_direct_transfer）先停旧进程再传完并释放锁
+    h.host_right.refuse_stop_task.store(false, Ordering::SeqCst);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.retry_direct_transfer(job_id, cx));
+    });
+    h.wait("重新检查停掉旧进程后传输完成", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| m.state == DirectJobState::Done)
+    });
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/stuck.bin")
+            .is_ok()
+    );
 }

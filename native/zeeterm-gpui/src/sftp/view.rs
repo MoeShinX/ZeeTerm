@@ -2690,21 +2690,22 @@ impl SftpDemo {
         if let Some(dm) = &direct_meta {
             use super::direct_ui::DirectUiMsg;
             // 直传绝不提供暂停按钮；按状态严格提供重试直传 / 改用本机中转 / 不再跟踪 / 取消 / 移除。
-            if dm.state.can_retry() && !dm.waiting_conflict {
+            if dm.can_retry_or_recheck_row() && !dm.waiting_conflict {
                 let e = entity.clone();
+                let tip = if dm.is_process_unconfirmed() {
+                    t(DirectUiMsg::MenuRecheckProcess)
+                } else {
+                    t(DirectUiMsg::MenuRetryDirect)
+                };
                 buttons = buttons.child(
-                    button(
-                        "xfer-retry",
-                        Icon::new(Ico::RotateCcw),
-                        t(DirectUiMsg::MenuRetryDirect),
-                    )
-                    .disabled(dm.switching_to_relay)
-                    .on_click(move |_, _, cx| {
-                        e.update(cx, |this, cx| this.retry_direct_transfer(id, cx))
-                    }),
+                    button("xfer-retry", Icon::new(Ico::RotateCcw), tip)
+                        .disabled(dm.switching_to_relay || dm.removing)
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| this.retry_direct_transfer(id, cx))
+                        }),
                 );
             }
-            if dm.state.can_switch_to_relay() && !dm.waiting_conflict {
+            if dm.can_switch_to_relay_row() && !dm.waiting_conflict {
                 let e = entity.clone();
                 buttons = buttons.child(
                     button(
@@ -2712,13 +2713,13 @@ impl SftpDemo {
                         Icon::new(Ico::ArrowLeftRight),
                         t(DirectUiMsg::MenuUseLocalRelay),
                     )
-                    .disabled(dm.switching_to_relay)
+                    .disabled(dm.switching_to_relay || dm.removing)
                     .on_click(move |_, _, cx| {
                         e.update(cx, |this, cx| this.switch_direct_to_relay(id, cx))
                     }),
                 );
             }
-            if dm.state.can_abandon_tracking() {
+            if dm.can_abandon_row() {
                 let e = entity.clone();
                 buttons = buttons.child(
                     Button::new(("xfer-abandon", id))
@@ -2752,7 +2753,7 @@ impl SftpDemo {
                     }),
                 );
             }
-            if dm.state.can_remove() && !dm.waiting_conflict {
+            if dm.can_remove_row() && !dm.waiting_conflict {
                 let e = entity.clone();
                 buttons = buttons.child(
                     button(
@@ -2760,7 +2761,7 @@ impl SftpDemo {
                         Icon::new(IconName::Close),
                         t(SftpViewMsg::Remove),
                     )
-                    .disabled(dm.switching_to_relay)
+                    .disabled(dm.switching_to_relay || dm.removing)
                     .on_click(move |_, _, cx| {
                         e.update(cx, |this, cx| {
                             let _ = this.remove_direct_transfer(id, cx);

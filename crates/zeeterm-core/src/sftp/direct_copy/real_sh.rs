@@ -151,6 +151,30 @@ impl RealLocalShHost {
         }
         host_path.to_string_lossy().replace('\\', "/")
     }
+
+    /// 启动一个带 `ZT_TASK=<tag>` 环境变量的真实后台 `sh` 子进程，等它安装好信号处理并输出 `READY\n` 后返回收割线程句柄。
+    pub(crate) fn spawn_tagged_ready_process(
+        &self,
+        tag: &str,
+        body_after_ready: &str,
+    ) -> std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>> {
+        let mut cmd = self.build_command();
+        cmd.env("ZT_TASK", tag);
+        let mut child = cmd.spawn().expect("spawn tagged sh");
+        if let Some(mut stdin) = child.stdin.take() {
+            let script = format!("trap '' TERM\nprintf 'READY\\n'\n{body_after_ready}\n");
+            let payload = script_stdin(&script);
+            let _ = stdin.write_all(&payload);
+        }
+        let mut out = child.stdout.take().expect("tagged stdout");
+        let mut line = [0u8; 6];
+        out.read_exact(&mut line).expect("wait READY from child");
+        assert_eq!(&line, b"READY\n");
+        std::thread::spawn(move || {
+            let _keep_out = out;
+            child.wait()
+        })
+    }
 }
 
 /// 在 POSIX `sh` 侧通过 `mktemp -d` 创建、析构时通过 `rm -rf` 清理的真实临时目录。
