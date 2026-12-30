@@ -87,7 +87,7 @@ pub fn empty_reason(
 
 /// 搜索：命令文字里含有搜索词（子串、不分大小写）；搜索词是空的或全是空白就是全部。
 /// 搜索词不去掉首尾空白：命令里的空格有意义（`git ` 和 `git` 不是一回事）。
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub fn filter<'a>(entries: &'a [HistoryHit], query: &str) -> Vec<&'a HistoryHit> {
     if query.trim().is_empty() {
         return entries.iter().collect();
