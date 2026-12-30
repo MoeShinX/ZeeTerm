@@ -261,6 +261,7 @@ pub fn build_rsync_command(params: &RsyncCommandParams) -> Result<String, Reason
         format!("--timeout={timeout_secs}"),
         "--info=progress2".to_owned(),
         "--outbuf=N".to_owned(),
+        format!("--out-format={}", shell_quote("__ZT_OUT=%n")),
     ];
 
     if params.preserve.preserve_mtime {
@@ -383,6 +384,7 @@ mod tests {
             "--timeout=30",
             "--info=progress2",
             "--outbuf=N",
+            "--out-format='__ZT_OUT=%n'",
             "-t",
             "-p",
             "--chmod=ug-s,-t",

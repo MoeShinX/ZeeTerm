@@ -443,6 +443,7 @@ struct UiFakeDirectHost {
     closed: AtomicBool,
     mode: Mutex<UiFakeMode>,
     fs: Mutex<BTreeMap<String, MemNode>>,
+    write_clock: std::sync::atomic::AtomicI64,
     procs: Mutex<Vec<(u32, String)>>,
     next_pid: Mutex<u32>,
     peer: Mutex<Option<Weak<UiFakeDirectHost>>>,
@@ -476,6 +477,7 @@ impl UiFakeDirectHost {
             closed: AtomicBool::new(false),
             mode: Mutex::new(UiFakeMode::Normal),
             fs: Mutex::new(fs),
+            write_clock: std::sync::atomic::AtomicI64::new(100),
             procs: Mutex::new(Vec::new()),
             next_pid: Mutex::new(4000),
             peer: Mutex::new(None),
@@ -503,13 +505,14 @@ impl UiFakeDirectHost {
                 ctime: 10,
             });
         }
+        let tick = self.write_clock.fetch_add(1, Ordering::SeqCst);
         fs.insert(
             norm.clone(),
             MemNode {
                 kind: EntryKindTag::File,
                 bytes: bytes.to_vec(),
-                mtime: 100,
-                ctime: 100,
+                mtime: tick,
+                ctime: tick,
             },
         );
         drop(fs);
@@ -990,6 +993,10 @@ impl DirectHost for UiFakeDirectHost {
                                 continue;
                             }
                             peer.put_file(&dp, &n.bytes);
+                            on_chunk(
+                                ExecStreamKind::Stdout,
+                                format!("__ZT_OUT={rel}\n").as_bytes(),
+                            );
                         }
                         _ => {}
                     }

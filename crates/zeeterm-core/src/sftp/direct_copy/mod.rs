@@ -57,7 +57,10 @@ pub use probe::{
     DirectEndpointSpec, DirectProbeOutcome, DirectProbeReport, DirectRoute, DirectRouteCache,
     DirectionAttempt, HostPrerequisites, RsyncVersion, DIRECT_CACHE_TTL, DIRECT_PROBE_BUDGET,
 };
-pub use progress::{classify_rsync_exit, ProgressFrame, ProgressStreamEvent, ProgressStreamParser};
+pub use progress::{
+    classify_rsync_exit, unescape_rsync_out_format, ProgressFrame, ProgressStreamEvent,
+    ProgressStreamParser,
+};
 pub use session::{
     stop_task_processes_on_host, DirectCopySession, DirectJobSnapshot, DirectJobState,
     DirectTransferInput, ProcessStopStatus, RemoteTreeEntry, DEFAULT_TERM_GRACE,
