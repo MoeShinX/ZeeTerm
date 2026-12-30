@@ -456,6 +456,7 @@ struct UiFakeDirectHost {
     next_pid: Mutex<u32>,
     peer: Mutex<Option<Weak<UiFakeDirectHost>>>,
     mirror_local_root: Option<std::path::PathBuf>,
+    rsync_runs: std::sync::atomic::AtomicUsize,
 }
 
 impl UiFakeDirectHost {
@@ -491,6 +492,7 @@ impl UiFakeDirectHost {
             next_pid: Mutex::new(4000),
             peer: Mutex::new(None),
             mirror_local_root: mirror_root,
+            rsync_runs: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -901,6 +903,7 @@ impl DirectHost for UiFakeDirectHost {
             }
 
             let tag = unquote_var(script, "ZT_TASK=").unwrap();
+            self.rsync_runs.fetch_add(1, Ordering::SeqCst);
             let peer = self
                 .peer
                 .lock()
@@ -1674,4 +1677,149 @@ fn h6_ui_remove_keeps_row_and_locks_when_process_stop_fails(cx: &mut TestAppCont
             .try_acquire_remote(&target_key, "/stuck.bin")
             .is_ok()
     );
+}
+
+// ---- U80 审核复现 ----
+
+fn review_state(r: &SftpDemo) -> Option<DirectJobState> {
+    r.transfers
+        .first()
+        .and_then(|row| row.direct.as_ref())
+        .map(|m| m.state.clone())
+}
+
+fn review_reconnect_right(h: &mut DirectDualHarness<'_>) {
+    h.host_right.closed.store(false, Ordering::SeqCst);
+    let (right, host) = (h.right.clone(), Arc::clone(&h.host_right));
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            v.set_test_direct_endpoint(
+                host,
+                DirectEndpointSpec {
+                    label: "db-1".to_owned(),
+                    saved_host: "10.20.1.12".to_owned(),
+                    saved_port: 22,
+                    username: "deploy".to_owned(),
+                },
+            );
+            v.resume_unknown_direct_jobs_if_connected(cx);
+        });
+    });
+}
+
+/// H1（界面）：传输中断线再连上，没点过取消，应当传完。
+#[::gpui::test]
+fn review_h1_ui_reconnect_without_cancel_finishes(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-rv1-l"),
+        InProcServer::start("u80-rv1-r"),
+    );
+    s_left.root.write("rv1.bin", b"part1");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.host_left.put_file("/rv1.bin", b"part1");
+    h.click_direct_to_right("rv1.bin");
+    h.wait("传输中", |r, _| {
+        review_state(r) == Some(DirectJobState::Transferring)
+    });
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    h.wait("状态未知", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    std::thread::sleep(Duration::from_millis(200));
+    review_reconnect_right(&mut h);
+    h.wait("重连后有结果", |r, _| {
+        matches!(
+            review_state(r),
+            Some(
+                DirectJobState::Done
+                    | DirectJobState::Cancelled
+                    | DirectJobState::NeedsAttention(_)
+            )
+        )
+    });
+    assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
+}
+
+/// H8 / H9（界面）：连接已经断了、界面还没收到断线通知时点取消，重连后绝不能继续传。
+#[::gpui::test]
+fn review_h8_ui_cancel_on_closed_connection_is_remembered(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-rv8-l"),
+        InProcServer::start("u80-rv8-r"),
+    );
+    s_left.root.write("rv8.bin", b"part1");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.host_left.put_file("/rv8.bin", b"part1");
+    h.click_direct_to_right("rv8.bin");
+    h.wait("传输中", |r, _| {
+        review_state(r) == Some(DirectJobState::Transferring)
+    });
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            let id = v.transfers[0].id;
+            v.cancel_transfer(id, cx);
+        })
+    });
+    h.wait("状态未知", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    let remembered = h.read(|r, _| {
+        let id = r.transfers[0].id;
+        r.direct_jobs[&id]
+            .session
+            .try_lock()
+            .unwrap()
+            .cancel_requested()
+    });
+    assert!(remembered, "用户点过取消，标记却没记下来");
+
+    // H9 补充：接着重连，结果必须是「已取消」，且不能启动任何新的 rsync！
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    let runs_before = h.host_left.rsync_runs.load(Ordering::SeqCst);
+    review_reconnect_right(&mut h);
+    h.wait("重连后确认停止并转为已取消", |r, _| {
+        review_state(r) == Some(DirectJobState::Cancelled)
+    });
+    assert_eq!(
+        h.host_left.rsync_runs.load(Ordering::SeqCst),
+        runs_before,
+        "记住取消后重连绝不能再跑新的 rsync"
+    );
+}
+
+/// H1（界面）：检测阶段断线，重连后不能卡在「排队中」，也不能变成「已取消」。
+#[::gpui::test]
+fn review_h1b_ui_disconnect_while_probing_recovers(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-rv9-l"),
+        InProcServer::start("u80-rv9-r"),
+    );
+    s_left.root.write("rv9.bin", b"part1");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/rv9.bin", b"part1");
+    h.click_direct_to_right("rv9.bin");
+    // 点下去的同一时刻断线：此时任务还在检测
+    assert_eq!(
+        h.read(|r, _| review_state(r)),
+        Some(DirectJobState::Probing)
+    );
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, _| v.handle_direct_disconnect()));
+    std::thread::sleep(Duration::from_millis(300));
+    review_reconnect_right(&mut h);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && h.read(|r, _| review_state(r)) != Some(DirectJobState::Done)
+    {
+        h.wait("推进事件", |_, _| true);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
 }

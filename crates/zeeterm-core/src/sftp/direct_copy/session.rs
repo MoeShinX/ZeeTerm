@@ -841,6 +841,22 @@ impl DirectCopySession {
         self.cancel_requested
     }
 
+    /// H9：用户点击取消的那一刻立即记录粘性取消意图（哪怕此时连接已断、尚未来得及走远端停进程）。
+    pub fn request_cancel(&mut self) {
+        self.cancel_requested = true;
+        self.channel_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// H1：在新一轮或重连恢复启动前分配新的通道中断开关，并与界面控制柄同步。
+    pub fn prepare_fresh_channel_cancel(&mut self) -> Arc<AtomicBool> {
+        self.channel_cancel = Arc::new(AtomicBool::new(false));
+        Arc::clone(&self.channel_cancel)
+    }
+
+    pub fn initial_snapshot_recorded(&self) -> bool {
+        self.initial_snapshot_recorded
+    }
+
     pub fn process_stop_unconfirmed(&self) -> bool {
         self.process_stop_unconfirmed
     }
@@ -965,12 +981,17 @@ impl DirectCopySession {
         self.process_stop_unconfirmed = false;
     }
 
-    /// 连接断开通知（P2「断线和重连」第 1 条）。
+    /// 连接断开通知（P2「断线和重连」第 1 条 & H1）。
+    ///
+    /// 注意：只中断当前通道（`channel_cancel`），绝不设置 `cancel_requested`！
+    /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
     pub fn mark_disconnected(&mut self) {
         self.channel_cancel.store(true, Ordering::SeqCst);
+        self.flush_attempt_touches_to_ever();
         if matches!(
             self.state,
-            DirectJobState::Probing
+            DirectJobState::Queued
+                | DirectJobState::Probing
                 | DirectJobState::Preparing
                 | DirectJobState::Transferring
                 | DirectJobState::Verifying
@@ -1086,13 +1107,18 @@ impl DirectCopySession {
             return self.state.clone();
         }
 
+        // H1：重连继续前必须换一个新的通道开关（若界面已提前调用 prepare_fresh_channel_cancel 则沿用同一把 false 开关）。
+        if self.channel_cancel.load(Ordering::SeqCst) {
+            self.channel_cancel = Arc::new(AtomicBool::new(false));
+        }
+        let is_resume = self.initial_snapshot_recorded;
         self.execute_run(
             cache,
             source_host,
             source_spec,
             target_host,
             target_spec,
-            true,
+            is_resume,
             None,
             on_progress,
         )
@@ -1144,7 +1170,9 @@ impl DirectCopySession {
             self.harvest_attempt_into_ledger(target_host).await;
         }
         self.cancel_requested = false;
-        self.channel_cancel = Arc::new(AtomicBool::new(false));
+        if self.channel_cancel.load(Ordering::SeqCst) {
+            self.channel_cancel = Arc::new(AtomicBool::new(false));
+        }
         let is_resume = self.initial_snapshot_recorded;
         Ok(self
             .execute_run(
@@ -1194,7 +1222,9 @@ impl DirectCopySession {
         on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> DirectJobState {
-        self.channel_cancel = Arc::new(AtomicBool::new(false));
+        if self.channel_cancel.load(Ordering::SeqCst) {
+            self.channel_cancel = Arc::new(AtomicBool::new(false));
+        }
         self.execute_run(
             cache,
             source_host,
@@ -1477,7 +1507,11 @@ impl DirectCopySession {
         {
             DirectProbeOutcome::Available(r) => r,
             DirectProbeOutcome::Cancelled => {
-                return self.cancel(source_host, target_host).await;
+                if self.cancel_requested {
+                    return self.cancel(source_host, target_host).await;
+                }
+                self.mark_disconnected();
+                return self.state.clone();
             }
             DirectProbeOutcome::Unavailable(rep) => {
                 if source_host.is_closed() || target_host.is_closed() {
@@ -2800,6 +2834,16 @@ impl DirectCopySession {
         self.ever_touched_dst_files.insert(dst_rel.to_owned());
     }
 
+    fn flush_attempt_touches_to_ever(&mut self) {
+        let guard = self
+            .attempt_touched_dst_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for item in guard.iter() {
+            self.ever_touched_dst_files.insert(item.clone());
+        }
+    }
+
     fn clear_attempt_tracking(&mut self) {
         self.attempt_ordered_dst_files.clear();
         self.attempt_source_stamps.clear();
@@ -3002,15 +3046,18 @@ impl DirectCopySession {
         let capture = match stream_res {
             Ok(c) => c,
             Err(_) => {
-                if self.cancel_requested || cancel_flag.load(Ordering::SeqCst) {
+                if self.cancel_requested {
                     return Err(SessionStepError::Cancelled);
                 }
                 return Err(SessionStepError::Disconnected);
             }
         };
 
-        if self.cancel_requested || capture.cancelled || cancel_flag.load(Ordering::SeqCst) {
+        if self.cancel_requested {
             return Err(SessionStepError::Cancelled);
+        }
+        if capture.cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return Err(SessionStepError::Disconnected);
         }
         if source_host.is_closed() || target_host.is_closed() {
             return Err(SessionStepError::Disconnected);
@@ -3027,6 +3074,7 @@ impl DirectCopySession {
     /// 2. 目标文件大小与本轮开始前记录的源文件大小一致；
     /// 3. 目标文件的 `(size, mtime, ctime)` 与**这一轮开始前**（`attempt_pre_targets`）不一样！
     async fn harvest_attempt_into_ledger(&mut self, target_host: &dyn DirectHost) {
+        self.flush_attempt_touches_to_ever();
         if target_host.is_closed() || self.attempt_ordered_dst_files.is_empty() {
             return;
         }
@@ -3228,7 +3276,14 @@ impl DirectCopySession {
         target_host: &dyn DirectHost,
     ) -> DirectJobState {
         match err {
-            SessionStepError::Cancelled => self.cancel(source_host, target_host).await,
+            SessionStepError::Cancelled => {
+                if self.cancel_requested {
+                    self.cancel(source_host, target_host).await
+                } else {
+                    self.mark_disconnected();
+                    self.state.clone()
+                }
+            }
             SessionStepError::Disconnected => {
                 self.mark_disconnected();
                 self.state.clone()
@@ -5946,5 +6001,18 @@ mod tests {
         );
         let exit = waiter.join().expect("join reaper").expect("wait child");
         assert!(!exit.success(), "忽略 TERM 的进程应被 KILL 终止");
+    }
+
+    /// H1：没点过取消，断线重连后应当接着传完，不能变成「已取消」。
+    #[tokio::test]
+    async fn review_h1_reconnect_without_cancel_resumes() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        let mut s = review_session("zt_h1", &["dir"], RsyncPreserveOptions::default());
+        let st = run_then_drop(&mut s, &a, &b, &[], true, false).await;
+        assert_eq!(st, DirectJobState::StatusUnknown);
+        assert!(!s.cancel_requested());
+        assert_eq!(review_reconnect(&mut s, &a, &b).await, DirectJobState::Done);
+        assert!(!s.cancel_requested());
     }
 }

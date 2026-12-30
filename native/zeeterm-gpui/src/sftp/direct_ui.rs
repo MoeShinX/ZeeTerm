@@ -157,8 +157,6 @@ pub(super) enum DirectUiMsg {
     StatusStoppingBeforeRelay,
     StatusBlockedWhileUnknown,
     StatusAbandonedTracking,
-    StatusResidualTempPrefix,
-    StatusResidualTempMiddle,
     NotCheckedLine,
     ItemsMustShareRoot,
 }
@@ -243,8 +241,6 @@ impl Msg for DirectUiMsg {
             Self::StatusStoppingBeforeRelay => "正在停止远端直传进程并清理临时文件…",
             Self::StatusBlockedWhileUnknown => "连接已断开、远端状态未知，请等待重连后再操作",
             Self::StatusAbandonedTracking => "已停止跟踪直传任务（远端服务器上可能仍在运行）",
-            Self::StatusResidualTempPrefix => "已移除直传记录；目标服务器未连接，临时目录残留在 ",
-            Self::StatusResidualTempMiddle => ":",
             Self::NotCheckedLine => "未检测（前置条件未满足或已超过总时间）",
             Self::ItemsMustShareRoot => "同一批直传的条目必须位于同一个源目录下",
         }
@@ -345,10 +341,6 @@ impl Msg for DirectUiMsg {
             Self::StatusAbandonedTracking => {
                 "Stopped tracking direct transfer (processes may still be running on the server)"
             }
-            Self::StatusResidualTempPrefix => {
-                "Removed direct transfer entry; target server is disconnected, temporary folder remains at "
-            }
-            Self::StatusResidualTempMiddle => ":",
             Self::NotCheckedLine => "Not checked (prerequisites not met or probe deadline reached)",
             Self::ItemsMustShareRoot => {
                 "Items in one direct-transfer batch must share the same source folder"
@@ -626,7 +618,10 @@ pub(super) enum DirectEvent {
 pub(super) struct DirectJobControl {
     pub(super) task_tag: String,
     pub(super) session: Arc<tokio::sync::Mutex<DirectCopySession>>,
-    pub(super) cancel_flag: Arc<AtomicBool>,
+    /// 仅在用户主动点下「取消」时置 true（H1 / H9：与断线中断通道严格分离）。
+    pub(super) user_cancelled: Arc<AtomicBool>,
+    /// 当前这一轮执行的中断开关（用户取消或断线都会置 true 以立刻打断当前排队/探测/通道）。
+    pub(super) attempt_abort: Arc<AtomicBool>,
     /// 指向 `DirectCopySession` 当前轮次的 `channel_cancel` 开关，取消/断线时无需等异步锁即可立即中断流式通道！
     pub(super) session_channel_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     pub(super) cancel_notify: Arc<Notify>,
@@ -856,7 +851,7 @@ impl SftpDemo {
             ) {
                 if let Some(ctrl) = self.direct_jobs.get_mut(&row.id) {
                     ctrl.run_gen += 1;
-                    ctrl.cancel_flag.store(true, Ordering::SeqCst);
+                    ctrl.attempt_abort.store(true, Ordering::SeqCst);
                     ctrl.session_channel_cancel
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1076,7 +1071,8 @@ impl SftpDemo {
         });
 
         let session_arc = Arc::new(tokio::sync::Mutex::new(session));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let user_cancelled = Arc::new(AtomicBool::new(false));
+        let attempt_abort = Arc::new(AtomicBool::new(false));
         let session_channel_cancel = Arc::new(Mutex::new(initial_chan_cancel));
         let cancel_notify = Arc::new(Notify::new());
         let run_gen = 1u64;
@@ -1087,7 +1083,8 @@ impl SftpDemo {
             DirectJobControl {
                 task_tag,
                 session: Arc::clone(&session_arc),
-                cancel_flag,
+                user_cancelled,
+                attempt_abort,
                 session_channel_cancel,
                 cancel_notify,
                 source_slot: source_slot_weak,
@@ -1137,7 +1134,8 @@ impl SftpDemo {
             return;
         };
         let session_arc = Arc::clone(&ctrl.session);
-        let cancel_flag = Arc::clone(&ctrl.cancel_flag);
+        let user_cancelled = Arc::clone(&ctrl.user_cancelled);
+        let attempt_abort = Arc::clone(&ctrl.attempt_abort);
         let session_chan_slot = Arc::clone(&ctrl.session_channel_cancel);
         let cancel_notify = Arc::clone(&ctrl.cancel_notify);
         let sender = self.sender.clone();
@@ -1158,23 +1156,26 @@ impl SftpDemo {
             };
             let is_resuming = run_kind != RunKind::Initial;
 
-            // 1. 获取直传独立并发名额（最多 2 个同时跑；排队期间点取消可立即唤醒退出！）
+            // 1. 获取直传独立并发名额（最多 2 个同时跑；排队期间点取消或断线可立即唤醒退出！）
             let _permit = match preacquired {
                 Some(p) => p,
                 None => {
                     tokio::select! {
                         biased;
                         _ = cancel_notify.notified() => {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                let mut s = session_arc.lock().await;
-                                let _ = s.cancel(source_ep.host.as_ref(), target_ep.host.as_ref()).await;
-                                let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
-                                    id: row_id,
-                                    run_gen,
-                                    snapshot: s.snapshot(),
-                                    pending_conflicts: Vec::new(),
-                                    is_resuming: false,
-                                }));
+                            if attempt_abort.load(Ordering::SeqCst) {
+                                if user_cancelled.load(Ordering::SeqCst) {
+                                    let mut s = session_arc.lock().await;
+                                    s.request_cancel();
+                                    let _ = s.cancel(source_ep.host.as_ref(), target_ep.host.as_ref()).await;
+                                    let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
+                                        id: row_id,
+                                        run_gen,
+                                        snapshot: s.snapshot(),
+                                        pending_conflicts: Vec::new(),
+                                        is_resuming: false,
+                                    }));
+                                }
                                 return;
                             }
                             match direct_semaphore().clone().acquire_owned().await {
@@ -1192,23 +1193,26 @@ impl SftpDemo {
                 }
             };
 
-            if cancel_flag.load(Ordering::SeqCst) {
-                let mut s = session_arc.lock().await;
-                let _ = s
-                    .cancel(source_ep.host.as_ref(), target_ep.host.as_ref())
-                    .await;
-                let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
-                    id: row_id,
-                    run_gen,
-                    snapshot: s.snapshot(),
-                    pending_conflicts: Vec::new(),
-                    is_resuming: false,
-                }));
+            if attempt_abort.load(Ordering::SeqCst) {
+                if user_cancelled.load(Ordering::SeqCst) {
+                    let mut s = session_arc.lock().await;
+                    s.request_cancel();
+                    let _ = s
+                        .cancel(source_ep.host.as_ref(), target_ep.host.as_ref())
+                        .await;
+                    let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
+                        id: row_id,
+                        run_gen,
+                        snapshot: s.snapshot(),
+                        pending_conflicts: Vec::new(),
+                        is_resuming: false,
+                    }));
+                }
                 return;
             }
 
             // 排队排到名额了：通知界面切成「正在检测能否直传」
-            {
+            let need_full_initial_probe = {
                 let s = session_arc.lock().await;
                 let mut snap = s.snapshot();
                 snap.state = DirectJobState::Probing;
@@ -1219,10 +1223,14 @@ impl SftpDemo {
                     pending_conflicts: Vec::new(),
                     is_resuming,
                 }));
-            }
+                run_kind == RunKind::Initial
+                    || (run_kind == RunKind::Reconnected
+                        && !s.initial_snapshot_recorded()
+                        && !s.cancel_requested())
+            };
 
-            // 2. 首次启动且缓存未命中时，先跑 P1 双方向完整检测：不可用时把推/拉两个方向的具体原因完整弹窗展示！
-            if run_kind == RunKind::Initial {
+            // 2. 首次启动（或检测阶段断线后重连）且缓存未命中时，先跑 P1 双方向完整检测：不可用时把推/拉两个方向的具体原因完整弹窗展示！
+            if need_full_initial_probe {
                 let cached = direct_route_cache().get(
                     source_ep.host.as_ref(),
                     target_ep.host.as_ref(),
@@ -1234,7 +1242,7 @@ impl SftpDemo {
                         &source_ep.spec,
                         target_ep.host.as_ref(),
                         &target_ep.spec,
-                        &cancel_flag,
+                        &attempt_abort,
                     )
                     .await;
                     match probe {
@@ -1247,17 +1255,20 @@ impl SftpDemo {
                             );
                         }
                         DirectProbeOutcome::Cancelled => {
-                            let mut s = session_arc.lock().await;
-                            let _ = s
-                                .cancel(source_ep.host.as_ref(), target_ep.host.as_ref())
-                                .await;
-                            let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
-                                id: row_id,
-                                run_gen,
-                                snapshot: s.snapshot(),
-                                pending_conflicts: Vec::new(),
-                                is_resuming: false,
-                            }));
+                            if user_cancelled.load(Ordering::SeqCst) {
+                                let mut s = session_arc.lock().await;
+                                s.request_cancel();
+                                let _ = s
+                                    .cancel(source_ep.host.as_ref(), target_ep.host.as_ref())
+                                    .await;
+                                let _ = sender.send(SftpEvent::Direct(DirectEvent::StateUpdated {
+                                    id: row_id,
+                                    run_gen,
+                                    snapshot: s.snapshot(),
+                                    pending_conflicts: Vec::new(),
+                                    is_resuming: false,
+                                }));
+                            }
                             return;
                         }
                         DirectProbeOutcome::Unavailable(report) => {
@@ -1288,13 +1299,26 @@ impl SftpDemo {
 
             // 3. 进入会话执行（每次正式传之前仍会重做随机 0600 文件 + boot_id 双重身份确认）
             let mut s = session_arc.lock().await;
+            if attempt_abort.load(Ordering::SeqCst) {
+                if user_cancelled.load(Ordering::SeqCst) {
+                    s.request_cancel();
+                } else {
+                    s.mark_disconnected();
+                }
+                return;
+            }
+            // H1：在进入执行前先把会话与界面手里的通道开关同步换成全新的一把！
+            *session_chan_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = s.prepare_fresh_channel_cancel();
+
             let progress_tx = sender.clone();
             let scan_tx = sender.clone();
-            let cancel_watch = Arc::clone(&cancel_flag);
+            let abort_watch = Arc::clone(&attempt_abort);
             let slot_for_progress = Arc::clone(&session_chan_slot);
 
             let on_progress = move |frame: ProgressFrame| {
-                if cancel_watch.load(Ordering::SeqCst) {
+                if abort_watch.load(Ordering::SeqCst) {
                     slot_for_progress
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1787,12 +1811,16 @@ impl SftpDemo {
             return;
         };
         ctrl.pending_conflicts.clear();
-        ctrl.cancel_flag.store(true, Ordering::SeqCst);
+        ctrl.user_cancelled.store(true, Ordering::SeqCst);
+        ctrl.attempt_abort.store(true, Ordering::SeqCst);
         ctrl.session_channel_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .store(true, Ordering::SeqCst);
         ctrl.cancel_notify.notify_waiters();
+        if let Ok(mut guard) = ctrl.session.try_lock() {
+            guard.request_cancel();
+        }
         ctrl.run_gen += 1;
         let cancel_gen = ctrl.run_gen;
         let session_arc = Arc::clone(&ctrl.session);
@@ -1816,6 +1844,8 @@ impl SftpDemo {
             let sender = self.sender.clone();
             rt.spawn(async move {
                 let mut s = session_arc.lock().await;
+                // H9：点取消的那一刻必须先在会话里记下粘性取消标记，再看两边连接是否在线！
+                s.request_cancel();
                 match (src_ep_opt, dst_ep_opt) {
                     (Some(src), Some(dst)) if !src.host.is_closed() && !dst.host.is_closed() => {
                         let _ = s.cancel(src.host.as_ref(), dst.host.as_ref()).await;
@@ -1880,7 +1910,8 @@ impl SftpDemo {
             return;
         }
 
-        ctrl.cancel_flag = Arc::new(AtomicBool::new(false));
+        ctrl.user_cancelled = Arc::new(AtomicBool::new(false));
+        ctrl.attempt_abort = Arc::new(AtomicBool::new(false));
         ctrl.cancel_notify = Arc::new(Notify::new());
         ctrl.pending_conflicts.clear();
         ctrl.run_gen += 1;
@@ -1986,7 +2017,7 @@ impl SftpDemo {
         {
             meta.switching_to_relay = true;
         }
-        ctrl.cancel_flag.store(true, Ordering::SeqCst);
+        ctrl.attempt_abort.store(true, Ordering::SeqCst);
         ctrl.session_channel_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2102,7 +2133,7 @@ impl SftpDemo {
             return;
         };
         if let Some(ctrl) = self.direct_jobs.remove(&d.job_id) {
-            ctrl.cancel_flag.store(true, Ordering::SeqCst);
+            ctrl.attempt_abort.store(true, Ordering::SeqCst);
             ctrl.session_channel_cancel
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2185,7 +2216,7 @@ impl SftpDemo {
         if let Some(meta_mut) = self.transfers[pos].direct.as_mut() {
             meta_mut.removing = true;
         }
-        ctrl.cancel_flag.store(true, Ordering::SeqCst);
+        ctrl.attempt_abort.store(true, Ordering::SeqCst);
         ctrl.session_channel_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2376,7 +2407,7 @@ impl SftpDemo {
                 return;
             };
 
-            ctrl.cancel_flag = Arc::new(AtomicBool::new(false));
+            ctrl.attempt_abort = Arc::new(AtomicBool::new(false));
             ctrl.cancel_notify = Arc::new(Notify::new());
             ctrl.run_gen += 1;
             let run_gen = ctrl.run_gen;
@@ -2432,7 +2463,7 @@ impl SftpDemo {
             else {
                 continue;
             };
-            ctrl.cancel_flag = Arc::new(AtomicBool::new(false));
+            ctrl.attempt_abort = Arc::new(AtomicBool::new(false));
             ctrl.cancel_notify = Arc::new(Notify::new());
             ctrl.run_gen += 1;
             let run_gen = ctrl.run_gen;
@@ -2475,7 +2506,7 @@ impl SftpDemo {
         )> = Vec::new();
 
         for (id, ctrl) in self.direct_jobs.drain() {
-            ctrl.cancel_flag.store(true, Ordering::SeqCst);
+            ctrl.attempt_abort.store(true, Ordering::SeqCst);
             ctrl.session_channel_cancel
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
