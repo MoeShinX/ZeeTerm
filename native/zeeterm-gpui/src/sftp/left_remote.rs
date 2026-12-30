@@ -65,7 +65,9 @@ impl Msg for LeftRemoteMsg {
             Self::KeepTransferring => "继续传输",
             Self::CancelAndSwitch => "取消并切换",
             Self::LocalSubtitle => "本机文件系统",
-            Self::RelayNotice => "两台服务器之间的文件经过本机中转，速度取决于本机网络",
+            Self::RelayNotice => {
+                "默认经本机中转。两台服务器之间已配置免密登录时，可以右键选择直传。"
+            }
         }
     }
 
@@ -87,7 +89,7 @@ impl Msg for LeftRemoteMsg {
             Self::CancelAndSwitch => "Cancel and Switch",
             Self::LocalSubtitle => "Local filesystem",
             Self::RelayNotice => {
-                "Files between two servers relay through this computer; speed depends on your local network"
+                "Transfers relay through this computer by default. When passwordless SSH login is configured between the two servers, right-click to choose Direct Transfer."
             }
         }
     }
@@ -358,11 +360,13 @@ impl SftpDemo {
             .transfers
             .iter()
             .filter(|row| {
-                !row.state.is_terminal()
+                row.direct.is_none()
+                    && !row.state.is_terminal()
                     && row.peer.as_ref().is_some_and(|peer| peer.name == peer_id)
             })
             .count();
-        left_own + right_from_left
+        let right_direct_from_left = self.count_direct_unfinished_from_peer(left.view_id, cx);
+        left_own + right_from_left + right_direct_from_left
     }
 
     /// 打开左栏来源选择器（从主机库读 SSH 主机和分组）。
@@ -479,17 +483,34 @@ impl SftpDemo {
         };
         if let Some(left) = &self.left_remote {
             let peer_id = super::paste::peer_name(left.view_id);
+            let left_view_id = left.view_id;
             let cancel_ids: Vec<_> = self
                 .transfers
                 .iter()
                 .filter(|row| {
-                    !row.state.is_terminal()
+                    row.direct.is_none()
+                        && !row.state.is_terminal()
                         && row.peer.as_ref().is_some_and(|peer| peer.name == peer_id)
                 })
                 .map(|row| row.id)
                 .collect();
             for id in cancel_ids {
                 self.cancel_transfer(id, cx);
+            }
+            let direct_cancel_ids: Vec<_> = self
+                .transfers
+                .iter()
+                .filter(|row| {
+                    row.direct.as_ref().is_some_and(|m| m.state.is_unfinished())
+                        && self
+                            .direct_jobs
+                            .get(&row.id)
+                            .is_some_and(|ctrl| ctrl.source_clip.view == left_view_id)
+                })
+                .map(|row| row.id)
+                .collect();
+            for id in direct_cancel_ids {
+                self.cancel_direct_transfer(id, cx);
             }
         }
         self.apply_left_target(prompt.target, window, cx);
@@ -1158,7 +1179,7 @@ impl SftpDemo {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(super) fn relay_notice_text() -> &'static str {
     t(LeftRemoteMsg::RelayNotice)
 }
@@ -1548,6 +1569,7 @@ mod tests {
                     server_key: Some("u@sentinel:22".to_owned()),
                     provider: None,
                     source_slot: None,
+                    direct_slot: None,
                     host_label: Some("sentinel".to_owned()),
                 },
             });

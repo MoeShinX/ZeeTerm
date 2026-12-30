@@ -49,6 +49,10 @@ pub(super) fn interrupt_rows(
 ) -> Vec<TransferId> {
     let mut interrupted = Vec::new();
     for row in rows {
+        if row.is_direct() {
+            // 直传任务断线时必须进入「状态未知，等待重连」，绝不能写成失败或已取消（见 `direct_ui::handle_direct_disconnect`）。
+            continue;
+        }
         if !row.state.is_terminal() {
             row.state = TransferState::Failed(reason.to_owned());
             row.finished.get_or_insert(now);
@@ -131,6 +135,7 @@ impl SftpDemo {
             return;
         }
         self.phase = Phase::Disconnected;
+        self.handle_direct_disconnect();
         self.stop_engine_failing_transfers();
         self.channel = None;
         self.factory = None;

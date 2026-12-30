@@ -163,32 +163,55 @@ impl SftpDemo {
             peer_transfer: None,
             hide_local_download: side == Side::Remote
                 && (self.has_left_remote() || self.is_left_child),
+            direct_clipboard: super::clip::direct_menu_info(),
+            current_server_key: if side == Side::Remote {
+                self.current_remote_server_key()
+            } else {
+                None
+            },
+            this_view_id: self.view_id,
         }
     }
 
-    /// 带对侧服务器信息的右键菜单上下文（双服务器模式下为左右两栏填入「传到右侧 / 传到左侧」的目标主机与目录）。
+    /// 带对侧服务器信息的右键菜单上下文（双服务器模式下为左右两栏填入「传到右侧 / 传到左侧」及直传的目标主机与目录）。
     pub(super) fn menu_context_with_peer(&self, side: Side, cx: &App) -> MenuContext {
         let mut ctx = self.menu_context(side);
         if side != Side::Remote {
             return ctx;
         }
+        let own_ready = self.is_ready() || self.fixture;
+        let own_key = self.current_remote_server_key();
         if self.is_left_child {
             if let Some(parent) = self.parent_peer.as_ref().and_then(|w| w.upgrade()) {
                 let p = parent.read(cx);
+                let peer_key = p.current_remote_server_key();
+                let same_server = match (&own_key, &peer_key) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => self.host_id == p.host_id,
+                };
                 ctx.peer_transfer = Some(super::menu::PeerTransferMenu {
                     to_right: true,
                     target_host: p.host_label.clone(),
                     target_dir: p.remote.path.clone(),
                     target_ready: p.is_ready() || p.fixture,
+                    source_ready: own_ready,
+                    same_server,
                 });
             }
         } else if let Some(left) = self.left_remote_entity() {
             let l = left.read(cx);
+            let peer_key = l.current_remote_server_key();
+            let same_server = match (&own_key, &peer_key) {
+                (Some(a), Some(b)) => a == b,
+                _ => self.host_id == l.host_id,
+            };
             ctx.peer_transfer = Some(super::menu::PeerTransferMenu {
                 to_right: false,
                 target_host: l.host_label.clone(),
                 target_dir: l.remote.path.clone(),
                 target_ready: l.is_ready() || l.fixture,
+                source_ready: own_ready,
+                same_server,
             });
         }
         ctx
@@ -257,6 +280,12 @@ impl SftpDemo {
                     });
                 }
             }
+            MenuAction::DirectTransferToLeft if side == Side::Remote => {
+                self.direct_transfer_to_peer(false, &entries, cx);
+            }
+            MenuAction::DirectTransferToRight if side == Side::Remote => {
+                self.direct_transfer_to_peer(true, &entries, cx);
+            }
             MenuAction::DownloadTo => self.open_download_to(entries, window, cx),
             MenuAction::Copy => self.copy_selection(side, &entries),
             MenuAction::Paste => {
@@ -268,6 +297,12 @@ impl SftpDemo {
                     _ => self.paste_here(side, cx),
                 }
             }
+            MenuAction::DirectPaste if side == Side::Remote => match entries.as_slice() {
+                [entry] if !blank && entry.kind == EntryKind::Dir => {
+                    self.direct_paste_into(entry.path.clone(), cx)
+                }
+                _ => self.direct_paste_here(cx),
+            },
             MenuAction::CopyPath => {
                 let text = entries
                     .iter()
@@ -376,6 +411,10 @@ impl SftpDemo {
                 self.abort_move(window, cx);
                 return;
             }
+            // 「无法直传」对话框点取消 / 按 Esc / 点遮罩：绝不自动改成中转，移除未开始的探测行。
+            Some(Dialog::DirectUnavailable(d)) => {
+                self.cancel_direct_unavailable(d.job_id);
+            }
             _ => {}
         }
         let side = self.focused_side;
@@ -394,7 +433,13 @@ impl SftpDemo {
             Some(Dialog::ExtractConflict(_)) => {
                 self.choose_extract(ConflictPolicy::SkipExisting, window, cx)
             }
-            Some(Dialog::Delete(_) | Dialog::OverwriteRename(_) | Dialog::MoveConflict(_))
+            Some(
+                Dialog::Delete(_)
+                | Dialog::OverwriteRename(_)
+                | Dialog::MoveConflict(_)
+                | Dialog::DirectUnavailable(_)
+                | Dialog::DirectAbandon(_),
+            )
             | None => {}
         }
     }

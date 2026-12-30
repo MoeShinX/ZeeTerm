@@ -28,9 +28,12 @@ pub(super) enum MenuAction {
     Transfer,
     TransferToRight,
     TransferToLeft,
+    DirectTransferToRight,
+    DirectTransferToLeft,
     DownloadTo,
     Copy,
     Paste,
+    DirectPaste,
     CopyPath,
     Rename,
     /// 同一侧内移动到别的文件夹（V2-U23）；跨侧是上传 / 下载。
@@ -54,6 +57,8 @@ pub(super) enum MenuAction {
     TransferCancel,
     TransferOpenFolder,
     TransferRemove,
+    TransferSwitchToRelay,
+    TransferAbandonTracking,
 }
 
 impl MenuAction {
@@ -71,9 +76,12 @@ impl MenuAction {
             },
             Self::TransferToRight => IconName::ArrowRight.into(),
             Self::TransferToLeft => IconName::ArrowLeft.into(),
+            Self::DirectTransferToRight => Ico::ArrowRightToLine.into(),
+            Self::DirectTransferToLeft => Ico::ArrowLeftToLine.into(),
             Self::DownloadTo => Ico::Download.into(),
             Self::Copy | Self::CopyPath => IconName::Copy.into(),
             Self::Paste => Ico::ClipboardPaste.into(),
+            Self::DirectPaste => Ico::Zap.into(),
             Self::Rename => Ico::Pencil.into(),
             Self::MoveTo => Ico::FolderInput.into(),
             Self::Delete => Ico::Trash.into(),
@@ -93,6 +101,8 @@ impl MenuAction {
             Self::TransferCancel => IconName::CircleX.into(),
             Self::TransferOpenFolder => Ico::FolderOpen.into(),
             Self::TransferRemove => IconName::Close.into(),
+            Self::TransferSwitchToRelay => Ico::ArrowLeftRight.into(),
+            Self::TransferAbandonTracking => Ico::Unplug.into(),
         }
     }
 }
@@ -187,6 +197,8 @@ pub(super) struct PeerTransferMenu {
     pub(super) target_host: String,
     pub(super) target_dir: String,
     pub(super) target_ready: bool,
+    pub(super) source_ready: bool,
+    pub(super) same_server: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +221,12 @@ pub(super) struct MenuContext {
     pub(super) peer_transfer: Option<PeerTransferMenu>,
     /// 左栏不是本地（而是另一台服务器）时，不提供「下载到本地」，只提供「下载到…」。
     pub(super) hide_local_download: bool,
+    /// 应用内剪贴板的直传元信息（U80：判断剪贴板是否来自另一台已连接的服务器）。
+    pub(super) direct_clipboard: Option<super::direct_ui::DirectClipMenuInfo>,
+    /// 当前远端栏的 `server_key`（`user@host:port`）。
+    pub(super) current_server_key: Option<String>,
+    /// 当前文件视图的 `view_id`。
+    pub(super) this_view_id: u64,
 }
 
 fn item(
@@ -326,6 +344,59 @@ pub(super) fn paste_reason(context: &MenuContext) -> Option<String> {
         _ if context.current_dir.is_empty() => Some(dir_missing(context.side)),
         _ => None,
     }
+}
+
+pub(super) const fn direct_paste_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+Shift+V"
+    } else {
+        "Ctrl+Shift+V"
+    }
+}
+
+/// 「直传粘贴」为什么不可用；`None` = 可以（P4 第 1 条：只有剪贴板里的内容来自另一台服务器时才可用，否则变灰并说明原因）。
+pub(super) fn direct_paste_reason(context: &MenuContext) -> Option<String> {
+    use super::direct_ui::DirectUiMsg;
+    if context.side != Side::Remote {
+        return Some(t(DirectUiMsg::MenuReasonRemoteOnly).to_owned());
+    }
+    if !context.features.clipboard {
+        return Some(feature_pending().to_owned());
+    }
+    match context.connection {
+        ConnectionState::Connecting => return Some(t(super::SftpMsg::MenuConnecting).to_owned()),
+        ConnectionState::Down => return Some(t(super::SftpMsg::MenuNotConnected).to_owned()),
+        ConnectionState::Connected => {}
+    }
+    if context.current_dir.is_empty() {
+        return Some(dir_missing(Side::Remote));
+    }
+    let info = match (&context.direct_clipboard, context.clipboard) {
+        (Some(info), _) if info.count > 0 => info,
+        (_, None | Some((_, 0))) | (Some(_), _) => {
+            return Some(t(super::SftpMsg::MenuClipboardEmpty).to_owned());
+        }
+        (None, Some((Side::Local, _))) => {
+            return Some(t(DirectUiMsg::MenuReasonLocalClipboard).to_owned());
+        }
+        (None, Some((Side::Remote, _))) => {
+            return Some(t(super::SftpMsg::MenuClipboardEmpty).to_owned());
+        }
+    };
+    if info.side != Side::Remote {
+        return Some(t(DirectUiMsg::MenuReasonLocalClipboard).to_owned());
+    }
+    let same_server = match (&info.server_key, &context.current_server_key) {
+        (Some(src), Some(dst)) => src == dst,
+        _ => context.this_view_id != 0 && info.view_id == context.this_view_id,
+    };
+    if same_server {
+        return Some(t(DirectUiMsg::MenuReasonSameServerPaste).to_owned());
+    }
+    if !info.source_connected {
+        return Some(t(DirectUiMsg::MenuReasonSourceDisconnected).to_owned());
+    }
+    None
 }
 
 fn dir_missing(side: Side) -> String {
@@ -461,6 +532,14 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
         paste_reason(context),
         Some("Ctrl+V"),
     );
+    let direct_paste = is_remote.then(|| {
+        item(
+            MenuAction::DirectPaste,
+            t(super::direct_ui::DirectUiMsg::MenuDirectPaste),
+            direct_paste_reason(context),
+            Some(direct_paste_shortcut()),
+        )
+    });
     let refresh = item(
         MenuAction::Refresh,
         t(super::SftpMsg::MenuRefresh),
@@ -481,7 +560,12 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
     );
 
     if context.blank {
-        let mut nodes = vec![paste, MenuNode::Separator, new_menu];
+        let mut nodes = vec![paste];
+        if let Some(dp) = direct_paste {
+            nodes.push(dp);
+        }
+        nodes.push(MenuNode::Separator);
+        nodes.push(new_menu);
         if is_remote {
             let upload_reason = match context.connection {
                 ConnectionState::Connecting => Some(t(super::SftpMsg::MenuConnecting).to_owned()),
@@ -578,15 +662,19 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
     }
     nodes.push(MenuNode::Separator);
     if is_remote && let Some(peer) = &context.peer_transfer {
-        let (action, label) = if peer.to_right {
+        let (action, label, direct_action, direct_label) = if peer.to_right {
             (
                 MenuAction::TransferToRight,
                 t(super::SftpMsg::MenuTransferToRight),
+                MenuAction::DirectTransferToRight,
+                t(super::direct_ui::DirectUiMsg::MenuDirectToRight),
             )
         } else {
             (
                 MenuAction::TransferToLeft,
                 t(super::SftpMsg::MenuTransferToLeft),
+                MenuAction::DirectTransferToLeft,
+                t(super::direct_ui::DirectUiMsg::MenuDirectToLeft),
             )
         };
         let peer_reason = if !peer.target_ready {
@@ -596,9 +684,24 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
         } else {
             transfer_reason.clone()
         };
+        let direct_peer_reason = if !peer.target_ready || !peer.source_ready {
+            Some(t(super::SftpMsg::MenuNotConnected).to_owned())
+        } else if peer.same_server {
+            Some(t(super::direct_ui::DirectUiMsg::MenuReasonSameServerPeer).to_owned())
+        } else if peer.target_dir.trim().is_empty() {
+            Some(t(super::SftpMsg::MenuEnterDir).to_owned())
+        } else {
+            transfer_reason.clone()
+        };
         let hint = (!peer.target_dir.trim().is_empty())
             .then(|| format!("{}:{}", peer.target_host, peer.target_dir));
-        nodes.push(item_with_hint(action, label, hint, peer_reason));
+        nodes.push(item_with_hint(action, label, hint.clone(), peer_reason));
+        nodes.push(item_with_hint(
+            direct_action,
+            direct_label,
+            hint,
+            direct_peer_reason,
+        ));
     }
     if !(is_remote && context.hide_local_download) {
         nodes.push(item(
@@ -623,14 +726,17 @@ pub(super) fn build_menu(context: &MenuContext) -> Vec<MenuNode> {
     nodes.push(MenuNode::Separator);
     nodes.extend(archive_nodes(context));
     nodes.push(MenuNode::Separator);
+    nodes.push(item(
+        MenuAction::Copy,
+        t(super::SftpMsg::MenuCopy),
+        copy_reason,
+        Some("Ctrl+C"),
+    ));
+    nodes.push(paste);
+    if let Some(dp) = direct_paste {
+        nodes.push(dp);
+    }
     nodes.extend([
-        item(
-            MenuAction::Copy,
-            t(super::SftpMsg::MenuCopy),
-            copy_reason,
-            Some("Ctrl+C"),
-        ),
-        paste,
         item(
             MenuAction::CopyPath,
             t(super::SftpMsg::MenuCopyPath),
@@ -757,6 +863,44 @@ pub(super) fn build_transfer_menu(
     nodes
 }
 
+/// 直传队列行的右键菜单（绝不出现暂停按钮；`StatusUnknown` 期间只允许「不再跟踪」，禁止重试、改中转和移除）。
+pub(super) fn build_direct_transfer_menu(meta: &super::direct_ui::DirectRowMeta) -> Vec<MenuNode> {
+    use super::direct_ui::DirectUiMsg;
+    if meta.switching_to_relay {
+        return Vec::new();
+    }
+    let mut nodes = Vec::new();
+    let mut add = |action, label: &str| nodes.push(item(action, label, None, None));
+    if meta.state.can_retry() && !meta.waiting_conflict {
+        add(MenuAction::TransferRetry, t(DirectUiMsg::MenuRetryDirect));
+    }
+    if meta.state.can_switch_to_relay() && !meta.waiting_conflict {
+        add(
+            MenuAction::TransferSwitchToRelay,
+            t(DirectUiMsg::MenuUseLocalRelay),
+        );
+    }
+    if meta.is_live_cancellable() {
+        add(
+            MenuAction::TransferCancel,
+            t(super::SftpMsg::MenuTransferCancel),
+        );
+    }
+    if meta.state.can_abandon_tracking() {
+        add(
+            MenuAction::TransferAbandonTracking,
+            t(DirectUiMsg::MenuAbandonTracking),
+        );
+    }
+    if meta.state.can_remove() && !meta.waiting_conflict {
+        add(
+            MenuAction::TransferRemove,
+            t(super::SftpMsg::MenuTransferRemove),
+        );
+    }
+    nodes
+}
+
 #[cfg(test)]
 mod tests {
     use zeeterm_core::sftp::archive::ArchiveCaps;
@@ -804,6 +948,9 @@ mod tests {
             terminal_unavailable_reason: None,
             peer_transfer: None,
             hide_local_download: false,
+            direct_clipboard: None,
+            current_server_key: Some("ops@server-b:22".to_owned()),
+            this_view_id: 2,
         }
     }
 
@@ -835,7 +982,15 @@ mod tests {
         let remote = build_menu(&context(Side::Remote, true, vec![]));
         assert_eq!(
             labels(&remote),
-            ["粘贴", "新建", "上传", "刷新", "重新连接", "属性"]
+            [
+                "粘贴",
+                "直传粘贴",
+                "新建",
+                "上传",
+                "刷新",
+                "重新连接",
+                "属性"
+            ]
         );
         // 粘贴这一步还没接上：置灰并写明；属性可用（当前目录自己）；已连接时「重新连接」置灰。
         assert_eq!(
@@ -1019,6 +1174,7 @@ mod tests {
                 "下载到…",
                 "复制",
                 "粘贴",
+                "直传粘贴",
                 "复制路径",
                 "重命名",
                 "移动到…",
@@ -1554,6 +1710,8 @@ mod tests {
             target_host: "db-1".to_owned(),
             target_dir: "/data".to_owned(),
             target_ready: true,
+            source_ready: true,
+            same_server: false,
         });
         left_ctx.hide_local_download = true;
         let left_nodes = build_menu(&left_ctx);
@@ -1570,6 +1728,19 @@ mod tests {
             }
             other => panic!("缺少传到右侧：{other:?}"),
         }
+        match find(&left_nodes, MenuAction::DirectTransferToRight) {
+            Some(MenuNode::Item {
+                label,
+                hint,
+                reason,
+                ..
+            }) => {
+                assert_eq!(label, "直传到右侧");
+                assert_eq!(hint.as_deref(), Some("db-1:/data"));
+                assert_eq!(reason, &None);
+            }
+            other => panic!("缺少直传到右侧：{other:?}"),
+        }
         assert!(
             find(&left_nodes, MenuAction::Transfer).is_none(),
             "双服务器模式下不该出现「下载到本地」"
@@ -1582,6 +1753,8 @@ mod tests {
             target_host: "web-1".to_owned(),
             target_dir: "/srv".to_owned(),
             target_ready: false,
+            source_ready: true,
+            same_server: false,
         });
         right_ctx.hide_local_download = true;
         let right_nodes = build_menu(&right_ctx);
@@ -1617,9 +1790,12 @@ mod icon_tests {
             Transfer,
             TransferToRight,
             TransferToLeft,
+            DirectTransferToRight,
+            DirectTransferToLeft,
             DownloadTo,
             Copy,
             Paste,
+            DirectPaste,
             CopyPath,
             Rename,
             MoveTo,
@@ -1638,6 +1814,8 @@ mod icon_tests {
             TransferPause,
             TransferResume,
             TransferCancel,
+            TransferSwitchToRelay,
+            TransferAbandonTracking,
         ] {
             // `icon` 是穷尽的 match，新加的动作不给图标编译不过；这里确认两栏都能取到。
             let _ = action.icon(Side::Local);

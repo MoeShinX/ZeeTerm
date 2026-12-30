@@ -46,6 +46,9 @@ pub(super) fn paste_block_reason(side: Side, target_dir: &str) -> Option<String>
         terminal_unavailable_reason: None,
         peer_transfer: None,
         hide_local_download: false,
+        direct_clipboard: None,
+        current_server_key: None,
+        this_view_id: 0,
     })
 }
 
@@ -61,9 +64,10 @@ impl SftpDemo {
     pub(super) fn remote_clip_source(&self) -> ClipSource {
         ClipSource {
             view: self.view_id,
-            server_key: self.channel.as_ref().map(|c| c.server_key().to_owned()),
+            server_key: self.current_remote_server_key(),
             provider: self.provider.as_ref().map(Arc::downgrade),
             source_slot: Some(Arc::downgrade(&self.live_peer)),
+            direct_slot: Some(Arc::downgrade(&self.direct_endpoint)),
             host_label: Some(self.host_label.clone()),
         }
     }
@@ -110,6 +114,7 @@ impl SftpDemo {
                 server_key: None,
                 provider: None,
                 source_slot: None,
+                direct_slot: None,
                 host_label: None,
             }
         };

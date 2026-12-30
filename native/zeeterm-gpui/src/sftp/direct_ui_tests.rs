@@ -1,0 +1,1559 @@
+//! U80 P4 界面与统一传输队列单元测试：
+//! - 入口可用性与置灰原因（「直传粘贴」`Ctrl+Shift+V` / `Cmd+Shift+V`、「直传到左侧 / 右侧」）；
+//! - 探测失败与传输中途失败绝不自动退回本机中转；改用中转前先停远端进程并清理直传临时目录；
+//! - 取消中 / 已取消 / 状态未知三种显示与操作限制（状态未知期间禁重试/改中转/移除/清除历史，「不再跟踪」需二次确认）；
+//! - 与本机中转任务混排、U78 分组与表头计数、无暂停按钮、直传独立 2 并发名额、7 种顶层同名冲突面板选择。
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use ::gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use zeeterm_core::error::{Reason, reason_keys as rk};
+use zeeterm_core::sftp::direct_copy::{
+    DirectDirection, DirectEndpointSpec, DirectHost, DirectJobState, EntryKindTag,
+};
+use zeeterm_core::sftp::path as remote_path;
+use zeeterm_core::sftp::transfer::lock::TargetLocks;
+use zeeterm_core::sftp::transfer::{Direction, TransferState};
+use zeeterm_core::ssh::BoxFuture;
+use zeeterm_core::ssh::connection::{ExecCapture, ExecStreamCapture, ExecStreamKind};
+
+use super::dialogs::Dialog;
+use super::direct_ui::{
+    DirectClipMenuInfo, DirectRowMeta, DirectUiConflictAction, direct_route_cache,
+};
+use super::menu::{
+    ArchiveMenuState, ConnectionState, MenuAction, MenuContext, MenuFeatures, MenuNode,
+    PeerTransferMenu, Side, build_direct_transfer_menu, build_menu, direct_paste_reason,
+    direct_paste_shortcut,
+};
+use super::model::{Entry, EntryKind};
+use super::queue::{QueueCounts, QueueGroup, RowFacts, group_rows, is_history_row, row_group};
+use super::transfer::{clear_history_rows, remove_single_row};
+use super::{Phase, SftpDemo, TransferRow};
+use crate::error_text::reason_text;
+use crate::ssh_backend::{SshSessionFactory, runtime};
+use crate::test_sftp_server::{Options, TempRoot, spawn};
+use crate::test_ssh_server::connect_trusting;
+
+fn sample_entry(name: &str, kind: EntryKind) -> Entry {
+    Entry {
+        name: name.to_owned(),
+        path: format!("/srv/{name}"),
+        kind,
+        target_kind: None,
+        link_target: None,
+        size: Some(128),
+        mtime: None,
+        permissions: Some(0o644),
+        owner: Some("deploy".to_owned()),
+        hidden: false,
+        name_is_utf8: true,
+    }
+}
+
+fn base_remote_menu_ctx(blank: bool, entries: Vec<Entry>) -> MenuContext {
+    MenuContext {
+        side: Side::Remote,
+        blank,
+        entries,
+        current_dir: "/srv/data".to_owned(),
+        clipboard: None,
+        features: MenuFeatures {
+            builtin_editor: true,
+            clipboard: true,
+            properties: true,
+        },
+        archive: Some(ArchiveMenuState::Pending),
+        connection: ConnectionState::Connected,
+        terminal_unavailable_reason: None,
+        peer_transfer: None,
+        hide_local_download: false,
+        direct_clipboard: None,
+        current_server_key: Some("deploy@db-1:22".to_owned()),
+        this_view_id: 20,
+    }
+}
+
+fn find_menu_item(nodes: &[MenuNode], action: MenuAction) -> Option<&MenuNode> {
+    nodes.iter().find_map(|n| match n {
+        MenuNode::Item { action: a, .. } if *a == action => Some(n),
+        MenuNode::Submenu { children, .. } => find_menu_item(children, action),
+        _ => None,
+    })
+}
+
+#[test]
+fn direct_paste_and_direct_peer_menu_availability_and_reasons() {
+    // 1. 剪贴板为空 -> 置灰并写明「剪贴板是空的」
+    let mut ctx = base_remote_menu_ctx(true, Vec::new());
+    assert!(direct_paste_reason(&ctx).is_some());
+    let blank_nodes = build_menu(&ctx);
+    match find_menu_item(&blank_nodes, MenuAction::DirectPaste) {
+        Some(MenuNode::Item {
+            shortcut, reason, ..
+        }) => {
+            assert_eq!(*shortcut, Some(direct_paste_shortcut()));
+            assert!(reason.as_deref().unwrap_or("").contains("剪贴板"));
+        }
+        other => panic!("缺少直传粘贴项：{other:?}"),
+    }
+
+    // 2. 剪贴板来自本地 -> 置灰并说明是本地文件
+    ctx.clipboard = Some((Side::Local, 1));
+    ctx.direct_clipboard = Some(DirectClipMenuInfo {
+        side: Side::Local,
+        count: 1,
+        server_key: None,
+        view_id: 10,
+        source_connected: true,
+    });
+    let r_local = direct_paste_reason(&ctx).expect("本地剪贴板不可直传");
+    assert!(
+        r_local.contains("本地") || r_local.contains("local"),
+        "{r_local}"
+    );
+
+    // 3. 剪贴板来自同一台服务器 -> 置灰并说明同一台服务器请用普通粘贴
+    ctx.clipboard = Some((Side::Remote, 1));
+    ctx.direct_clipboard = Some(DirectClipMenuInfo {
+        side: Side::Remote,
+        count: 1,
+        server_key: Some("deploy@db-1:22".to_owned()),
+        view_id: 21,
+        source_connected: true,
+    });
+    let r_same = direct_paste_reason(&ctx).expect("同一台服务器不可直传");
+    assert!(
+        r_same.contains("同一台") || r_same.contains("same server"),
+        "{r_same}"
+    );
+
+    // 4. 剪贴板来自另一台服务器但源已断开 -> 置灰并说明源未连接
+    ctx.direct_clipboard = Some(DirectClipMenuInfo {
+        side: Side::Remote,
+        count: 2,
+        server_key: Some("deploy@web-1:22".to_owned()),
+        view_id: 11,
+        source_connected: false,
+    });
+    let r_src_down = direct_paste_reason(&ctx).expect("源断开不可直传");
+    assert!(
+        r_src_down.contains("未连接") || r_src_down.contains("not connected"),
+        "{r_src_down}"
+    );
+
+    // 5. 剪贴板来自另一台已连接服务器、目标也已连接且有当前目录 -> 可用！
+    ctx.direct_clipboard.as_mut().unwrap().source_connected = true;
+    assert_eq!(direct_paste_reason(&ctx), None);
+
+    // 目标断开或无当前目录 -> 置灰
+    let mut down_ctx = ctx.clone();
+    down_ctx.connection = ConnectionState::Down;
+    assert!(direct_paste_reason(&down_ctx).is_some());
+    let mut empty_dir_ctx = ctx.clone();
+    empty_dir_ctx.current_dir.clear();
+    assert!(direct_paste_reason(&empty_dir_ctx).is_some());
+
+    // 本地栏右键菜单不出现「直传粘贴」
+    let mut local_ctx = ctx.clone();
+    local_ctx.side = Side::Local;
+    assert!(find_menu_item(&build_menu(&local_ctx), MenuAction::DirectPaste).is_none());
+
+    // 6. 双服务器模式：「直传到右侧 / 左侧」紧跟在「传到右侧 / 左侧」下方；同机或未连接时置灰
+    let mut dual_ctx =
+        base_remote_menu_ctx(false, vec![sample_entry("app.tar.gz", EntryKind::File)]);
+    dual_ctx.peer_transfer = Some(PeerTransferMenu {
+        to_right: true,
+        target_host: "db-1".to_owned(),
+        target_dir: "/srv/data".to_owned(),
+        target_ready: true,
+        source_ready: true,
+        same_server: false,
+    });
+    let dual_nodes = build_menu(&dual_ctx);
+    let pos_relay = dual_nodes
+        .iter()
+        .position(|n| {
+            matches!(
+                n,
+                MenuNode::Item {
+                    action: MenuAction::TransferToRight,
+                    ..
+                }
+            )
+        })
+        .expect("传到右侧");
+    let pos_direct = dual_nodes
+        .iter()
+        .position(|n| {
+            matches!(
+                n,
+                MenuNode::Item {
+                    action: MenuAction::DirectTransferToRight,
+                    reason: None,
+                    ..
+                }
+            )
+        })
+        .expect("直传到右侧启用");
+    assert_eq!(pos_direct, pos_relay + 1, "直传到右侧紧跟在传到右侧下方");
+
+    dual_ctx.peer_transfer.as_mut().unwrap().same_server = true;
+    let same_srv_nodes = build_menu(&dual_ctx);
+    match find_menu_item(&same_srv_nodes, MenuAction::DirectTransferToRight) {
+        Some(MenuNode::Item {
+            reason: Some(why), ..
+        }) => assert!(
+            why.contains("同一台") || why.contains("same server"),
+            "{why}"
+        ),
+        other => panic!("同机双栏应置灰直传：{other:?}"),
+    }
+}
+
+fn make_direct_test_row(id: u64, dstate: DirectJobState, waiting_conflict: bool) -> TransferRow {
+    let mut row = TransferRow::new(
+        id,
+        format!("item-{id}"),
+        Direction::RemoteCopy,
+        None,
+        format!("/src/item-{id}"),
+        format!("/dst/item-{id}"),
+    );
+    row.source_host = Some("web-1".to_owned());
+    row.target_host = Some("db-1".to_owned());
+    row.total_files = 1;
+    row.total_bytes = 1024;
+    row.done_bytes = if dstate == DirectJobState::Done {
+        1024
+    } else {
+        256
+    };
+    row.speed_bps = if dstate == DirectJobState::Transferring {
+        10_000
+    } else {
+        0
+    };
+    row.state = match &dstate {
+        DirectJobState::Queued => TransferState::Queued,
+        DirectJobState::Probing | DirectJobState::Preparing => TransferState::Planning,
+        DirectJobState::Transferring | DirectJobState::Verifying | DirectJobState::Cancelling => {
+            TransferState::Running
+        }
+        DirectJobState::StatusUnknown => TransferState::WaitingReconnect,
+        DirectJobState::NeedsAttention(_) if waiting_conflict => TransferState::WaitingConflict,
+        DirectJobState::NeedsAttention(r) => TransferState::Failed(reason_text(r)),
+        DirectJobState::Done => TransferState::Done,
+        DirectJobState::Cancelled => TransferState::Cancelled,
+        DirectJobState::Skipped => TransferState::Skipped,
+    };
+    row.direct = Some(DirectRowMeta {
+        state: dstate,
+        waiting_conflict,
+        is_resuming: false,
+        switching_to_relay: false,
+        direction_used: Some(DirectDirection::Push),
+        address_used: Some("deploy@10.20.1.12:22".to_owned()),
+        percent: None,
+        verified_summary: Some("已核对数量和大小：1 个文件，共 1.0 KB".to_owned()),
+        scan_progress: None,
+        temp_dir: format!("/dst/.zeeterm-direct-tmp-zt_t_{id}"),
+        remote_started: true,
+    });
+    row
+}
+
+#[test]
+fn mixed_queue_grouping_counts_menus_and_clear_history_follow_u80_table() {
+    let mut relay_running = TransferRow::new(
+        1,
+        "relay-run.bin".to_owned(),
+        Direction::RemoteCopy,
+        None,
+        "/a/relay-run.bin".to_owned(),
+        "/b/relay-run.bin".to_owned(),
+    );
+    relay_running.state = TransferState::Running;
+    relay_running.speed_bps = 5_000;
+
+    let mut relay_done = TransferRow::new(
+        2,
+        "relay-done.bin".to_owned(),
+        Direction::Download,
+        None,
+        "/a/relay-done.bin".to_owned(),
+        "C:\\tmp\\relay-done.bin".to_owned(),
+    );
+    relay_done.state = TransferState::Done;
+    relay_done.total_files = 1;
+    relay_done.done_files = 1;
+    relay_done.total_bytes = 512;
+    relay_done.done_bytes = 512;
+
+    let rows = vec![
+        relay_running,
+        relay_done,
+        make_direct_test_row(101, DirectJobState::Probing, false),
+        make_direct_test_row(102, DirectJobState::Preparing, false),
+        make_direct_test_row(103, DirectJobState::Transferring, false),
+        make_direct_test_row(104, DirectJobState::Verifying, false),
+        make_direct_test_row(105, DirectJobState::Cancelling, false),
+        make_direct_test_row(106, DirectJobState::Queued, false),
+        make_direct_test_row(107, DirectJobState::StatusUnknown, false),
+        make_direct_test_row(
+            108,
+            DirectJobState::NeedsAttention(Reason::new(
+                rk::DIRECT_RECONNECT_TARGET_CHANGED,
+                "同名冲突",
+            )),
+            true,
+        ),
+        make_direct_test_row(
+            109,
+            DirectJobState::NeedsAttention(Reason::new(rk::DIRECT_VERIFY_MISMATCH, "核对不一致")),
+            false,
+        ),
+        make_direct_test_row(
+            110,
+            DirectJobState::NeedsAttention(Reason::new(
+                rk::DIRECT_RSYNC_PARTIAL_FAILURE,
+                "部分失败",
+            )),
+            false,
+        ),
+        make_direct_test_row(111, DirectJobState::Done, false),
+        make_direct_test_row(112, DirectJobState::Cancelled, false),
+        make_direct_test_row(113, DirectJobState::Skipped, false),
+    ];
+
+    let facts: Vec<RowFacts<'_>> = rows.iter().map(|r| r.facts()).collect();
+
+    assert_eq!(row_group(&facts[2]), QueueGroup::Active);
+    assert_eq!(row_group(&facts[3]), QueueGroup::Active);
+    assert_eq!(row_group(&facts[4]), QueueGroup::Active);
+    assert_eq!(row_group(&facts[5]), QueueGroup::Active);
+    assert_eq!(row_group(&facts[6]), QueueGroup::Active);
+    assert_eq!(row_group(&facts[7]), QueueGroup::Queued);
+    assert_eq!(row_group(&facts[8]), QueueGroup::PausedOrReconnect);
+    assert_eq!(row_group(&facts[9]), QueueGroup::Attention);
+    assert_eq!(row_group(&facts[10]), QueueGroup::Attention);
+    assert_eq!(row_group(&facts[11]), QueueGroup::Attention);
+    assert_eq!(row_group(&facts[12]), QueueGroup::History);
+    assert_eq!(row_group(&facts[13]), QueueGroup::History);
+    assert_eq!(row_group(&facts[14]), QueueGroup::History);
+
+    let counts = QueueCounts::from_rows(&facts);
+    assert_eq!(counts.active, 6);
+    assert_eq!(counts.running_speed_bps, 15_000);
+    assert_eq!(counts.waiting, 2);
+    assert_eq!(counts.needs_answer, 1);
+    assert_eq!(counts.failed, 2);
+    assert_eq!(counts.done, 2);
+    assert_eq!(counts.cancelled, 1);
+    assert_eq!(counts.skipped, 1);
+    assert_eq!(group_rows(&facts, true).history_count, 4);
+
+    for r in rows.iter().filter(|r| r.is_direct()) {
+        let menu = build_direct_transfer_menu(r.direct.as_ref().unwrap());
+        assert!(
+            !menu.iter().any(|n| matches!(
+                n,
+                MenuNode::Item {
+                    action: MenuAction::TransferPause | MenuAction::TransferResume,
+                    ..
+                }
+            )),
+            "直传行绝不能出现暂停/继续按钮：{menu:?}"
+        );
+    }
+    let unknown_menu = build_direct_transfer_menu(rows[8].direct.as_ref().unwrap());
+    assert_eq!(unknown_menu.len(), 1);
+    assert!(matches!(
+        unknown_menu[0],
+        MenuNode::Item {
+            action: MenuAction::TransferAbandonTracking,
+            ..
+        }
+    ));
+    let failed_menu = build_direct_transfer_menu(rows[11].direct.as_ref().unwrap());
+    let failed_actions: Vec<MenuAction> = failed_menu
+        .iter()
+        .filter_map(|n| match n {
+            MenuNode::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed_actions,
+        vec![
+            MenuAction::TransferRetry,
+            MenuAction::TransferSwitchToRelay,
+            MenuAction::TransferRemove,
+        ]
+    );
+
+    let mut mutable_rows = rows;
+    let mut expanded = HashSet::from([107u64, 110, 111]);
+    let cleared = clear_history_rows(&mut mutable_rows, &mut expanded, None);
+    assert_eq!(cleared, 4);
+    assert!(
+        mutable_rows
+            .iter()
+            .any(|r| r.id == 107 && !is_history_row(&r.facts())),
+        "StatusUnknown 绝不能被清除历史清掉"
+    );
+    assert!(
+        mutable_rows.iter().any(|r| r.id == 110),
+        "失败行绝不能被清除历史清掉"
+    );
+    assert!(
+        !remove_single_row(&mut mutable_rows, &mut expanded, None, 107),
+        "StatusUnknown 不能按普通终态移除"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 进程内假 DirectHost（配合真实 SftpDemo + 进程内 test_sftp_server 驱动完整 GPUI 端到端测试）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct MemNode {
+    kind: EntryKindTag,
+    bytes: Vec<u8>,
+    mtime: i64,
+    ctime: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiFakeMode {
+    Normal,
+    AuthDenied,
+    HangTransfer,
+    FailMidTransfer,
+}
+
+struct UiFakeDirectHost {
+    key: String,
+    boot_id: String,
+    home_dir: String,
+    internal_ip: String,
+    closed: AtomicBool,
+    mode: Mutex<UiFakeMode>,
+    fs: Mutex<BTreeMap<String, MemNode>>,
+    procs: Mutex<Vec<(u32, String)>>,
+    next_pid: Mutex<u32>,
+    peer: Mutex<Option<Weak<UiFakeDirectHost>>>,
+    mirror_local_root: Option<std::path::PathBuf>,
+}
+
+impl UiFakeDirectHost {
+    fn new(
+        key: &str,
+        boot_id: &str,
+        internal_ip: &str,
+        mirror_root: Option<std::path::PathBuf>,
+    ) -> Arc<Self> {
+        let mut fs = BTreeMap::new();
+        for dir in ["/", "/home", "/home/deploy"] {
+            fs.insert(
+                dir.to_owned(),
+                MemNode {
+                    kind: EntryKindTag::Dir,
+                    bytes: Vec::new(),
+                    mtime: 10,
+                    ctime: 10,
+                },
+            );
+        }
+        Arc::new(Self {
+            key: key.to_owned(),
+            boot_id: boot_id.to_owned(),
+            home_dir: "/home/deploy".to_owned(),
+            internal_ip: internal_ip.to_owned(),
+            closed: AtomicBool::new(false),
+            mode: Mutex::new(UiFakeMode::Normal),
+            fs: Mutex::new(fs),
+            procs: Mutex::new(Vec::new()),
+            next_pid: Mutex::new(4000),
+            peer: Mutex::new(None),
+            mirror_local_root: mirror_root,
+        })
+    }
+
+    fn link(a: &Arc<Self>, b: &Arc<Self>) {
+        *a.peer.lock().unwrap() = Some(Arc::downgrade(b));
+        *b.peer.lock().unwrap() = Some(Arc::downgrade(a));
+    }
+
+    fn put_file(&self, path: &str, bytes: &[u8]) {
+        let norm = remote_path::normalize(path);
+        let mut fs = self.fs.lock().unwrap();
+        let mut cur = String::new();
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            cur.push('/');
+            cur.push_str(seg);
+            fs.entry(cur.clone()).or_insert_with(|| MemNode {
+                kind: EntryKindTag::Dir,
+                bytes: Vec::new(),
+                mtime: 10,
+                ctime: 10,
+            });
+        }
+        fs.insert(
+            norm.clone(),
+            MemNode {
+                kind: EntryKindTag::File,
+                bytes: bytes.to_vec(),
+                mtime: 100,
+                ctime: 100,
+            },
+        );
+        drop(fs);
+        if let Some(root) = &self.mirror_local_root
+            && !norm.starts_with("/home/deploy/.zeeterm-direct-")
+        {
+            let rel = norm.trim_start_matches('/');
+            let local_p = root.join(rel);
+            if let Some(parent) = local_p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(local_p, bytes);
+        }
+    }
+
+    fn put_dir(&self, path: &str) {
+        let norm = remote_path::normalize(path);
+        self.fs.lock().unwrap().insert(
+            norm.clone(),
+            MemNode {
+                kind: EntryKindTag::Dir,
+                bytes: Vec::new(),
+                mtime: 100,
+                ctime: 100,
+            },
+        );
+        if let Some(root) = &self.mirror_local_root {
+            let rel = norm.trim_start_matches('/');
+            let _ = std::fs::create_dir_all(root.join(rel));
+        }
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.fs
+            .lock()
+            .unwrap()
+            .get(&remote_path::normalize(path))
+            .filter(|n| n.kind == EntryKindTag::File)
+            .map(|n| n.bytes.clone())
+    }
+
+    fn has_temp_dirs_under(&self, dir: &str) -> bool {
+        let norm = remote_path::normalize(dir);
+        let prefix = if norm == "/" {
+            "/.zeeterm-direct-tmp-".to_owned()
+        } else {
+            format!("{norm}/.zeeterm-direct-tmp-")
+        };
+        self.fs
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+    }
+
+    fn live_proc_count(&self) -> usize {
+        self.procs.lock().unwrap().len()
+    }
+}
+
+fn unquote_var(script: &str, prefix: &str) -> Option<String> {
+    let idx = script.find(prefix)?;
+    let rest = &script[idx + prefix.len()..];
+    let rest = rest.strip_prefix('\'')?;
+    let mut out = String::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if rest[i..].starts_with("'\\''") {
+                out.push('\'');
+                i += 4;
+                continue;
+            }
+            return Some(out);
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    None
+}
+
+fn ok_exec(stdout: impl Into<String>) -> ExecCapture {
+    ExecCapture {
+        stdout: stdout.into(),
+        stderr: String::new(),
+        stdout_truncated_bytes: 0,
+        stderr_truncated_bytes: 0,
+        exit_code: Some(0),
+        timed_out: false,
+        cancelled: false,
+        duration_ms: 1,
+    }
+}
+
+impl DirectHost for UiFakeDirectHost {
+    fn server_key(&self) -> &str {
+        &self.key
+    }
+
+    fn connection_epoch(&self) -> u64 {
+        1
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn exec_script<'a>(
+        &'a self,
+        script: &'a str,
+        _wait: Duration,
+        cancel: &'a AtomicBool,
+    ) -> BoxFuture<'a, Result<ExecCapture, zeeterm_core::error::ZeetermError>> {
+        Box::pin(async move {
+            if self.is_closed() {
+                return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                    rk::CONNECTION_CLOSED,
+                    "closed",
+                )));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(ExecCapture {
+                    cancelled: true,
+                    exit_code: None,
+                    ..ok_exec("")
+                });
+            }
+            if script.starts_with("# zt-op: host-prereq\n") {
+                return Ok(ok_exec(format!(
+                    "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={}\nSSH_CONN=10.20.1.1 51000 {} 22\n",
+                    self.boot_id, self.internal_ip
+                )));
+            }
+            if script.starts_with("# zt-op: write-token\n") {
+                let pos = script.find(".zeeterm-direct-id-").unwrap();
+                let name: String = script[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                let val = unquote_var(script, "printf '%s\\n' ").unwrap();
+                self.put_file(&remote_path::join(&self.home_dir, &name), val.as_bytes());
+                return Ok(ok_exec(format!("BOOT_ID={}\n", self.boot_id)));
+            }
+            if script.starts_with("# zt-op: write-ssh-cfg\n") {
+                let pos = script.find(".zeeterm-direct-ssh-").unwrap();
+                let name: String = script[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                let body = unquote_var(script, "printf '%s' ").unwrap();
+                self.put_file(&remote_path::join(&self.home_dir, &name), body.as_bytes());
+                return Ok(ok_exec(""));
+            }
+            if script.starts_with("# zt-op: remove-home-temp\n") {
+                if let Some(pos) = script.find(".zeeterm-direct-") {
+                    let name: String = script[pos..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                        .collect();
+                    let full = remote_path::join(&self.home_dir, &name);
+                    self.fs.lock().unwrap().remove(&full);
+                }
+                return Ok(ok_exec(""));
+            }
+            if script.starts_with("# zt-op: ssh-g\n") {
+                return Ok(ok_exec("proxycommand none\n"));
+            }
+            if script.starts_with("# zt-op: ssh-probe\n") {
+                if *self.mode.lock().unwrap() == UiFakeMode::AuthDenied {
+                    return Ok(ExecCapture {
+                        stdout: String::new(),
+                        stderr: "deploy@peer: Permission denied (publickey,password).\n".to_owned(),
+                        exit_code: Some(255),
+                        ..ok_exec("")
+                    });
+                }
+                let pos = script.find(".zeeterm-direct-id-").unwrap();
+                let token_name: String = script[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                let peer = self
+                    .peer
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("peer");
+                let tok = peer
+                    .read_file(&remote_path::join(&peer.home_dir, &token_name))
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                return Ok(ok_exec(format!(
+                    "REMOTE_TOKEN={tok}\nREMOTE_BOOT_ID={}\nREMOTE_RSYNC=1\n",
+                    peer.boot_id
+                )));
+            }
+            if script.starts_with("# zt-op: query-home\n") {
+                return Ok(ok_exec(format!("HOME={}\n", self.home_dir)));
+            }
+            if script.starts_with("# zt-op: realpath-boot\n") {
+                let p = remote_path::normalize(&unquote_var(script, "p=").unwrap());
+                return Ok(ok_exec(format!("REAL={p}\nBOOT={}\n", self.boot_id)));
+            }
+            if script.starts_with("# zt-op: cleanup-runner-files\n") {
+                return Ok(ok_exec(""));
+            }
+            if script.starts_with("# zt-op: check-symlink-dirs\n") {
+                return Ok(ok_exec("OK=1\n"));
+            }
+            if script.starts_with("# zt-op: prepare-temp-dir\n") {
+                let root = unquote_var(script, "root=").unwrap();
+                let tmp = unquote_var(script, "tmp=").unwrap();
+                self.put_dir(&root);
+                self.put_dir(&tmp);
+                return Ok(ok_exec("READY=1\n"));
+            }
+            if script.starts_with("# zt-op: prepare-stage-dir\n") {
+                let st = unquote_var(script, "mkdir -p -- ").unwrap();
+                self.put_dir(&st);
+                return Ok(ok_exec(""));
+            }
+            if script.starts_with("# zt-op: exclusive-mkdir\n") {
+                let d = remote_path::normalize(&unquote_var(script, "d=").unwrap());
+                let owned = unquote_var(script, "owned=").unwrap_or_default() == "1";
+                let exists = self.fs.lock().unwrap().contains_key(&d);
+                if exists {
+                    return Ok(ok_exec(if owned {
+                        "RESULT=OK\n"
+                    } else {
+                        "RESULT=TAKEN\n"
+                    }));
+                }
+                self.put_dir(&d);
+                return Ok(ok_exec("RESULT=CREATED\n"));
+            }
+            if script.starts_with("# zt-op: exclusive-link-file\n") {
+                let st = remote_path::normalize(&unquote_var(script, "st=").unwrap());
+                let fn_p = remote_path::normalize(&unquote_var(script, "fn=").unwrap());
+                let mut fs = self.fs.lock().unwrap();
+                let Some(node) = fs.remove(&st) else {
+                    return Ok(ok_exec("RESULT=MISSING_STAGE\n"));
+                };
+                if fs.contains_key(&fn_p) {
+                    return Ok(ok_exec("RESULT=TAKEN\n"));
+                }
+                let bytes = node.bytes.clone();
+                fs.insert(fn_p.clone(), node);
+                drop(fs);
+                if let Some(root) = &self.mirror_local_root {
+                    let local_p = root.join(fn_p.trim_start_matches('/'));
+                    if let Some(p) = local_p.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let _ = std::fs::write(local_p, bytes);
+                }
+                return Ok(ok_exec("RESULT=LINKED\n"));
+            }
+            if script.starts_with("# zt-op: remove-temp-dir\n") {
+                let d = remote_path::normalize(&unquote_var(script, "d=").unwrap());
+                let prefix = format!("{d}/");
+                self.fs
+                    .lock()
+                    .unwrap()
+                    .retain(|k, _| k != &d && !k.starts_with(&prefix));
+                if let Some(root) = &self.mirror_local_root {
+                    let _ = std::fs::remove_dir_all(root.join(d.trim_start_matches('/')));
+                }
+                return Ok(ok_exec("CLEANED=1\n"));
+            }
+            if script.starts_with("# zt-op: stop-task\n") {
+                let tag = unquote_var(script, "tag=").unwrap();
+                self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                return Ok(ok_exec("STOP_RESULT=STOPPED\n"));
+            }
+            if script.starts_with("# zt-op: clean-stale-temp\n") {
+                return Ok(ok_exec("STATUS=GONE\n"));
+            }
+            Ok(ok_exec(""))
+        })
+    }
+
+    fn exec_script_streaming<'a>(
+        &'a self,
+        script: &'a str,
+        _wait: Duration,
+        _tail_bytes: usize,
+        cancel: &'a AtomicBool,
+        on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ExecStreamCapture, zeeterm_core::error::ZeetermError>> {
+        Box::pin(async move {
+            if self.is_closed() {
+                return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                    rk::CONNECTION_CLOSED,
+                    "closed",
+                )));
+            }
+            if script.starts_with("# zt-op: scan-tree\n") {
+                let root = remote_path::normalize(&unquote_var(script, "root=").unwrap());
+                let tops_line = script
+                    .lines()
+                    .find(|l| l.starts_with("for item in "))
+                    .unwrap();
+                let raw_tops = &tops_line["for item in ".len()..tops_line.len() - "; do".len()];
+                let mut wanted = Vec::new();
+                let mut rest = raw_tops;
+                while let Some(i) = rest.find('\'') {
+                    let s = &rest[i..];
+                    if let Some(v) = unquote_var(s, "")
+                        && !v.is_empty()
+                    {
+                        wanted.push(v);
+                    }
+                    if let Some(e) = s[1..].find('\'') {
+                        rest = &s[1 + e + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                let root_prefix = if root == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{root}/")
+                };
+                let snap: Vec<(String, MemNode)> = self
+                    .fs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let mut out = Vec::new();
+                for (p, n) in snap {
+                    let Some(rel) = p.strip_prefix(&root_prefix) else {
+                        continue;
+                    };
+                    if rel.is_empty()
+                        || !wanted
+                            .iter()
+                            .any(|t| rel == t || rel.starts_with(&format!("{t}/")))
+                    {
+                        continue;
+                    }
+                    let code = match n.kind {
+                        EntryKindTag::File => "F",
+                        EntryKindTag::Dir => "D",
+                        EntryKindTag::Symlink => "L",
+                        EntryKindTag::Special => "S",
+                    };
+                    out.extend_from_slice(
+                        format!(
+                            "{code}\0{rel}\0{}\0{}\0{}\0",
+                            n.bytes.len(),
+                            n.mtime,
+                            n.ctime
+                        )
+                        .as_bytes(),
+                    );
+                }
+                if !out.is_empty() {
+                    on_chunk(ExecStreamKind::Stdout, &out);
+                }
+                return Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    stdout_total_bytes: out.len() as u64,
+                    stderr_total_bytes: 0,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: 1,
+                });
+            }
+
+            let tag = unquote_var(script, "ZT_TASK=").unwrap();
+            let peer = self
+                .peer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("peer");
+            let pid = {
+                let mut g = self.next_pid.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            self.procs.lock().unwrap().push((pid, tag.clone()));
+            peer.procs.lock().unwrap().push((pid + 1000, tag.clone()));
+            on_chunk(
+                ExecStreamKind::Stdout,
+                format!("__ZT_PID={pid}\n").as_bytes(),
+            );
+
+            let mode = *self.mode.lock().unwrap();
+            if mode == UiFakeMode::HangTransfer {
+                on_chunk(
+                    ExecStreamKind::Stdout,
+                    b"      1,024  50%    1.00MB/s    0:00:01 (xfr#1, to-chk=1/2)\r",
+                );
+                while !cancel.load(Ordering::SeqCst) && !self.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if self.is_closed() {
+                    return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                        rk::CONNECTION_CLOSED,
+                        "closed",
+                    )));
+                }
+                return Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    stdout_total_bytes: 32,
+                    stderr_total_bytes: 0,
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: true,
+                    duration_ms: 10,
+                });
+            }
+            if mode == UiFakeMode::FailMidTransfer {
+                return Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail:
+                        "rsync: write failed on \"/data.bin\": No space left on device (28)\n"
+                            .to_owned(),
+                    stdout_total_bytes: 0,
+                    stderr_total_bytes: 64,
+                    exit_code: Some(11),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: 5,
+                });
+            }
+
+            let hex = script
+                .lines()
+                .find(|l| l.contains("xargs -0"))
+                .and_then(|l| unquote_var(l, "printf '%s' "))
+                .unwrap();
+            let mut raw = Vec::new();
+            for chunk in hex.as_bytes().as_chunks::<2>().0 {
+                let s = std::str::from_utf8(chunk).unwrap();
+                raw.push(u8::from_str_radix(s, 16).unwrap());
+            }
+            let rels: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8(s.to_vec()).unwrap())
+                .collect();
+            let rsync_line = script
+                .lines()
+                .find(|l| l.starts_with("rsync "))
+                .unwrap()
+                .trim_end_matches(" &");
+            let after_sep = rsync_line.split(" -- ").nth(1).unwrap();
+            let src_root = unquote_var(after_sep, "").unwrap();
+            let second_start = after_sep.find("' ").unwrap() + 2;
+            let dst_spec = unquote_var(&after_sep[second_start..], "").unwrap();
+            let dst_root = dst_spec.rsplit_once(':').unwrap().1.to_owned();
+            let ignore_existing = rsync_line.contains("--ignore-existing");
+
+            for rel in &rels {
+                let sp = remote_path::join(&src_root, rel);
+                let dp = remote_path::join(&dst_root, rel);
+                let node = self
+                    .fs
+                    .lock()
+                    .unwrap()
+                    .get(&remote_path::normalize(&sp))
+                    .cloned();
+                if let Some(n) = node {
+                    match n.kind {
+                        EntryKindTag::Dir => peer.put_dir(&dp),
+                        EntryKindTag::File => {
+                            if ignore_existing && peer.read_file(&dp).is_some() {
+                                continue;
+                            }
+                            peer.put_file(&dp, &n.bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+            peer.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+            Ok(ExecStreamCapture {
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                stdout_total_bytes: 32,
+                stderr_total_bytes: 0,
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                duration_ms: 2,
+            })
+        })
+    }
+}
+
+struct InProcServer {
+    root: TempRoot,
+    kh: TempRoot,
+    addr: std::net::SocketAddr,
+}
+
+impl InProcServer {
+    fn start(tag: &str) -> Self {
+        let root = TempRoot::new(tag);
+        let kh = TempRoot::new(&format!("{tag}-kh"));
+        let addr = runtime()
+            .expect("rt")
+            .block_on(spawn(root.path().into(), 0, Options { posix_rename: true }))
+            .expect("spawn sftp");
+        Self { root, kh, addr }
+    }
+
+    fn factory(&self) -> Arc<SshSessionFactory> {
+        SshSessionFactory::from_connection(
+            runtime()
+                .expect("rt")
+                .block_on(connect_trusting(self.addr, self.kh.path())),
+        )
+    }
+}
+
+struct DirectDualHarness<'a> {
+    right: Entity<SftpDemo>,
+    left: Entity<SftpDemo>,
+    host_left: Arc<UiFakeDirectHost>,
+    host_right: Arc<UiFakeDirectHost>,
+    cx: &'a mut VisualTestContext,
+}
+
+impl<'a> DirectDualHarness<'a> {
+    fn open(cx: &'a mut TestAppContext, s_left: &InProcServer, s_right: &InProcServer) -> Self {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::settings_store::AppSettings::init_for_test(cx);
+        });
+        let f_left = s_left.factory();
+        let f_right = s_right.factory();
+        let key_left = f_left
+            .connection()
+            .identity()
+            .unwrap_or("deploy@web-1:22")
+            .to_owned();
+        let key_right = f_right
+            .connection()
+            .identity()
+            .unwrap_or("deploy@db-1:22")
+            .to_owned();
+        direct_route_cache().invalidate_host(&key_left);
+        direct_route_cache().invalidate_host(&key_right);
+
+        let host_left = UiFakeDirectHost::new(
+            &key_left,
+            "boot-web-1",
+            "10.20.1.11",
+            Some(s_left.root.path().to_path_buf()),
+        );
+        let host_right = UiFakeDirectHost::new(
+            &key_right,
+            "boot-db-1",
+            "10.20.1.12",
+            Some(s_right.root.path().to_path_buf()),
+        );
+        UiFakeDirectHost::link(&host_left, &host_right);
+
+        let (right, cx) = cx.add_window_view(|window, cx| {
+            let mut v = SftpDemo::new_embedded(window, cx, 910_101, Some(f_right), false);
+            v.host_label = "db-1".to_owned();
+            v
+        });
+        let left = cx.update(|window, cx| {
+            let label = "web-1".to_owned();
+            let child = cx.new(|cx| {
+                SftpDemo::new_left_child(
+                    window,
+                    cx,
+                    910_202,
+                    label.clone(),
+                    Some(f_left),
+                    false,
+                    false,
+                )
+            });
+            right.update(cx, |v, cx| {
+                v.attach_left_child(910_202, label, child.clone(), cx)
+            });
+            child
+        });
+
+        let mut h = Self {
+            right,
+            left,
+            host_left,
+            host_right,
+            cx,
+        };
+        h.wait("两边就绪", |r, l| {
+            r.phase == Phase::Ready && l.phase == Phase::Ready
+        });
+
+        let (hl, hr) = (Arc::clone(&h.host_left), Arc::clone(&h.host_right));
+        let (left_e, right_e) = (h.left.clone(), h.right.clone());
+        h.cx.update(|_, cx| {
+            left_e.update(cx, |v, _| {
+                v.set_test_direct_endpoint(
+                    hl,
+                    DirectEndpointSpec {
+                        label: "web-1".to_owned(),
+                        saved_host: "10.20.1.11".to_owned(),
+                        saved_port: 22,
+                        username: "deploy".to_owned(),
+                    },
+                );
+            });
+            right_e.update(cx, |v, _| {
+                v.set_test_direct_endpoint(
+                    hr,
+                    DirectEndpointSpec {
+                        label: "db-1".to_owned(),
+                        saved_host: "10.20.1.12".to_owned(),
+                        saved_port: 22,
+                        username: "deploy".to_owned(),
+                    },
+                );
+            });
+        });
+        h
+    }
+
+    fn wait(&mut self, what: &str, pred: impl Fn(&SftpDemo, &SftpDemo) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (r, l) = (self.right.clone(), self.left.clone());
+            let ok = self.cx.update(|window, cx| {
+                r.update(cx, |v, cx| v.poll_events(window, cx));
+                l.update(cx, |v, cx| v.poll_events(window, cx));
+                pred(r.read(cx), l.read(cx))
+            });
+            self.cx.run_until_parked();
+            if ok {
+                return;
+            }
+            assert!(Instant::now() <= deadline, "等待超时：{what}");
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    fn read<R>(&mut self, f: impl FnOnce(&SftpDemo, &SftpDemo) -> R) -> R {
+        let (r, l) = (self.right.clone(), self.left.clone());
+        self.cx.update(|_, cx: &mut App| f(r.read(cx), l.read(cx)))
+    }
+
+    fn click_direct_to_right(&mut self, name: &str) {
+        let left = self.left.clone();
+        self.cx.update(|window, cx| {
+            left.update(cx, |v, cx| {
+                let entry = v
+                    .remote
+                    .rows
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap_or_else(|| panic!("左栏没有 {name}"))
+                    .clone();
+                v.run_menu_action(
+                    Side::Remote,
+                    MenuAction::DirectTransferToRight,
+                    vec![entry],
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+    }
+}
+
+#[::gpui::test]
+fn probe_unavailable_opens_dialog_and_never_auto_falls_back_to_relay(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-unavail-l"),
+        InProcServer::start("u80-unavail-r"),
+    );
+    s_left.root.write("secret.bin", b"direct-or-explicit-relay");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::AuthDenied;
+    *h.host_right.mode.lock().unwrap() = UiFakeMode::AuthDenied;
+    h.host_left
+        .put_file("/secret.bin", b"direct-or-explicit-relay");
+
+    // 1. 点「直传到右侧」-> 检测失败 -> 弹「无法直传」对话框（含推/拉两个方向的原因），绝不自动跑中转！
+    h.click_direct_to_right("secret.bin");
+    h.wait("弹出无法直传对话框", |r, _| {
+        matches!(r.dialog, Some(Dialog::DirectUnavailable(_)))
+    });
+    h.read(|r, _| {
+        let Some(Dialog::DirectUnavailable(d)) = &r.dialog else {
+            panic!("应打开 DirectUnavailable 对话框");
+        };
+        assert!(!d.push_lines.is_empty(), "推方向原因不能为空");
+        assert!(!d.pull_lines.is_empty(), "拉方向原因不能为空");
+        assert!(
+            r.transfers.iter().all(|row| row.is_direct()),
+            "用户没点之前绝不能自动创建任何本机中转任务"
+        );
+    });
+    assert!(
+        !s_right.root.exists("secret.bin"),
+        "探测失败且用户未点中转时目标上绝不能有任何文件"
+    );
+
+    // 2. 用户点「取消」关闭弹窗 -> 仍然 0 个传输任务，文件不传
+    let right = h.right.clone();
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| v.close_dialog(window, cx));
+    });
+    h.read(|r, _| {
+        assert!(r.dialog.is_none());
+        assert!(r.transfers.is_empty());
+    });
+    assert!(!s_right.root.exists("secret.bin"));
+
+    // 3. 再次尝试直传 -> 弹窗后用户主动点「改用本机中转」-> 这才排进本机中转并完成传输！
+    h.click_direct_to_right("secret.bin");
+    h.wait("再次弹出无法直传对话框", |r, _| {
+        matches!(r.dialog, Some(Dialog::DirectUnavailable(_)))
+    });
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| v.confirm_direct_unavailable_relay(window, cx));
+    });
+    h.wait("本机中转完成", |r, _| {
+        r.busy.is_none()
+            && r.transfers.len() == 1
+            && !r.transfers[0].is_direct()
+            && r.transfers[0].state == TransferState::Done
+    });
+    assert_eq!(
+        s_right.root.read("secret.bin").as_deref(),
+        Some(&b"direct-or-explicit-relay"[..])
+    );
+}
+
+#[::gpui::test]
+fn cancelling_cancelled_status_unknown_and_abandon_tracking_flow(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-states-l"),
+        InProcServer::start("u80-states-r"),
+    );
+    s_left.root.write("hang1.bin", b"part1");
+    s_left.root.write("hang2.bin", b"part2");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.host_left.put_file("/hang1.bin", b"part1");
+    h.host_left.put_file("/hang2.bin", b"part2");
+
+    // 1. 正常连接下点取消：进「取消中」-> 停掉两端进程后进「已取消」
+    h.click_direct_to_right("hang1.bin");
+    h.wait("进入传输中", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| m.state == DirectJobState::Transferring)
+    });
+    let first_id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.cancel_transfer(first_id, cx));
+    });
+    h.read(|r, _| {
+        let m = r.transfers[0].direct.as_ref().unwrap();
+        assert_eq!(m.state, DirectJobState::Cancelling);
+    });
+    h.wait("两端确认退出后进已取消", |r, _| {
+        r.transfers[0]
+            .direct
+            .as_ref()
+            .is_some_and(|m| m.state == DirectJobState::Cancelled)
+    });
+    assert_eq!(h.host_left.live_proc_count(), 0);
+    assert_eq!(h.host_right.live_proc_count(), 0);
+
+    // 2. 传输中断线 -> 进「状态未知，等待重连」，期间禁重试/改中转/移除/清除历史，「不再跟踪」需二次确认才放锁移除！
+    let target_key = h.host_right.server_key().to_owned();
+    h.click_direct_to_right("hang2.bin");
+    h.wait("第二个任务进入传输中", |r, _| {
+        r.transfers
+            .get(1)
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| m.state == DirectJobState::Transferring)
+    });
+    let second_id = h.read(|r, _| r.transfers[1].id);
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/hang2.bin")
+            .is_err(),
+        "直传进行中必须占住 TargetLocks::remote()"
+    );
+
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, _| v.handle_direct_disconnect());
+    });
+    h.read(|r, _| {
+        let m = r.transfers[1].direct.as_ref().unwrap();
+        assert_eq!(m.state, DirectJobState::StatusUnknown);
+    });
+
+    // 状态未知期间：重试、改中转、移除、清除历史全部不能动这条记录，锁依然牢牢占着！
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            v.retry_transfer(second_id, cx);
+            v.switch_direct_to_relay(second_id, cx);
+            v.remove_transfer(second_id, cx);
+            v.clear_finished(cx);
+        });
+    });
+    h.read(|r, _| {
+        assert_eq!(r.transfers.len(), 1);
+        assert_eq!(r.transfers[0].id, second_id);
+        assert_eq!(
+            r.transfers[0].direct.as_ref().unwrap().state,
+            DirectJobState::StatusUnknown
+        );
+    });
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/hang2.bin")
+            .is_err(),
+        "状态未知期间绝不能提前释放 TargetLocks"
+    );
+
+    // 点「不再跟踪」-> 先弹二次确认框（还未释放锁、未移除）
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.ask_abandon_direct_tracking(second_id, window, cx)
+        });
+    });
+    h.read(|r, _| {
+        assert!(matches!(r.dialog, Some(Dialog::DirectAbandon(_))));
+        assert_eq!(r.transfers.len(), 1);
+    });
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/hang2.bin")
+            .is_err()
+    );
+
+    // 在确认框里确认「不再跟踪」-> 移除记录并释放锁！
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| v.confirm_abandon_direct_tracking(window, cx));
+    });
+    h.read(|r, _| {
+        assert!(r.dialog.is_none());
+        assert!(r.transfers.is_empty());
+    });
+    assert!(
+        TargetLocks::remote()
+            .try_acquire_remote(&target_key, "/hang2.bin")
+            .is_ok(),
+        "用户确认不再跟踪后释放本机目标锁"
+    );
+}
+
+#[::gpui::test]
+fn mid_transfer_failure_never_auto_relays_and_switch_cleans_remote_first_plus_conflict_and_concurrency(
+    cx: &mut TestAppContext,
+) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-midfail-l"),
+        InProcServer::start("u80-midfail-r"),
+    );
+    s_left.root.write("data.bin", b"fresh-data");
+    s_left.root.write("dup/new.txt", b"new-in-dup");
+    s_left.root.write("dup/same.txt", b"from-source");
+    s_right.root.write("dup/same.txt", b"keep-on-target");
+    s_left.root.write("q1.bin", b"1");
+    s_left.root.write("q2.bin", b"2");
+    s_left.root.write("q3.bin", b"3");
+
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/data.bin", b"fresh-data");
+    h.host_left.put_file("/dup/new.txt", b"new-in-dup");
+    h.host_left.put_file("/dup/same.txt", b"from-source");
+    h.host_right.put_file("/dup/same.txt", b"keep-on-target");
+    h.host_left.put_file("/q1.bin", b"1");
+    h.host_left.put_file("/q2.bin", b"2");
+    h.host_left.put_file("/q3.bin", b"3");
+
+    // 1. 传输中途失败：停在 NeedsAttention，绝不自动转中转；点「改用本机中转」先停远端进程、清临时目录，再走中转传完！
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("data.bin");
+    h.wait("中途失败停在需要处理", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| matches!(m.state, DirectJobState::NeedsAttention(_)))
+    });
+    assert!(
+        !s_right.root.exists("data.bin"),
+        "中途失败绝不能自动改走中转"
+    );
+    assert!(
+        h.host_right.has_temp_dirs_under("/"),
+        "失败后临时目录先保留给重试用"
+    );
+    assert_eq!(
+        h.host_left.live_proc_count(),
+        0,
+        "传输报错进入需要处理前已主动停掉执行机进程"
+    );
+    assert_eq!(
+        h.host_right.live_proc_count(),
+        0,
+        "传输报错进入需要处理前已主动停掉对端进程"
+    );
+
+    // 模拟两端仍有带该 ZT_TASK 的残余子进程，验证点「改用本机中转」在启动中转前也会先按 ZT_TASK 查停两端并清掉临时目录！
+    let (fail_id, fail_tag) = h.read(|r, _| {
+        let id = r.transfers[0].id;
+        let tag = r.direct_jobs[&id].task_tag.clone();
+        (id, tag)
+    });
+    h.host_left
+        .procs
+        .lock()
+        .unwrap()
+        .push((8881, fail_tag.clone()));
+    h.host_right.procs.lock().unwrap().push((8882, fail_tag));
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.switch_direct_to_relay(fail_id, cx));
+    });
+    h.wait(
+        "停掉远端并清完临时目录后由本机中转完成",
+        |r, _| {
+            r.busy.is_none()
+                && r.transfers.len() == 1
+                && !r.transfers[0].is_direct()
+                && r.transfers[0].state == TransferState::Done
+        },
+    );
+    assert_eq!(
+        h.host_left.live_proc_count(),
+        0,
+        "改用中转前必须停掉执行机进程"
+    );
+    assert_eq!(
+        h.host_right.live_proc_count(),
+        0,
+        "改用中转前必须停掉对端进程"
+    );
+    assert!(
+        !h.host_right.has_temp_dirs_under("/"),
+        "改用中转前必须清掉直传临时目录"
+    );
+    assert_eq!(
+        s_right.root.read("data.bin").as_deref(),
+        Some(&b"fresh-data"[..])
+    );
+
+    // 2. 清掉刚才的中转历史，接着验证顶层目录同名冲突面板（选「合并，同名文件跳过」）
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.clear_finished(cx));
+    });
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    h.click_direct_to_right("dup");
+    h.wait("出现顶层目录同名询问面板", |r, _| {
+        r.front_direct_conflict().is_some()
+    });
+    h.read(|r, _| {
+        let (_, c, _) = r.front_direct_conflict().unwrap();
+        assert!(c.is_dir);
+        assert_eq!(c.top_name, "dup");
+    });
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.answer_direct_conflict(DirectUiConflictAction::DirMergeSkipExisting, window, cx);
+        });
+    });
+    h.wait("目录合并跳过同名完成后进入历史", |r, _| {
+        r.transfers
+            .first()
+            .and_then(|row| row.direct.as_ref())
+            .is_some_and(|m| m.state == DirectJobState::Done)
+    });
+    assert_eq!(
+        h.host_right.read_file("/dup/new.txt").as_deref(),
+        Some(&b"new-in-dup"[..])
+    );
+    assert_eq!(
+        h.host_right.read_file("/dup/same.txt").as_deref(),
+        Some(&b"keep-on-target"[..]),
+        "同名文件按选择保留原文件"
+    );
+
+    // 3. 验证直传独立并发上限 = 2：同时发起 3 个直传任务，前 2 个进入进行中，第 3 个停在「排队」（Queued）！
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.clear_finished(cx));
+    });
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.click_direct_to_right("q1.bin");
+    h.click_direct_to_right("q2.bin");
+    h.click_direct_to_right("q3.bin");
+    h.wait("前两个跑起来、第三个排在队里", |r, _| {
+        if r.transfers.len() != 3 {
+            return false;
+        }
+        let running = r
+            .transfers
+            .iter()
+            .filter(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::Transferring)
+            })
+            .count();
+        let queued = r
+            .transfers
+            .iter()
+            .filter(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::Queued)
+            })
+            .count();
+        running == 2 && queued == 1
+    });
+
+    // 把 3 个挂起的直传任务全部取消收尾
+    let ids: Vec<u64> = h.read(|r, _| r.transfers.iter().map(|row| row.id).collect());
+    for id in ids {
+        h.cx.update(|_, cx| {
+            right.update(cx, |v, cx| v.cancel_transfer(id, cx));
+        });
+    }
+    h.wait("三个任务全部取消完毕", |r, _| {
+        r.transfers.iter().all(|row| {
+            row.direct
+                .as_ref()
+                .is_some_and(|m| m.state == DirectJobState::Cancelled)
+        })
+    });
+}

@@ -22,7 +22,9 @@ use super::dialogs::{
     OverwriteAsk, PermDialog, PropDialog, delete_description, delete_names, delete_title,
     name_taken, validate_local_dir, validate_name,
 };
-use super::menu::{MenuNode, Side, build_menu, build_transfer_menu, submenu_icon};
+use super::menu::{
+    MenuNode, Side, build_direct_transfer_menu, build_menu, build_transfer_menu, submenu_icon,
+};
 use super::model::{Entry, EntryKind};
 use super::props::{
     CalcPhase, PermBit, aggregate, bytes_text, calc_text, can_calculate, info_rows,
@@ -319,24 +321,32 @@ pub(super) fn file_menu(
 }
 
 /// 传输队列里一行的右键菜单（没有可做的操作时菜单是空的，不弹）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transfer_menu(
     menu: PopupMenu,
     direction: zeeterm_core::sftp::transfer::Direction,
     state: &zeeterm_core::sftp::transfer::TransferState,
     cancelling: bool,
+    direct_meta: Option<&super::direct_ui::DirectRowMeta>,
     id: zeeterm_core::sftp::transfer::TransferId,
     entity: &Entity<SftpDemo>,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let tokens = Tokens::current(cx);
-    let mut menu = menu.min_w(px(140.0));
-    for node in build_transfer_menu(direction, state, cancelling) {
+    let mut menu = menu.min_w(px(160.0));
+    let nodes = match direct_meta {
+        Some(meta) => build_direct_transfer_menu(meta),
+        None => build_transfer_menu(direction, state, cancelling),
+    };
+    for node in nodes {
         if let MenuNode::Item { action, label, .. } = node {
             let entity = entity.clone();
             menu = menu.item(
                 menu_kit::row(&tokens, label, action.icon(Side::Local)).on_click(
-                    move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.run_transfer_menu(action, id, cx));
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.run_transfer_menu(action, id, window, cx)
+                        });
                     },
                 ),
             );
@@ -434,6 +444,8 @@ impl SftpDemo {
             Dialog::MoveTo(d) => (520.0, self.move_body(d, tokens, cx)),
             Dialog::MoveConflict(c) => (440.0, self.move_conflict_body(c, tokens, cx)),
             Dialog::MoveSummary(r) => (480.0, self.move_summary_body(r, tokens, cx)),
+            Dialog::DirectUnavailable(d) => (520.0, self.direct_unavailable_body(d, tokens, cx)),
+            Dialog::DirectAbandon(d) => (460.0, self.direct_abandon_body(d, tokens, cx)),
         };
         let click_entity = entity.clone();
         let key_entity = entity.clone();
@@ -1108,6 +1120,146 @@ impl SftpDemo {
                     ButtonLook::Danger,
                     move |_, window, cx| {
                         ok.update(cx, |this, cx| this.confirm_overwrite_rename(window, cx));
+                    },
+                )
+                .into_any_element(),
+            ]))
+            .into_any_element()
+    }
+
+    // ---- U80：无法直传对话框（给出两个方向的具体原因 + 改用本机中转 / 取消） ----
+
+    fn direct_unavailable_body(
+        &self,
+        d: &super::direct_ui::DirectUnavailableDialog,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::direct_ui::DirectUiMsg;
+        let entity = cx.entity();
+        let (cancel, relay) = (entity.clone(), entity.clone());
+        let pair_badge = format!("{} ↔ {}", d.source_host, d.target_host);
+        let push_head = format!(
+            "{}{} → {}{}",
+            t(DirectUiMsg::UnavailableDirPushPrefix),
+            d.source_host,
+            d.target_host,
+            t(SftpMsg::ParenClose)
+        );
+        let pull_head = format!(
+            "{}{} ← {}{}",
+            t(DirectUiMsg::UnavailableDirPullPrefix),
+            d.target_host,
+            d.source_host,
+            t(SftpMsg::ParenClose)
+        );
+
+        let dir_box = |heading: String, lines: &[String]| {
+            v_flex()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded(::gpui::px(crate::app_theme::CARD_RADIUS))
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.surface)
+                .child(
+                    div()
+                        .text_xs_ui()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text)
+                        .child(heading),
+                )
+                .children(lines.iter().map(|line| {
+                    div()
+                        .text_xs_ui()
+                        .text_color(tokens.danger)
+                        .child(format!("· {line}"))
+                }))
+        };
+
+        v_flex()
+            .gap_3()
+            .child(dialog_header(
+                t(DirectUiMsg::UnavailableTitle),
+                Some(pair_badge.as_str()),
+                tokens,
+            ))
+            .child(note(t(DirectUiMsg::UnavailableIntro), tokens))
+            .child(
+                v_flex()
+                    .id("sftp-direct-unavailable-reasons")
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .child(dir_box(push_head, &d.push_lines))
+                    .child(dir_box(pull_head, &d.pull_lines)),
+            )
+            .child(note(t(DirectUiMsg::UnavailableNoTransferNote), tokens))
+            .child(buttons(vec![
+                text_button(
+                    "sftp-direct-unavail-cancel",
+                    t(SftpDialogViewMsg::Cancel),
+                    ButtonLook::Outline,
+                    move |_, window, cx| {
+                        cancel.update(cx, |this, cx| this.close_dialog(window, cx));
+                    },
+                )
+                .into_any_element(),
+                text_button(
+                    "sftp-direct-unavail-relay",
+                    t(DirectUiMsg::UseLocalRelayBtn),
+                    ButtonLook::Primary,
+                    move |_, window, cx| {
+                        relay.update(cx, |this, cx| {
+                            this.confirm_direct_unavailable_relay(window, cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            ]))
+            .into_any_element()
+    }
+
+    // ---- U80：StatusUnknown「不再跟踪」二次确认框 ----
+
+    fn direct_abandon_body(
+        &self,
+        d: &super::direct_ui::DirectAbandonDialog,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::direct_ui::DirectUiMsg;
+        let entity = cx.entity();
+        let (cancel, ok) = (entity.clone(), entity.clone());
+        let pair_badge = format!("{} → {}", d.source_host, d.target_host);
+        v_flex()
+            .gap_3()
+            .child(dialog_header(
+                t(DirectUiMsg::AbandonTitle),
+                Some(pair_badge.as_str()),
+                tokens,
+            ))
+            .child(name_list(vec![d.name.clone()], None, tokens))
+            .child(error_note(t(DirectUiMsg::AbandonBody), tokens.caution))
+            .child(buttons(vec![
+                text_button(
+                    "sftp-direct-abandon-cancel",
+                    t(SftpDialogViewMsg::Cancel),
+                    ButtonLook::Outline,
+                    move |_, window, cx| {
+                        cancel.update(cx, |this, cx| this.close_dialog(window, cx));
+                    },
+                )
+                .into_any_element(),
+                text_button(
+                    "sftp-direct-abandon-confirm",
+                    t(DirectUiMsg::AbandonConfirmBtn),
+                    ButtonLook::Danger,
+                    move |_, window, cx| {
+                        ok.update(cx, |this, cx| {
+                            this.confirm_abandon_direct_tracking(window, cx)
+                        });
                     },
                 )
                 .into_any_element(),

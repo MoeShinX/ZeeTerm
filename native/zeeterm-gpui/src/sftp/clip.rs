@@ -34,6 +34,8 @@ pub(super) struct ClipSource {
     pub(super) provider: Option<Weak<SftpChannelProvider>>,
     /// 源视图当前的活数据面槽位：源断线重连后重试跨主机任务时校验 `server_key` 并取新数据面。
     pub(super) source_slot: Option<Weak<Mutex<Option<super::paste::LivePeer>>>>,
+    /// 源视图当前的直传连接槽位（U80：判断源服务器是否在线并发起直传探测与执行）。
+    pub(super) direct_slot: Option<Weak<Mutex<Option<super::direct_ui::DirectLiveEndpoint>>>>,
     /// 源主机显示名（跨主机队列详情里写成 `web-1:/srv/a → db-1:/data/a`）。
     pub(super) host_label: Option<String>,
 }
@@ -75,6 +77,40 @@ pub(super) fn get() -> Option<ClipContent> {
 /// 剪贴板里有几项、来自哪一边（菜单置灰规则用）。
 pub(super) fn summary() -> Option<(Side, usize)> {
     lock().as_ref().map(|clip| (clip.side, clip.items.len()))
+}
+
+/// 剪贴板的直传元信息（供「直传粘贴」菜单置灰与原因提示使用）。
+pub(super) fn direct_menu_info() -> Option<super::direct_ui::DirectClipMenuInfo> {
+    let guard = lock();
+    let clip = guard.as_ref()?;
+    let direct_alive = clip
+        .source
+        .direct_slot
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        .is_some_and(|ep| !ep.host.is_closed());
+    let relay_alive = clip
+        .source
+        .source_slot
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some_and(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+    // 如果没有绑槽位（例如纯单元测试或离线夹具直接塞的 ClipSource），视为已连接以校验 server_key 规则；
+    // 绑了槽位则按真实存活状态判断。
+    let has_any_slot = clip.source.direct_slot.is_some() || clip.source.source_slot.is_some();
+    let source_connected = if has_any_slot {
+        direct_alive || relay_alive
+    } else {
+        true
+    };
+    Some(super::direct_ui::DirectClipMenuInfo {
+        side: clip.side,
+        count: clip.items.len(),
+        server_key: clip.source.server_key.clone(),
+        view_id: clip.source.view,
+        source_connected,
+    })
 }
 
 #[cfg(test)]
@@ -597,6 +633,7 @@ mod tests {
                 server_key: Some("u@h:22".to_owned()),
                 provider: None,
                 source_slot: None,
+                direct_slot: None,
                 host_label: None,
             },
         });

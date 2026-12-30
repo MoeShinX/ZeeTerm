@@ -747,19 +747,47 @@ impl Render for SftpDemo {
             })
         });
         // 两边同时有同名询问时一个一个问：优先显示右栏的队首，计数算上左栏等待数；右栏答完自动出左栏的。
-        let left_conflicts = left_view
-            .as_ref()
-            .map_or(0, |lv| lv.read(cx).conflicts.len());
+        let left_conflicts = left_view.as_ref().map_or(0, |lv| {
+            let child = lv.read(cx);
+            child.conflicts.len() + child.direct_conflict_waiting_count()
+        });
+        let right_direct_conflicts = self.direct_conflict_waiting_count();
         let conflict_panel = if !self.conflicts.is_empty() {
-            self.render_conflict_panel_for(left_conflicts, right_host.as_deref(), &tokens, cx)
+            self.render_conflict_panel_for(
+                left_conflicts + right_direct_conflicts,
+                right_host.as_deref(),
+                &tokens,
+                cx,
+            )
+        } else if right_direct_conflicts > 0 {
+            self.render_direct_conflict_panel_for(
+                left_conflicts,
+                right_host.as_deref(),
+                &tokens,
+                cx,
+            )
         } else if let Some(lv) = &left_view {
             let label = lv.read(cx).host_label.clone();
-            lv.update(cx, |child, cx| {
-                child.render_conflict_panel_for(0, Some(label.as_str()), &tokens, cx)
-            })
+            let has_std = !lv.read(cx).conflicts.is_empty();
+            if has_std {
+                let extra_dir = lv.read(cx).direct_conflict_waiting_count();
+                lv.update(cx, |child, cx| {
+                    child.render_conflict_panel_for(extra_dir, Some(label.as_str()), &tokens, cx)
+                })
+            } else {
+                lv.update(cx, |child, cx| {
+                    child.render_direct_conflict_panel_for(0, Some(label.as_str()), &tokens, cx)
+                })
+            }
         } else {
             None
         };
+        let right_probing = self.render_direct_probing_bar_for("", &tokens, cx);
+        let left_probing = left_view.as_ref().and_then(|lv| {
+            lv.update(cx, |child, cx| {
+                child.render_direct_probing_bar_for("left-", &tokens, cx)
+            })
+        });
 
         let overlay = self
             .render_left_picker(&tokens, cx)
@@ -795,6 +823,8 @@ impl Render for SftpDemo {
             .child(body)
             .children(self.render_busy_bar_for(right_host.as_deref(), "", &tokens, cx))
             .children(left_busy)
+            .children(right_probing)
+            .children(left_probing)
             .children(self.render_delete_bar_for(right_host.as_deref(), "", &tokens, cx))
             .children(left_delete)
             .children(self.render_paste_retry_bar_for(right_host.as_deref(), "", &tokens, cx))
@@ -1964,6 +1994,188 @@ impl SftpDemo {
         )
     }
 
+    /// U80：正在检测能否直传提示条（随时可取消）。
+    pub(super) fn render_direct_probing_bar_for(
+        &self,
+        id_prefix: &'static str,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::direct_ui::DirectUiMsg;
+        let (job_id, src_host, dst_host) = self.active_probing_direct_row()?;
+        let entity = cx.entity();
+        let text = format!(
+            "{}{src_host}{}{dst_host}{}",
+            t(DirectUiMsg::ProbingBarPrefix),
+            t(DirectUiMsg::ProbingBarArrow),
+            t(DirectUiMsg::ProbingBarSuffix)
+        );
+        Some(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "{id_prefix}sftp-direct-probing-bar"
+                )))
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(tokens.border)
+                .bg(tokens.subtle)
+                .child(
+                    Icon::new(Ico::Zap)
+                        .size_3p5()
+                        .flex_none()
+                        .text_color(tokens.accent),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .typo(Role::Body, tokens)
+                        .child(text),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "{id_prefix}sftp-direct-probing-cancel"
+                    )))
+                    .label(t(SftpViewMsg::Cancel))
+                    .compact()
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.cancel_direct_transfer(job_id, cx));
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// U80：直传开始前的顶层同名确认面板（文件给 3 个选项：覆盖 / 跳过 / 改名；目录给 4 个选项：
+    /// 跳过整个目录 / 合并，同名文件跳过 / 合并，同名文件覆盖 / 改名）。
+    pub(super) fn render_direct_conflict_panel_for(
+        &self,
+        extra_waiting: usize,
+        host_prefix: Option<&str>,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::direct_ui::{DirectUiConflictAction, DirectUiMsg};
+        let (job_id, conflict, own_more) = self.front_direct_conflict()?;
+        let entity = cx.entity();
+        let waiting = own_more + extra_waiting;
+        let head_prefix = if conflict.is_dir {
+            t(DirectUiMsg::ConflictDirTitlePrefix)
+        } else {
+            t(DirectUiMsg::ConflictFileTitlePrefix)
+        };
+        let title = match host_prefix {
+            Some(host) => format!("[{host}] {head_prefix}{}", conflict.top_name),
+            None => format!("{head_prefix}{}", conflict.top_name),
+        };
+        let action_btn = |id: &'static str, label: &'static str, act: DirectUiConflictAction| {
+            let e = entity.clone();
+            Button::new(id)
+                .label(label)
+                .compact()
+                .on_click(move |_, window, cx| {
+                    e.update(cx, |this, cx| this.answer_direct_conflict(act, window, cx));
+                })
+        };
+        let cancel_entity = entity.clone();
+
+        let mut choice_row = h_flex()
+            .px_2()
+            .pb_2()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .w(px(180.0))
+                    .child(Input::new(&self.direct_conflict_name_input)),
+            );
+        if conflict.is_dir {
+            choice_row = choice_row
+                .child(action_btn(
+                    "sftp-direct-conflict-skip-dir",
+                    t(DirectUiMsg::ChoiceSkipWholeDir),
+                    DirectUiConflictAction::DirSkipWhole,
+                ))
+                .child(action_btn(
+                    "sftp-direct-conflict-merge-skip",
+                    t(DirectUiMsg::ChoiceMergeSkipExisting),
+                    DirectUiConflictAction::DirMergeSkipExisting,
+                ))
+                .child(action_btn(
+                    "sftp-direct-conflict-merge-overwrite",
+                    t(DirectUiMsg::ChoiceMergeOverwrite),
+                    DirectUiConflictAction::DirMergeOverwrite,
+                ))
+                .child(action_btn(
+                    "sftp-direct-conflict-rename",
+                    t(DirectUiMsg::ChoiceRename),
+                    DirectUiConflictAction::Rename,
+                ));
+        } else {
+            choice_row = choice_row
+                .child(action_btn(
+                    "sftp-direct-conflict-overwrite",
+                    t(DirectUiMsg::ChoiceOverwriteFile),
+                    DirectUiConflictAction::FileOverwrite,
+                ))
+                .child(action_btn(
+                    "sftp-direct-conflict-skip",
+                    t(DirectUiMsg::ChoiceSkipFile),
+                    DirectUiConflictAction::FileSkip,
+                ))
+                .child(action_btn(
+                    "sftp-direct-conflict-rename",
+                    t(DirectUiMsg::ChoiceRename),
+                    DirectUiConflictAction::Rename,
+                ));
+        }
+        choice_row = choice_row.child(
+            Button::new("sftp-direct-conflict-cancel")
+                .label(t(SftpViewMsg::Cancel))
+                .compact()
+                .on_click(move |_, _, cx| {
+                    cancel_entity.update(cx, |this, cx| this.cancel_direct_transfer(job_id, cx));
+                }),
+        );
+
+        Some(
+            v_flex()
+                .mx_2()
+                .mb_2()
+                .rounded(::gpui::px(crate::app_theme::CARD_RADIUS))
+                .border_1()
+                .border_color(tokens.border)
+                .child(
+                    h_flex()
+                        .h(px(28.0))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .child(div().typo(Role::ItemName, tokens).child(title))
+                        .when(waiting > 0, |line| {
+                            line.child(div().typo(Role::Caption, tokens).child(format!(
+                                "{}{waiting}{}",
+                                t(SftpViewMsg::ConflictWaitingPrefix),
+                                t(SftpViewMsg::ConflictWaitingSuffix)
+                            )))
+                        })
+                        .child(div().flex_1().truncate().typo(Role::Caption, tokens).child(
+                            format!("{}{}", t(SftpViewMsg::SourcePrefix), conflict.source_path),
+                        ))
+                        .child(div().flex_1().truncate().typo(Role::Caption, tokens).child(
+                            format!("{}{}", t(SftpViewMsg::TargetPrefix), conflict.target_path),
+                        )),
+                )
+                .child(choice_row)
+                .into_any_element(),
+        )
+    }
+
     // ---- 传输队列 ----
 
     fn render_queue(&self, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -2401,16 +2613,68 @@ impl SftpDemo {
         let id = row.id;
         let state = row.state.clone();
         let cancelling = row.cancelling;
+        let direct_meta = row.direct.clone();
         let facts = row.facts();
         let mismatch = queue::reconcile_is_mismatch(&facts);
-        let is_queued = matches!(state, TransferState::Queued);
-        let is_failed = matches!(state, TransferState::Failed(_));
-        let has_progress_bar = !is_queued && !is_failed && !mismatch;
-        let live = !state.is_terminal();
+        let (
+            is_queued,
+            is_failed,
+            is_unknown,
+            is_waiting_conflict,
+            has_progress_bar,
+            percent,
+            percent_label,
+        ) = if let Some(dm) = &direct_meta {
+            use zeeterm_core::sftp::direct_copy::DirectJobState as DS;
+            let q = dm.state == DS::Queued;
+            let unk = dm.state == DS::StatusUnknown;
+            let att_conflict = matches!(dm.state, DS::NeedsAttention(_)) && dm.waiting_conflict;
+            let fail = matches!(dm.state, DS::NeedsAttention(_)) && !dm.waiting_conflict;
+            let has_bar = matches!(
+                dm.state,
+                DS::Probing | DS::Preparing | DS::Transferring | DS::Verifying | DS::Cancelling
+            );
+            // P2：总量还没算完时不显示百分比！
+            let pct_val = dm.percent.map_or_else(
+                || {
+                    if row.total_bytes > 0 {
+                        queue::row_percent(&state, row.done_bytes, row.total_bytes)
+                    } else {
+                        0.0
+                    }
+                },
+                f32::from,
+            );
+            let pct_txt = dm.percent.map(|p| format!("{p}%"));
+            (q, fail, unk, att_conflict, has_bar, pct_val, pct_txt)
+        } else {
+            let q = matches!(state, TransferState::Queued);
+            let fail = matches!(state, TransferState::Failed(_));
+            let has_bar = !q && !fail && !mismatch;
+            let pct_val = queue::row_percent(&state, row.done_bytes, row.total_bytes);
+            (
+                q,
+                fail,
+                false,
+                matches!(state, TransferState::WaitingConflict),
+                has_bar,
+                pct_val,
+                Some(format!("{pct_val:.0}%")),
+            )
+        };
+        let live = !row.is_direct() && !state.is_terminal();
         let is_dir = row.total_files > 1;
         let name = transfer_display_name(row);
-        let percent = queue::row_percent(&state, row.done_bytes, row.total_bytes);
-        let icon = transfer_direction_icon(row.direction, tokens);
+        let icon = if row.is_direct() {
+            Icon::new(Ico::Zap)
+                .size_3p5()
+                .flex_none()
+                .text_color(tokens.accent)
+        } else {
+            transfer_direction_icon(row.direction, tokens)
+        };
+        let mode_badge = transfer_mode_badge(row, tokens);
+        let host_pair = transfer_host_pair_text(row);
 
         let button = |suffix: &'static str, icon: Icon, tip: &'static str| {
             Button::new((suffix, id))
@@ -2423,86 +2687,177 @@ impl SftpDemo {
 
         // 按钮区按自身按钮数量占宽，不占死 112px，保证 640px 窗口不溢出。
         let mut buttons = h_flex().flex_none().gap_1().justify_end();
-        if mismatch && super::menu::transfer_can_open_folder(row.direction, &state) {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-open-folder",
-                    Icon::new(Ico::FolderOpen),
-                    t(SftpViewMsg::OpenFolder),
-                )
-                .on_click(move |_, _, cx| {
-                    e.update(cx, |this, cx| this.reveal_transfer_target(id, cx))
-                }),
-            );
-        }
-        if super::menu::transfer_can_pause(&state) {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-pause",
-                    Icon::new(IconName::Pause),
-                    t(SftpViewMsg::Pause),
-                )
-                .disabled(cancelling)
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.pause_transfer(id, cx))),
-            );
-        }
-        if state == TransferState::Paused {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-resume",
-                    Icon::new(IconName::Play),
-                    t(SftpViewMsg::ResumeTransfer),
-                )
-                .disabled(cancelling)
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.resume_transfer(id, cx))),
-            );
-        }
-        if super::menu::transfer_can_retry(&state) {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-retry",
-                    Icon::new(Ico::RotateCcw),
-                    t(SftpViewMsg::Retry),
-                )
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.retry_transfer(id, cx))),
-            );
-        }
-        if live {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-cancel",
-                    Icon::new(IconName::Close),
-                    t(SftpViewMsg::CancelTransfer),
-                )
-                .disabled(cancelling)
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.cancel_transfer(id, cx))),
-            );
-        }
-        if is_failed || mismatch {
-            let e = entity.clone();
-            buttons = buttons.child(
-                button(
-                    "xfer-remove",
-                    Icon::new(IconName::Close),
-                    t(SftpViewMsg::Remove),
-                )
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.remove_transfer(id, cx))),
-            );
+        if let Some(dm) = &direct_meta {
+            use super::direct_ui::DirectUiMsg;
+            // 直传绝不提供暂停按钮；按状态严格提供重试直传 / 改用本机中转 / 不再跟踪 / 取消 / 移除。
+            if dm.state.can_retry() && !dm.waiting_conflict {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-retry",
+                        Icon::new(Ico::RotateCcw),
+                        t(DirectUiMsg::MenuRetryDirect),
+                    )
+                    .disabled(dm.switching_to_relay)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.retry_direct_transfer(id, cx))
+                    }),
+                );
+            }
+            if dm.state.can_switch_to_relay() && !dm.waiting_conflict {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-switch-relay",
+                        Icon::new(Ico::ArrowLeftRight),
+                        t(DirectUiMsg::MenuUseLocalRelay),
+                    )
+                    .disabled(dm.switching_to_relay)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.switch_direct_to_relay(id, cx))
+                    }),
+                );
+            }
+            if dm.state.can_abandon_tracking() {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    Button::new(("xfer-abandon", id))
+                        .debug_selector(move || format!("xfer-abandon-{id}"))
+                        .ghost()
+                        .compact()
+                        .icon(Icon::new(Ico::Unplug))
+                        .label(t(DirectUiMsg::MenuAbandonTracking))
+                        .on_click(move |_, window, cx| {
+                            e.update(cx, |this, cx| {
+                                this.ask_abandon_direct_tracking(id, window, cx)
+                            })
+                        }),
+                );
+            }
+            if dm.is_live_cancellable()
+                || dm.state == zeeterm_core::sftp::direct_copy::DirectJobState::Cancelling
+            {
+                let e = entity.clone();
+                let is_cancelling =
+                    dm.state == zeeterm_core::sftp::direct_copy::DirectJobState::Cancelling;
+                buttons = buttons.child(
+                    button(
+                        "xfer-cancel",
+                        Icon::new(IconName::Close),
+                        t(SftpViewMsg::CancelTransfer),
+                    )
+                    .disabled(is_cancelling)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.cancel_direct_transfer(id, cx))
+                    }),
+                );
+            }
+            if dm.state.can_remove() && !dm.waiting_conflict {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-remove",
+                        Icon::new(IconName::Close),
+                        t(SftpViewMsg::Remove),
+                    )
+                    .disabled(dm.switching_to_relay)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| {
+                            let _ = this.remove_direct_transfer(id, cx);
+                        })
+                    }),
+                );
+            }
+        } else {
+            if mismatch && super::menu::transfer_can_open_folder(row.direction, &state) {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-open-folder",
+                        Icon::new(Ico::FolderOpen),
+                        t(SftpViewMsg::OpenFolder),
+                    )
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.reveal_transfer_target(id, cx))
+                    }),
+                );
+            }
+            if super::menu::transfer_can_pause(&state) {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-pause",
+                        Icon::new(IconName::Pause),
+                        t(SftpViewMsg::Pause),
+                    )
+                    .disabled(cancelling)
+                    .on_click(move |_, _, cx| e.update(cx, |this, cx| this.pause_transfer(id, cx))),
+                );
+            }
+            if state == TransferState::Paused {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-resume",
+                        Icon::new(IconName::Play),
+                        t(SftpViewMsg::ResumeTransfer),
+                    )
+                    .disabled(cancelling)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.resume_transfer(id, cx))
+                    }),
+                );
+            }
+            if super::menu::transfer_can_retry(&state) {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-retry",
+                        Icon::new(Ico::RotateCcw),
+                        t(SftpViewMsg::Retry),
+                    )
+                    .on_click(move |_, _, cx| e.update(cx, |this, cx| this.retry_transfer(id, cx))),
+                );
+            }
+            if live {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-cancel",
+                        Icon::new(IconName::Close),
+                        t(SftpViewMsg::CancelTransfer),
+                    )
+                    .disabled(cancelling)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.cancel_transfer(id, cx))
+                    }),
+                );
+            }
+            if is_failed || mismatch {
+                let e = entity.clone();
+                buttons = buttons.child(
+                    button(
+                        "xfer-remove",
+                        Icon::new(IconName::Close),
+                        t(SftpViewMsg::Remove),
+                    )
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this, cx| this.remove_transfer(id, cx))
+                    }),
+                );
+            }
         }
 
         let state_color = if is_failed || mismatch {
             tokens.danger
-        } else if matches!(state, TransferState::WaitingConflict) {
+        } else if is_waiting_conflict || is_unknown {
             tokens.caution
         } else {
             tokens.text_muted
         };
-        let state_text = if cancelling {
+        let state_text = if let Some(dm) = &direct_meta {
+            dm.state_label()
+        } else if cancelling {
             t(SftpViewMsg::Cancelling).to_owned()
         } else if mismatch {
             t(SftpViewMsg::ReconcileMismatch).to_owned()
@@ -2555,11 +2910,12 @@ impl SftpDemo {
                         // 名称列始终可伸缩，保证 640px 窗口及窄栏下不会挤没或溢出。
                         h_flex()
                             .gap_1()
-                            .items_baseline()
+                            .items_center()
                             .overflow_hidden()
                             .min_w_0()
-                            .when(cols.path, |d| d.w(px(176.0)).flex_none())
+                            .when(cols.path, |d| d.w(px(236.0)).flex_none())
                             .when(!cols.path, |d| d.flex_1())
+                            .children(mode_badge)
                             .child(
                                 div()
                                     .debug_selector(move || format!("xfer-name-{id}"))
@@ -2567,6 +2923,15 @@ impl SftpDemo {
                                     .min_w_0()
                                     .child(name),
                             )
+                            .children((!cols.path && !narrow).then_some(host_pair).flatten().map(
+                                |hp| {
+                                    div()
+                                        .flex_none()
+                                        .typo(Role::Caption, tokens)
+                                        .text_color(tokens.text_muted)
+                                        .child(hp)
+                                },
+                            ))
                             .children((is_dir && !narrow).then(|| {
                                 div().flex_none().typo(Role::Caption, tokens).child(
                                     crate::i18n::parens(&format!(
@@ -2628,7 +2993,7 @@ impl SftpDemo {
                     .when(!row_stacked, |line| {
                         line.child(
                             div()
-                                .w(px(if compact { 76.0 } else { 88.0 }))
+                                .when(!is_unknown, |d| d.w(px(if compact { 88.0 } else { 110.0 })))
                                 .flex_none()
                                 .truncate()
                                 .typo(Role::Caption, tokens)
@@ -2662,14 +3027,16 @@ impl SftpDemo {
                                     .color(tokens.accent),
                             ),
                         )
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .flex_none()
-                                .typo(Role::Caption, tokens)
-                                .text_right()
-                                .child(format!("{percent:.0}%")),
-                        ),
+                        .when_some(percent_label, |bar, pct_txt| {
+                            bar.child(
+                                div()
+                                    .w(px(40.0))
+                                    .flex_none()
+                                    .typo(Role::Caption, tokens)
+                                    .text_right()
+                                    .child(pct_txt),
+                            )
+                        }),
                 )
             })
             // 停靠面板不到 420 时，非排队行把大小和状态挪到下一行，保证第一行只留名称与按钮、绝不挤没文件名。
@@ -2712,6 +3079,35 @@ impl SftpDemo {
                     .text_color(tokens.danger)
                     .child(text)
             }))
+            .children(
+                direct_meta
+                    .as_ref()
+                    .and_then(|dm| {
+                        dm.direction_detail_line(
+                            row.source_host.as_deref(),
+                            row.target_host.as_deref(),
+                        )
+                    })
+                    .filter(|_| !narrow)
+                    .map(|detail| {
+                        div()
+                            .typo(Role::Caption, tokens)
+                            .text_color(tokens.text_muted)
+                            .truncate()
+                            .child(detail)
+                    }),
+            )
+            .children(
+                direct_meta
+                    .as_ref()
+                    .and_then(|dm| dm.scan_text())
+                    .map(|scan| {
+                        div()
+                            .typo(Role::Caption, tokens)
+                            .text_color(tokens.text_muted)
+                            .child(scan)
+                    }),
+            )
             .children((!row.notes.is_empty()).then(|| {
                 v_flex().children(
                     row.notes
@@ -2725,6 +3121,7 @@ impl SftpDemo {
                     menu_direction,
                     &menu_state,
                     cancelling,
+                    direct_meta.as_ref(),
                     id,
                     &menu_entity,
                     cx,
@@ -2744,9 +3141,19 @@ impl SftpDemo {
         let row_stacked = queue_row_stacked(self.dock, self.view_width.get());
         let id = row.id;
         let state = row.state.clone();
+        let direct_meta = row.direct.clone();
         let is_dir = row.total_files > 1;
         let name = transfer_display_name(row);
-        let icon = transfer_direction_icon(row.direction, tokens);
+        let icon = if row.is_direct() {
+            Icon::new(Ico::Zap)
+                .size_3p5()
+                .flex_none()
+                .text_color(tokens.accent)
+        } else {
+            transfer_direction_icon(row.direction, tokens)
+        };
+        let mode_badge = transfer_mode_badge(row, tokens);
+        let host_pair = transfer_host_pair_text(row);
         let expanded = self.queue_expanded_history.contains(&id);
         let facts = row.facts();
         let skipped_badge = queue::row_skipped_label(queue::row_skipped_count(&facts));
@@ -2757,11 +3164,20 @@ impl SftpDemo {
             String::new()
         };
         let duration_label = queue::elapsed_compact(row.elapsed());
-        let state_color = match state {
-            TransferState::Done => tokens.dot_connected,
-            _ => tokens.text_muted,
+        let state_color = match &direct_meta {
+            Some(dm) if dm.state == zeeterm_core::sftp::direct_copy::DirectJobState::Done => {
+                tokens.dot_connected
+            }
+            Some(_) => tokens.text_muted,
+            None => match state {
+                TransferState::Done => tokens.dot_connected,
+                _ => tokens.text_muted,
+            },
         };
-        let state_text = state_label(&state);
+        let state_text = match &direct_meta {
+            Some(dm) => dm.state_label(),
+            None => state_label(&state),
+        };
 
         let button = |suffix: &'static str, icon: Icon, tip: &'static str| {
             Button::new((suffix, id))
@@ -2773,7 +3189,7 @@ impl SftpDemo {
         };
 
         let mut buttons = h_flex().flex_none().gap_0p5().items_center();
-        if super::menu::transfer_can_open_folder(row.direction, &state) {
+        if !row.is_direct() && super::menu::transfer_can_open_folder(row.direction, &state) {
             let e = entity.clone();
             buttons = buttons.child(
                 button(
@@ -2786,15 +3202,20 @@ impl SftpDemo {
                 }),
             );
         }
-        if super::menu::transfer_can_retry(&state) {
+        let can_retry_hist = match &direct_meta {
+            Some(dm) => dm.state.can_retry(),
+            None => super::menu::transfer_can_retry(&state),
+        };
+        if can_retry_hist {
             let e = entity.clone();
+            let tip = if row.is_direct() {
+                t(super::direct_ui::DirectUiMsg::MenuRetryDirect)
+            } else {
+                t(SftpViewMsg::Retry)
+            };
             buttons = buttons.child(
-                button(
-                    "xfer-retry",
-                    Icon::new(Ico::RotateCcw),
-                    t(SftpViewMsg::Retry),
-                )
-                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.retry_transfer(id, cx))),
+                button("xfer-retry", Icon::new(Ico::RotateCcw), tip)
+                    .on_click(move |_, _, cx| e.update(cx, |this, cx| this.retry_transfer(id, cx))),
             );
         }
         {
@@ -2844,12 +3265,25 @@ impl SftpDemo {
                             .gap_1()
                             .items_center()
                             .overflow_hidden()
+                            .children(mode_badge)
                             .child(
                                 div()
                                     .debug_selector(move || format!("xfer-name-{id}"))
                                     .min_w_0()
                                     .truncate()
                                     .child(name),
+                            )
+                            .children(
+                                (!row_stacked && !narrow)
+                                    .then_some(host_pair)
+                                    .flatten()
+                                    .map(|hp| {
+                                        div()
+                                            .flex_none()
+                                            .typo(Role::Caption, tokens)
+                                            .text_color(tokens.text_muted)
+                                            .child(hp)
+                                    }),
                             )
                             .children((is_dir && !narrow).then(|| {
                                 div()
@@ -2924,6 +3358,7 @@ impl SftpDemo {
                     menu_direction,
                     &menu_state,
                     false,
+                    direct_meta.as_ref(),
                     id,
                     &menu_entity,
                     cx,
@@ -2993,6 +3428,9 @@ impl SftpDemo {
 
         let route = row.route_text();
         let route_tip: SharedString = route.clone().into();
+        let direct_route_line = row.direct.as_ref().and_then(|dm| {
+            dm.direction_detail_line(row.source_host.as_deref(), row.target_host.as_deref())
+        });
         v_flex()
             .id(("xfer-detail", id))
             .debug_selector(move || format!("xfer-detail-{id}"))
@@ -3011,6 +3449,12 @@ impl SftpDemo {
                     .tooltip(move |window, cx| Tooltip::new(route_tip.clone()).build(window, cx))
                     .child(route),
             )
+            .children(direct_route_line.map(|line| {
+                div()
+                    .typo(Role::Caption, tokens)
+                    .text_color(tokens.text_muted)
+                    .child(line)
+            }))
             .children(reconcile.map(|text| {
                 div()
                     .typo(Role::Caption, tokens)
@@ -3102,6 +3546,9 @@ fn plan_history_header(
 }
 
 fn transfer_display_name(row: &super::TransferRow) -> String {
+    if row.is_direct() && !row.name.is_empty() {
+        return row.name.clone();
+    }
     let is_dir = row.total_files > 1;
     let name_source = if is_dir {
         row.source.as_str()
@@ -3110,6 +3557,58 @@ fn transfer_display_name(row: &super::TransferRow) -> String {
     };
     let cut = name_source.rfind(['/', '\\']).map_or(0, |i| i + 1);
     name_source[cut..].to_owned()
+}
+
+/// 跨服务器传输行上的「直传」或「本机中转」徽标（普通上传/下载/本地复制/同机不加徽标）。
+fn transfer_mode_badge(row: &super::TransferRow, tokens: &Tokens) -> Option<AnyElement> {
+    use super::direct_ui::DirectUiMsg;
+    if row.is_direct() {
+        return Some(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(tokens.accent_soft)
+                .typo(Role::Caption, tokens)
+                .text_color(tokens.accent)
+                .child(t(DirectUiMsg::BadgeDirect))
+                .into_any_element(),
+        );
+    }
+    let is_cross_relay = row.direction == Direction::RemoteCopy
+        && (row.peer.is_some()
+            || (row.source_host.is_some()
+                && row.target_host.is_some()
+                && row.source_host != row.target_host));
+    if is_cross_relay {
+        return Some(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(tokens.subtle)
+                .border_1()
+                .border_color(tokens.border)
+                .typo(Role::Caption, tokens)
+                .text_color(tokens.text_muted)
+                .child(t(DirectUiMsg::BadgeLocalRelay))
+                .into_any_element(),
+        );
+    }
+    None
+}
+
+/// 跨服务器行在窄/中宽或历史行里简短标明「哪台到哪台」（如 `web-1 → db-1`）。
+fn transfer_host_pair_text(row: &super::TransferRow) -> Option<String> {
+    let (Some(src), Some(dst)) = (&row.source_host, &row.target_host) else {
+        return None;
+    };
+    if src.is_empty() || dst.is_empty() || (!row.is_direct() && src == dst && row.peer.is_none()) {
+        return None;
+    }
+    Some(format!("{src} → {dst}"))
 }
 
 fn transfer_direction_icon(direction: Direction, tokens: &Tokens) -> Icon {

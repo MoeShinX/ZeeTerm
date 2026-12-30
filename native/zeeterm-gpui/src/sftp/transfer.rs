@@ -70,8 +70,14 @@ pub(super) fn clear_history_rows(
     if history_ids.is_empty() {
         return 0;
     }
+    let non_direct_ids: Vec<TransferId> = transfers
+        .iter()
+        .filter(|row| !row.is_direct() && super::queue::is_history_row(&row.facts()))
+        .map(|row| row.id)
+        .collect();
     let kept: HashSet<TransferId> = engine
-        .map(|engine| engine.forget(&history_ids).into_iter().collect())
+        .filter(|_| !non_direct_ids.is_empty())
+        .map(|engine| engine.forget(&non_direct_ids).into_iter().collect())
         .unwrap_or_default();
     let removable: HashSet<TransferId> = history_ids
         .into_iter()
@@ -481,7 +487,7 @@ impl SftpDemo {
         self.install_transfers.set(
             self.transfers
                 .iter()
-                .filter(|row| !row.state.is_terminal())
+                .filter(|row| row.is_unfinished_row())
                 .count(),
         );
         self.sync_unfinished_atomic();
@@ -890,6 +896,14 @@ impl SftpDemo {
     }
 
     pub(super) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.owns_direct_job(id)
+            || self
+                .left_remote_entity()
+                .is_some_and(|l| l.read(cx).owns_direct_job(id))
+        {
+            self.cancel_direct_transfer(id, cx);
+            return;
+        }
         if !self.owns_transfer(id)
             && let Some(left) = self.left_remote_entity()
         {
@@ -928,6 +942,13 @@ impl SftpDemo {
     /// "暂停"按钮：只改引擎里的控制标志，不阻塞界面；行状态继续跟
     /// `ProgressReport` 走（真正停下要等当前这一批传完）。已点过取消的行不再接受暂停。
     pub(super) fn pause_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.owns_direct_job(id)
+            || self
+                .left_remote_entity()
+                .is_some_and(|l| l.read(cx).owns_direct_job(id))
+        {
+            return;
+        }
         if !self.owns_transfer(id)
             && let Some(left) = self.left_remote_entity()
         {
@@ -956,6 +977,13 @@ impl SftpDemo {
 
     /// "继续"按钮：把控制标志改回运行并唤醒等待中的任务。已点过取消的行不再接受继续。
     pub(super) fn resume_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.owns_direct_job(id)
+            || self
+                .left_remote_entity()
+                .is_some_and(|l| l.read(cx).owns_direct_job(id))
+        {
+            return;
+        }
         if !self.owns_transfer(id)
             && let Some(left) = self.left_remote_entity()
         {
@@ -984,6 +1012,14 @@ impl SftpDemo {
 
     /// "重试"：失败 / 已取消 / 已跳过的任务用同一个任务号重跑（续传对账把着关；跳过的会重新问同名文件）。
     pub(super) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.owns_direct_job(id)
+            || self
+                .left_remote_entity()
+                .is_some_and(|l| l.read(cx).owns_direct_job(id))
+        {
+            self.retry_direct_transfer(id, cx);
+            return;
+        }
         if !self.owns_transfer(id)
             && let Some(left) = self.left_remote_entity()
         {
@@ -1113,6 +1149,7 @@ impl SftpDemo {
         &mut self,
         action: MenuAction,
         id: TransferId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
@@ -1122,12 +1159,25 @@ impl SftpDemo {
             MenuAction::TransferResume => self.resume_transfer(id, cx),
             MenuAction::TransferCancel => self.cancel_transfer(id, cx),
             MenuAction::TransferRemove => self.remove_transfer(id, cx),
+            MenuAction::TransferSwitchToRelay => self.switch_direct_to_relay(id, cx),
+            MenuAction::TransferAbandonTracking => self.ask_abandon_direct_tracking(id, window, cx),
             _ => {}
         }
     }
 
     /// 移除单条终态记录（只清界面和引擎记录，绝不删文件）。还在跑的任务不会移除。
     pub(super) fn remove_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        if self.owns_direct_job(id)
+            || self
+                .left_remote_entity()
+                .is_some_and(|l| l.read(cx).owns_direct_job(id))
+        {
+            let _ = self.remove_direct_transfer(id, cx);
+            if !self.has_any_history_rows(cx) {
+                self.queue_history_open = false;
+            }
+            return;
+        }
         if !self.owns_transfer(id)
             && let Some(left) = self.left_remote_entity()
         {
@@ -1202,12 +1252,17 @@ impl SftpDemo {
             &mut self.queue_expanded_history,
             self.engine.as_deref(),
         );
+        let live_ids: HashSet<TransferId> = self.transfers.iter().map(|r| r.id).collect();
+        self.direct_jobs.retain(|id, _| live_ids.contains(id));
         if let Some(left) = self.left_remote_entity() {
             let expanded = &mut self.queue_expanded_history;
             let left_removed = left.update(cx, |child, cx| {
                 let count =
                     clear_history_rows(&mut child.transfers, expanded, child.engine.as_deref());
                 if count > 0 {
+                    let child_ids: HashSet<TransferId> =
+                        child.transfers.iter().map(|r| r.id).collect();
+                    child.direct_jobs.retain(|id, _| child_ids.contains(id));
                     child.sync_install_state();
                     child.forget_finished_batches();
                     cx.notify();

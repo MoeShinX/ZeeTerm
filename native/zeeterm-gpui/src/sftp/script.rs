@@ -42,9 +42,14 @@ fn action_of(raw: &str) -> Result<MenuAction, String> {
         "open" => MenuAction::Open,
         "edit" => MenuAction::EditBuiltin,
         "transfer" => MenuAction::Transfer,
+        "transfer_to_right" => MenuAction::TransferToRight,
+        "transfer_to_left" => MenuAction::TransferToLeft,
+        "direct_to_right" => MenuAction::DirectTransferToRight,
+        "direct_to_left" => MenuAction::DirectTransferToLeft,
         "download_to" => MenuAction::DownloadTo,
         "copy" => MenuAction::Copy,
         "paste" => MenuAction::Paste,
+        "direct_paste" => MenuAction::DirectPaste,
         "copy_path" => MenuAction::CopyPath,
         "rename" => MenuAction::Rename,
         "move" => MenuAction::MoveTo,
@@ -113,6 +118,8 @@ impl SftpDemo {
             Some(Dialog::MoveTo(_)) => "move",
             Some(Dialog::MoveConflict(_)) => "move_conflict",
             Some(Dialog::MoveSummary(_)) => "move_summary",
+            Some(Dialog::DirectUnavailable(_)) => "direct_unavailable",
+            Some(Dialog::DirectAbandon(_)) => "direct_abandon",
         }
     }
 
@@ -773,6 +780,10 @@ impl SftpDemo {
             "seed_dual_queue" => {
                 self.seed_dual_queue_demo(cx);
             }
+            // u80_demo:<menu|probing|unavailable|queue_mixed|states>：仅调试构建离线截图用（假数据，不连真实服务器）。
+            "u80_demo" => {
+                self.seed_u80_demo(arg(0), window, cx)?;
+            }
             other => return Err(format!("sftp_ui 不认识 {other:?}")),
         }
         cx.notify();
@@ -1145,6 +1156,382 @@ impl SftpDemo {
             });
         }
         self.sync_install_state();
+    }
+
+    /// U80 服务器间直传离线截图夹具（仅 debug 构建，全部使用离线假主机与假数据，不碰任何真实服务器）。
+    #[cfg(debug_assertions)]
+    fn seed_u80_demo(
+        &mut self,
+        preset: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use std::time::{Duration, Instant};
+        use zeeterm_core::error::{Reason, reason_keys as rk};
+        use zeeterm_core::sftp::direct_copy::{
+            DirectDirection, DirectJobState, verified_count_and_size_summary,
+        };
+        use zeeterm_core::sftp::transfer::{Direction, TransferState};
+
+        use super::clip::{self, ClipContent, ClipItem, ClipSource};
+        use super::direct_ui::{DirectRowMeta, DirectUiMsg, DirectUnavailableDialog};
+        use crate::error_text::reason_text;
+        use crate::i18n::t;
+
+        // 统一准备双服务器并排假视图：左栏 web-1 (/srv/www)，右栏 db-1 (/srv/data)
+        self.host_label = "db-1".to_owned();
+        self.local_hidden = false;
+        if self.left_remote.is_none() {
+            self.request_left_target(
+                super::left_remote::LeftTarget::Host {
+                    id: 902,
+                    label: "web-1".to_owned(),
+                },
+                window,
+                cx,
+            );
+        }
+        self.fixture_navigate("/srv/data", super::model::NavMode::Visit, cx);
+        self.dialog = None;
+        self.transfers.clear();
+        self.direct_jobs.clear();
+        self.queue_expanded_history.clear();
+
+        let clip_source = ClipSource {
+            view: 9902,
+            server_key: Some("deploy@10.20.1.11:22".to_owned()),
+            provider: None,
+            source_slot: None,
+            direct_slot: None,
+            host_label: Some("web-1".to_owned()),
+        };
+
+        let now = Instant::now();
+        let make_direct_row = |id: u64,
+                               name: &str,
+                               src_host: &str,
+                               dst_host: &str,
+                               src: &str,
+                               dst: &str,
+                               dstate: DirectJobState,
+                               tstate: TransferState,
+                               dir_used: Option<DirectDirection>,
+                               addr_used: Option<&str>,
+                               done: u64,
+                               total: u64,
+                               files: (u64, u64),
+                               pct: Option<u8>,
+                               speed: u64,
+                               eta: Option<u64>,
+                               elapsed_secs: Option<u64>,
+                               finished_ago_secs: Option<u64>| {
+            let mut row = super::TransferRow::new(
+                id,
+                name.to_owned(),
+                Direction::RemoteCopy,
+                None,
+                src.to_owned(),
+                dst.to_owned(),
+            );
+            row.source_host = Some(src_host.to_owned());
+            row.target_host = Some(dst_host.to_owned());
+            row.state = tstate;
+            row.done_files = files.0;
+            row.total_files = files.1;
+            row.done_bytes = done;
+            row.total_bytes = total;
+            row.speed_bps = speed;
+            row.eta_secs = eta;
+            row.cancelling = dstate == DirectJobState::Cancelling;
+            if let Some(ago) = finished_ago_secs {
+                let fin = now.checked_sub(Duration::from_secs(ago)).unwrap_or(now);
+                row.finished = Some(fin);
+                if let Some(el) = elapsed_secs {
+                    row.started = fin.checked_sub(Duration::from_secs(el)).unwrap_or(fin);
+                }
+            }
+            let verified_summary = (dstate == DirectJobState::Done)
+                .then(|| reason_text(&verified_count_and_size_summary(files.0, done)));
+            row.direct = Some(DirectRowMeta {
+                state: dstate,
+                waiting_conflict: false,
+                is_resuming: false,
+                switching_to_relay: false,
+                direction_used: dir_used,
+                address_used: addr_used.map(str::to_owned),
+                percent: pct,
+                verified_summary,
+                scan_progress: None,
+                temp_dir: format!("/srv/data/.zeeterm-direct-tmp-zt_demo_{id}"),
+                remote_started: true,
+            });
+            row
+        };
+
+        match preset {
+            "menu" => {
+                // 预置来自另一台服务器 web-1 的剪贴板内容，并选中右栏的 app.tar.gz，右键菜单同时出现「直传到左侧」和「直传粘贴」！
+                clip::set(ClipContent {
+                    side: Side::Remote,
+                    items: vec![ClipItem {
+                        path: "/srv/www/releases".to_owned(),
+                        is_dir: true,
+                    }],
+                    source: clip_source,
+                });
+                let wanted = vec!["/srv/data/app.tar.gz".to_owned()];
+                let rows = std::mem::take(&mut self.remote.rows);
+                self.remote.selection.select_paths(&rows, &wanted);
+                self.remote.rows = rows;
+                self.queue_open = false;
+                self.say(super::left_remote::relay_notice_text());
+            }
+            "probing" => {
+                self.queue_open = true;
+                self.queue_history_open = false;
+                self.transfers.push(make_direct_row(
+                    9501,
+                    "app.tar.gz",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/app.tar.gz",
+                    "/srv/data/app.tar.gz",
+                    DirectJobState::Probing,
+                    TransferState::Planning,
+                    None,
+                    None,
+                    0,
+                    48_234_496,
+                    (0, 1),
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+                self.say(t(DirectUiMsg::StatusProbingStarted));
+            }
+            "unavailable" => {
+                self.queue_open = false;
+                let push_reason_1 = reason_text(
+                    &Reason::new(
+                        rk::DIRECT_HOST_KEY_UNCONFIRMED,
+                        "web-1 上尚未记录目标主机指纹，请在 web-1 的终端里手动执行一次 ssh deploy@10.20.1.12 -p 22 确认",
+                    )
+                    .with("runner", "web-1")
+                    .with("target", "10.20.1.12:22")
+                    .with("ssh_hint", "deploy@10.20.1.12"),
+                );
+                let pull_reason_1 = reason_text(
+                    &Reason::new(
+                        rk::DIRECT_AUTH_FAILED,
+                        "db-1 到 web-1 未配置免密登录（需要密码或公钥被拒绝）",
+                    )
+                    .with("runner", "db-1")
+                    .with("target", "10.20.1.11:22"),
+                );
+                self.dialog = Some(Dialog::DirectUnavailable(DirectUnavailableDialog {
+                    job_id: 9502,
+                    source_host: "web-1".to_owned(),
+                    target_host: "db-1".to_owned(),
+                    push_lines: vec![format!("10.20.1.12 (22): {push_reason_1}")],
+                    pull_lines: vec![format!("10.20.1.11 (22): {pull_reason_1}")],
+                    items: vec![ClipItem {
+                        path: "/srv/www/app.tar.gz".to_owned(),
+                        is_dir: false,
+                    }],
+                    target_dir: "/srv/data".to_owned(),
+                    source_clip: clip_source,
+                }));
+                window.focus(&self.dialog_focus, cx);
+            }
+            "queue_mixed" => {
+                self.queue_open = true;
+                self.queue_history_open = true;
+                self.queue_height = Some(465.0);
+
+                // 1. 直传进行中（Push 方向 + 内网地址）
+                self.transfers.push(make_direct_row(
+                    9601,
+                    "releases",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/releases",
+                    "/srv/data/releases",
+                    DirectJobState::Transferring,
+                    TransferState::Running,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    312_000_000,
+                    480_000_000,
+                    (142, 210),
+                    Some(65),
+                    68_500_000,
+                    Some(2),
+                    None,
+                    None,
+                ));
+                // 2. 本机中转进行中（对照直传徽标与独立并发）
+                let mut relay_run = super::TransferRow::new(
+                    9602,
+                    "nginx.conf".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/srv/www/nginx.conf".to_owned(),
+                    "/srv/data/nginx.conf".to_owned(),
+                );
+                relay_run.source_host = Some("web-1".to_owned());
+                relay_run.target_host = Some("db-1".to_owned());
+                relay_run.state = TransferState::Running;
+                relay_run.total_files = 1;
+                relay_run.done_bytes = 12_288;
+                relay_run.total_bytes = 24_576;
+                relay_run.speed_bps = 1_200_000;
+                relay_run.eta_secs = Some(1);
+                self.transfers.push(relay_run);
+
+                // 3. 直传进行中 #2（Pull 方向）
+                self.transfers.push(make_direct_row(
+                    9603,
+                    "logs-2026-12.tar.zst",
+                    "db-1",
+                    "web-1",
+                    "/srv/data/logs-2026-12.tar.zst",
+                    "/srv/www/logs-2026-12.tar.zst",
+                    DirectJobState::Transferring,
+                    TransferState::Running,
+                    Some(DirectDirection::Pull),
+                    Some("deploy@10.20.1.12:22"),
+                    96_000_000,
+                    240_000_000,
+                    (0, 1),
+                    Some(40),
+                    42_000_000,
+                    Some(3),
+                    None,
+                    None,
+                ));
+
+                // 4. 直传第 3 个任务：排进「排队」（已有 2 个直传在跑）
+                self.transfers.push(make_direct_row(
+                    9604,
+                    "shared-assets",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/shared-assets",
+                    "/srv/data/shared-assets",
+                    DirectJobState::Queued,
+                    TransferState::Queued,
+                    None,
+                    None,
+                    0,
+                    128_000_000,
+                    (0, 36),
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 5. 历史：直传已完成（展开详情展示方向、地址及「已核对数量和大小」）
+                self.transfers.push(make_direct_row(
+                    9605,
+                    "app.tar.gz",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/app.tar.gz",
+                    "/srv/data/app.tar.gz",
+                    DirectJobState::Done,
+                    TransferState::Done,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    48_234_496,
+                    48_234_496,
+                    (1, 1),
+                    Some(100),
+                    0,
+                    None,
+                    Some(2),
+                    Some(10),
+                ));
+                self.queue_expanded_history.insert(9605);
+            }
+            "states" => {
+                self.queue_open = true;
+                self.queue_history_open = true;
+                self.queue_height = Some(280.0);
+
+                // 1. 取消中（归进行中，取消按钮禁用）
+                self.transfers.push(make_direct_row(
+                    9701,
+                    "big.bin",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/big.bin",
+                    "/srv/data/big.bin",
+                    DirectJobState::Cancelling,
+                    TransferState::Running,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    124_000_000,
+                    300_000_000,
+                    (0, 1),
+                    Some(41),
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 2. 状态未知，等待重连（归暂停/等重连，只显示「不再跟踪」，无重试/改中转/移除/暂停）
+                self.transfers.push(make_direct_row(
+                    9702,
+                    "releases",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/releases",
+                    "/srv/data/releases",
+                    DirectJobState::StatusUnknown,
+                    TransferState::WaitingReconnect,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    64_000_000,
+                    180_000_000,
+                    (18, 52),
+                    Some(35),
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 3. 已取消（归历史）
+                self.transfers.push(make_direct_row(
+                    9703,
+                    "old-archive.tar.gz",
+                    "db-1",
+                    "web-1",
+                    "/srv/data/old-archive.tar.gz",
+                    "/srv/www/old-archive.tar.gz",
+                    DirectJobState::Cancelled,
+                    TransferState::Cancelled,
+                    Some(DirectDirection::Pull),
+                    Some("deploy@10.20.1.12:22"),
+                    16_000_000,
+                    90_000_000,
+                    (0, 1),
+                    None,
+                    0,
+                    None,
+                    Some(3),
+                    Some(15),
+                ));
+            }
+            other => return Err(format!("未知的 u80_demo 预设：{other:?}")),
+        }
+        self.sync_install_state();
+        Ok(())
     }
 }
 
