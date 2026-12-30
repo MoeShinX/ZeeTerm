@@ -2390,3 +2390,306 @@ fn review2_j5_ui_queued_job_survives_a_reconnect_while_waiting(cx: &mut TestAppC
     }
     assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
 }
+
+// ---- J5 与相关界面行为 ----
+
+fn right_spec() -> DirectEndpointSpec {
+    DirectEndpointSpec {
+        label: "db-1".to_owned(),
+        saved_host: "10.20.1.12".to_owned(),
+        saved_port: 22,
+        username: "deploy".to_owned(),
+    }
+}
+
+fn hold_both_permits() -> Vec<tokio::sync::OwnedSemaphorePermit> {
+    (0..2)
+        .map(|_| {
+            super::direct_ui::direct_semaphore()
+                .clone()
+                .try_acquire_owned()
+                .expect("名额")
+        })
+        .collect()
+}
+
+/// 放一段时间事件，确认后台不会把状态推走。
+fn pump_for(h: &mut DirectDualHarness<'_>, millis: u64) {
+    let deadline = Instant::now() + Duration::from_millis(millis);
+    while Instant::now() < deadline {
+        h.wait("推进事件", |_, _| true);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn disconnect_right(h: &mut DirectDualHarness<'_>) {
+    h.host_right.closed.store(true, Ordering::SeqCst);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.handle_direct_disconnect(cx)));
+}
+
+fn set_right_slot(h: &mut DirectDualHarness<'_>, host: &Arc<UiFakeDirectHost>) {
+    let (right, host) = (h.right.clone(), Arc::clone(host));
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, _| v.set_test_direct_endpoint(host, right_spec()));
+    });
+}
+
+fn open_with_file<'a>(
+    cx: &'a mut TestAppContext,
+    s_left: &InProcServer,
+    s_right: &InProcServer,
+    name: &str,
+) -> DirectDualHarness<'a> {
+    s_left.root.write(name, b"part1");
+    let h = DirectDualHarness::open(cx, s_left, s_right);
+    h.host_left.put_file(&format!("/{name}"), b"part1");
+    h
+}
+
+/// 轮到排队任务时还没重连：停在「状态未知」，之后重连能传完。
+#[::gpui::test]
+fn j5_ui_queued_job_waits_when_not_reconnected_in_time(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5q-l"),
+        InProcServer::start("u80-j5q-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5q.bin");
+    let held = hold_both_permits();
+    h.click_direct_to_right("j5q.bin");
+    h.wait("排队中", |r, _| {
+        review_state(r) == Some(DirectJobState::Queued)
+    });
+    disconnect_right(&mut h);
+    drop(held);
+    h.wait("轮到了但没连上", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    review_reconnect_right(&mut h);
+    h.wait("重连后传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+}
+
+/// 重试还没开跑（在排名额）就断线：重连后要接着跑，不能丢。
+#[::gpui::test]
+fn j5_ui_retry_disconnected_before_it_starts_resumes(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5r-l"),
+        InProcServer::start("u80-j5r-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5r.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("j5r.bin");
+    h.wait("先失败一次", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    let held = hold_both_permits();
+    let job_id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.retry_direct_transfer(job_id, cx)));
+    disconnect_right(&mut h);
+    h.wait("状态未知", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    drop(held);
+    pump_for(&mut h, 200);
+    review_reconnect_right(&mut h);
+    h.wait("重连后有结果", |r, _| {
+        matches!(
+            review_state(r),
+            Some(DirectJobState::Done | DirectJobState::NeedsAttention(_))
+        )
+    });
+    assert_eq!(h.read(|r, _| review_state(r)), Some(DirectJobState::Done));
+}
+
+/// 槽位换成了别的服务器：排队任务和重连恢复都不会传过去；换回原来的服务器后传完。
+#[::gpui::test]
+fn j5_ui_never_transfers_to_a_different_server_in_the_same_slot(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5k-l"),
+        InProcServer::start("u80-j5k-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5k.bin");
+    let held = hold_both_permits();
+    h.click_direct_to_right("j5k.bin");
+    h.wait("排队中", |r, _| {
+        review_state(r) == Some(DirectJobState::Queued)
+    });
+    let original = Arc::clone(&h.host_right);
+    let other = UiFakeDirectHost::new("deploy@db-2:22", "boot-db-2", "10.20.1.13", None);
+    UiFakeDirectHost::link(&h.host_left, &other);
+    set_right_slot(&mut h, &other);
+    drop(held);
+    h.wait("当作没连上", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| v.resume_unknown_direct_jobs_if_connected(cx));
+    });
+    pump_for(&mut h, 300);
+    assert_eq!(
+        h.read(|r, _| review_state(r)),
+        Some(DirectJobState::StatusUnknown)
+    );
+    assert!(!other.fs.lock().unwrap().contains_key("/j5k.bin"));
+
+    UiFakeDirectHost::link(&h.host_left, &original);
+    review_reconnect_right(&mut h);
+    h.wait("换回原服务器后传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    assert!(!other.fs.lock().unwrap().contains_key("/j5k.bin"));
+}
+
+/// 答完同名询问时槽位已是别的服务器：不开跑。
+#[::gpui::test]
+fn j5_ui_conflict_answer_is_not_sent_to_a_different_server(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5a-l"),
+        InProcServer::start("u80-j5a-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5a.bin");
+    h.host_right.put_file("/j5a.bin", b"old");
+    h.click_direct_to_right("j5a.bin");
+    h.wait("询问同名", |r, _| r.front_direct_conflict().is_some());
+    let other = UiFakeDirectHost::new("deploy@db-2:22", "boot-db-2", "10.20.1.13", None);
+    UiFakeDirectHost::link(&h.host_left, &other);
+    set_right_slot(&mut h, &other);
+    let right = h.right.clone();
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.answer_direct_conflict(DirectUiConflictAction::FileOverwrite, window, cx)
+        });
+    });
+    pump_for(&mut h, 300);
+    assert_eq!(h.host_left.rsync_runs.load(Ordering::SeqCst), 0);
+    assert!(!other.fs.lock().unwrap().contains_key("/j5a.bin"));
+}
+
+/// 新连接先换好，旧连接上的任务随后才停在「状态未知」：直接恢复，不用等下一次重连。
+#[::gpui::test]
+fn j5_ui_status_unknown_after_the_reconnect_notice_still_resumes(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5e-l"),
+        InProcServer::start("u80-j5e-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5e.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.click_direct_to_right("j5e.bin");
+    h.wait("传输中", |r, _| {
+        review_state(r) == Some(DirectJobState::Transferring)
+    });
+    let old = Arc::clone(&h.host_left);
+    let fresh = UiFakeDirectHost::new(
+        &old.key,
+        "boot-web-1",
+        "10.20.1.11",
+        Some(s_left.root.path().to_path_buf()),
+    );
+    fresh.put_file("/j5e.bin", b"part1");
+    UiFakeDirectHost::link(&fresh, &h.host_right);
+    let (left, host) = (h.left.clone(), Arc::clone(&fresh));
+    h.cx.update(|_, cx| {
+        left.update(cx, |v, _| {
+            v.set_test_direct_endpoint(
+                host,
+                DirectEndpointSpec {
+                    label: "web-1".to_owned(),
+                    saved_host: "10.20.1.11".to_owned(),
+                    saved_port: 22,
+                    username: "deploy".to_owned(),
+                },
+            );
+        });
+    });
+    old.closed.store(true, Ordering::SeqCst);
+    h.wait("自动恢复后传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+}
+
+/// 连接没断、开通道失败：停在「需要处理」，不会反复重试。
+#[::gpui::test]
+fn j5_ui_channel_failure_needs_attention_without_retry_loop(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5c-l"),
+        InProcServer::start("u80-j5c-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5c.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::ChannelFails;
+    h.click_direct_to_right("j5c.bin");
+    h.wait("需要处理", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    pump_for(&mut h, 300);
+    assert!(h.read(|r, _| matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))));
+    assert_eq!(h.host_left.rsync_runs.load(Ordering::SeqCst), 1);
+}
+
+/// 传输中就显示已传的文件数，不再一直是 0。
+#[::gpui::test]
+fn ui_file_count_follows_progress_while_transferring(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-cnt-l"),
+        InProcServer::start("u80-cnt-r"),
+    );
+    s_left.root.write("cnt/1.bin", b"one");
+    s_left.root.write("cnt/2.bin", b"two");
+    let mut h = DirectDualHarness::open(cx, &s_left, &s_right);
+    h.host_left.put_file("/cnt/1.bin", b"one");
+    h.host_left.put_file("/cnt/2.bin", b"two");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::HangTransfer;
+    h.click_direct_to_right("cnt");
+    h.wait("进度里报了第一个文件", |r, _| {
+        r.transfers
+            .first()
+            .is_some_and(|row| row.done_files == 1 && row.total_files == 2)
+    });
+    let job_id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.cancel_direct_transfer(job_id, cx)));
+    h.wait("已取消", |r, _| {
+        review_state(r) == Some(DirectJobState::Cancelled)
+    });
+}
+
+/// 改名后的落位名上已有文件时弹出的面板指的是新名字：「覆盖」不作数。
+#[::gpui::test]
+fn ui_overwrite_is_ignored_on_a_renamed_destination_prompt(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-ren-l"),
+        InProcServer::start("u80-ren-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "ren.bin");
+    h.host_right.put_file("/ren.bin", b"original");
+    h.host_right.put_file("/taken.bin", b"taken");
+    h.click_direct_to_right("ren.bin");
+    h.wait("询问同名", |r, _| r.front_direct_conflict().is_some());
+    let right = h.right.clone();
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.direct_conflict_name_input
+                .update(cx, |input, cx| input.set_value("taken.bin", window, cx));
+            v.answer_direct_conflict(DirectUiConflictAction::Rename, window, cx);
+        });
+    });
+    h.wait("新名字也有文件，再问一次", |r, _| {
+        r.front_direct_conflict()
+            .is_some_and(|(_, c, _)| c.renamed_target)
+    });
+    h.cx.update(|window, cx| {
+        right.update(cx, |v, cx| {
+            v.answer_direct_conflict(DirectUiConflictAction::FileOverwrite, window, cx)
+        });
+    });
+    assert!(h.read(|r, _| r.front_direct_conflict().is_some()));
+    assert_eq!(
+        h.read(|r, _| review_state(r).map(|s| matches!(s, DirectJobState::NeedsAttention(_)))),
+        Some(true)
+    );
+    assert_eq!(h.host_left.rsync_runs.load(Ordering::SeqCst), 0);
+}

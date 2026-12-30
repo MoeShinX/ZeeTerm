@@ -4442,6 +4442,13 @@ mod tests {
         },
         /// 模拟异常退出码为 0 但实际没有更新目标文件（用于验证 H3 收尾核对拒绝未变过的重传目标）。
         NoOpExitZero,
+        /// 源在传的过程中变大：写到目标的是变大后的内容。
+        GrowSourceWhileSending {
+            abs_source_file: String,
+            extra_bytes: Vec<u8>,
+        },
+        /// 连接没断，但开不了跑 rsync 的通道。
+        StreamChannelFails,
     }
 
     struct FakeExecHost {
@@ -5241,8 +5248,31 @@ mod tests {
                         RsyncBehavior::GrowSourceMidFlight { .. } => 3,
                         RsyncBehavior::RaceCreateTargetBeforeLink { .. } => 4,
                         RsyncBehavior::NoOpExitZero => 5,
+                        RsyncBehavior::GrowSourceWhileSending {
+                            abs_source_file,
+                            extra_bytes,
+                        } => {
+                            if let Some(node) =
+                                src_host_ref.fs.lock().unwrap().get_mut(abs_source_file)
+                            {
+                                node.bytes.extend_from_slice(extra_bytes);
+                                node.mtime += 1;
+                                node.ctime += 1;
+                            }
+                            0
+                        }
+                        RsyncBehavior::StreamChannelFails => 6,
                     }
                 };
+
+                if behavior == 6 {
+                    self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                    peer.procs.lock().unwrap().retain(|(_, t)| t != &tag);
+                    return Err(crate::error::ZeetermError::Shell(Reason::new(
+                        rk::DIRECT_EXEC_FAILED,
+                        "开通道失败",
+                    )));
+                }
 
                 if behavior == 5 {
                     self.procs.lock().unwrap().retain(|(_, t)| t != &tag);
@@ -6427,7 +6457,6 @@ mod tests {
         }
     }
 
-
     #[tokio::test]
     async fn review_extra_created_directory_does_not_own_future_files() {
         let (a, b) = review_pair();
@@ -6496,7 +6525,528 @@ mod tests {
         assert!(a.node("/srv/src/item").is_none());
         let notes = s.snapshot().notes.len();
         eprintln!("K3 state={status:?}, notes={notes}");
-        assert!(status != DirectJobState::Done || notes > 0);
+        assert_eq!(status, DirectJobState::Done);
+        assert!(s
+            .snapshot()
+            .notes
+            .iter()
+            .any(|n| n.key() == rk::DIRECT_NOTE_SOURCE_GONE_AT_VERIFY));
+    }
+
+    /// K3：核对时源路径变成了别的类型，单独一句提示。
+    #[tokio::test]
+    async fn k3_source_type_changed_during_verification_has_its_own_notice() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/item", b"new", 0o644, 10, 10);
+        let mut s = review_session("zt_k3_type", &["item"], RsyncPreserveOptions::default());
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let cb = |snap: DirectJobSnapshot| {
+            if snap.state == DirectJobState::Verifying {
+                a.fs.lock().unwrap().remove("/srv/src/item");
+                a.put_dir("/srv/src/item", 0o755, "ops:ops", 20);
+            }
+        };
+        let status = s
+            .run_with_callbacks(
+                &DirectRouteCache::new(),
+                &*a,
+                &ea,
+                &*b,
+                &eb,
+                None,
+                Some(&cb),
+                &|_| {},
+            )
+            .await;
+        assert_eq!(status, DirectJobState::Done);
+        let keys: Vec<_> = s.snapshot().notes.iter().map(Reason::key).collect();
+        assert!(keys.contains(&rk::DIRECT_NOTE_SOURCE_NOT_FILE_AT_VERIFY));
+        assert!(!keys.contains(&rk::DIRECT_NOTE_SOURCE_GONE_AT_VERIFY));
+    }
+
+    fn attention_key(state: &DirectJobState) -> &str {
+        match state {
+            DirectJobState::NeedsAttention(reason) => reason.key(),
+            other => panic!("应当停在「需要处理」，实际: {other:?}"),
+        }
+    }
+
+    async fn run_watching(
+        s: &mut DirectCopySession,
+        a: &Arc<FakeExecHost>,
+        b: &Arc<FakeExecHost>,
+        on_state: &(dyn Fn(DirectJobSnapshot) + Send + Sync),
+    ) -> DirectJobState {
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        s.run_with_callbacks(
+            &DirectRouteCache::new(),
+            a.as_ref(),
+            &ea,
+            b.as_ref(),
+            &eb,
+            None,
+            Some(on_state),
+            &|_| {},
+        )
+        .await
+    }
+
+    /// J1：报名在断线时丢了。开了「保留时间」且大小、mtime 都和源一样才自动续传，否则问。
+    #[tokio::test]
+    async fn j1_lost_report_is_trusted_only_with_preserved_matching_mtime() {
+        for (preserve_mtime, landed_mtime, resumes) in
+            [(true, 10, true), (true, 11, false), (false, 10, false)]
+        {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+            a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+            let preserve = RsyncPreserveOptions {
+                preserve_mtime,
+                preserve_permissions: false,
+            };
+            let mut s = review_session("zt_j1_lost", &["dir"], preserve);
+            assert_eq!(
+                run_then_drop(&mut s, &a, &b, &[], true, false).await,
+                DirectJobState::StatusUnknown
+            );
+            b.put_file("/data/dst/dir/1.txt", b"one", 0o644, landed_mtime, 300);
+            let st = review_reconnect(&mut s, &a, &b).await;
+            if resumes {
+                assert_eq!(st, DirectJobState::Done);
+                assert_eq!(b.node("/data/dst/dir/2.txt").unwrap().bytes, b"two");
+            } else {
+                assert_eq!(attention_key(&st), rk::DIRECT_RECONNECT_TARGET_CHANGED);
+                assert_eq!(
+                    s.pending_top_conflicts()[0].changed_files,
+                    vec!["dir/1.txt".to_owned()]
+                );
+            }
+        }
+    }
+
+    /// 源在传的时候变大（传完才变 / 传的过程中就变）：核对不一致；目标没动时重试自动按新源传完，
+    /// 目标又被别人改过就问。
+    #[tokio::test]
+    async fn j1_source_growing_during_transfer_retries_unless_target_changed() {
+        for top in ["f.bin", "dir"] {
+            for while_sending in [false, true] {
+                for target_edited in [false, true] {
+                    let case = format!("{top} 传输中={while_sending} 目标被改={target_edited}");
+                    let rel = if top == "dir" { "dir/f.bin" } else { top };
+                    let (src, dst) = (format!("/srv/src/{rel}"), format!("/data/dst/{rel}"));
+                    let (a, b) = review_pair();
+                    a.put_file(&src, b"v1", 0o644, 10, 10);
+                    *a.rsync_behavior.lock().unwrap() = if while_sending {
+                        RsyncBehavior::GrowSourceWhileSending {
+                            abs_source_file: src.clone(),
+                            extra_bytes: b"++".to_vec(),
+                        }
+                    } else {
+                        RsyncBehavior::GrowSourceMidFlight {
+                            abs_source_file: src.clone(),
+                            extra_bytes: b"++".to_vec(),
+                        }
+                    };
+                    let mut s =
+                        review_session("zt_j1_grow", &[top], RsyncPreserveOptions::default());
+                    let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+                    assert_eq!(attention_key(&st), rk::DIRECT_VERIFY_MISMATCH, "{case}");
+                    *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+                    if target_edited {
+                        b.put_file(&dst, b"someone else", 0o644, 900, 900);
+                    }
+                    let st = review_retry(&mut s, &a, &b).await;
+                    if target_edited {
+                        assert_eq!(
+                            attention_key(&st),
+                            rk::DIRECT_RECONNECT_TARGET_CHANGED,
+                            "{case}"
+                        );
+                        assert_eq!(b.node(&dst).unwrap().bytes, b"someone else", "{case}");
+                    } else {
+                        assert_eq!(st, DirectJobState::Done, "{case}");
+                        assert_eq!(b.node(&dst).unwrap().bytes, a.node(&src).unwrap().bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 之前就完成的文件在本轮传输期间被改过：不能拿新快照盖掉旧记录、报完成。
+    #[tokio::test]
+    async fn verify_does_not_adopt_a_changed_previously_completed_file() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+            exit_code: 23,
+            stderr: "boom".to_owned(),
+        };
+        let mut s = review_session("zt_done_edit", &["dir"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        assert!(s.ledger().get("dir/1.txt").is_some());
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        let st = run_watching(&mut s, &a, &b, &|snap| {
+            if snap.state == DirectJobState::Transferring {
+                b.put_file("/data/dst/dir/1.txt", b"XXX", 0o644, 900, 900);
+            }
+        })
+        .await;
+        assert_eq!(attention_key(&st), rk::DIRECT_VERIFY_MISMATCH);
+        let st = review_retry(&mut s, &a, &b).await;
+        assert_eq!(attention_key(&st), rk::DIRECT_RECONNECT_TARGET_CHANGED);
+        assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"XXX");
+    }
+
+    /// 落位时已经记过完成的文件，断线后补记录不能用新快照盖掉旧记录。
+    #[tokio::test]
+    async fn harvest_keeps_the_record_written_when_the_file_landed() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/f.txt", b"mine", 0o644, 10, 10);
+        let mut s = review_session("zt_link_rec", &["f.txt"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|snap| {
+            if snap.state == DirectJobState::Verifying {
+                b.put_file("/data/dst/f.txt", b"MINE", 0o644, 900, 900);
+                b.disconnect();
+                a.disconnect();
+            }
+        })
+        .await;
+        assert_eq!(st, DirectJobState::StatusUnknown);
+        let st = review_reconnect(&mut s, &a, &b).await;
+        assert_eq!(attention_key(&st), rk::DIRECT_RECONNECT_TARGET_CHANGED);
+        assert_eq!(b.node("/data/dst/f.txt").unwrap().bytes, b"MINE");
+    }
+
+    /// K2：选「合并覆盖」后，弹窗之后目标里的文件被改、或冒出新文件，都要停下重问；
+    /// 再选一次能传完；什么都没变则直接传完。提示里不带内部分类名。
+    #[tokio::test]
+    async fn k2_merge_overwrite_is_bound_to_what_the_prompt_showed() {
+        for changed in [None, Some("dir/old.txt"), Some("dir/add.txt")] {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/old.txt", b"new-old", 0o644, 10, 10);
+            a.put_file("/srv/src/dir/add.txt", b"new-add", 0o644, 10, 10);
+            b.put_file("/data/dst/dir/old.txt", b"orig", 0o644, 5, 5);
+            let mut s = review_session("zt_k2", &["dir"], RsyncPreserveOptions::default());
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+            if let Some(rel) = changed {
+                b.put_file(&format!("/data/dst/{rel}"), b"external", 0o644, 50, 50);
+            }
+            let overwrite = DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite);
+            s.set_top_decision("dir", overwrite.clone());
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            if let Some(rel) = changed {
+                assert_eq!(attention_key(&st), rk::DIRECT_RECONNECT_TARGET_CHANGED);
+                assert_eq!(
+                    b.node(&format!("/data/dst/{rel}")).unwrap().bytes,
+                    b"external"
+                );
+                assert_eq!(
+                    s.pending_top_conflicts()[0].changed_files,
+                    vec![rel.to_owned()]
+                );
+                let DirectJobState::NeedsAttention(reason) = &st else {
+                    unreachable!()
+                };
+                let shown = reason.zh();
+                assert!(shown.contains(rel), "{shown}");
+                assert!(
+                    !shown.contains("Appeared") && !shown.contains("Modified"),
+                    "{shown}"
+                );
+                s.set_top_decision("dir", overwrite);
+                assert_eq!(
+                    run_watching(&mut s, &a, &b, &|_| {}).await,
+                    DirectJobState::Done
+                );
+            } else {
+                assert_eq!(st, DirectJobState::Done);
+            }
+            assert_eq!(b.node("/data/dst/dir/old.txt").unwrap().bytes, b"new-old");
+            assert_eq!(b.node("/data/dst/dir/add.txt").unwrap().bytes, b"new-add");
+        }
+    }
+
+    /// K4：两个条目落到同一个名字上，写任何东西之前停下；重试后再填同一个名字仍然停下。
+    #[tokio::test]
+    async fn k4_same_target_name_stops_before_writing_even_when_answered_again() {
+        // (顶层条目, 源文件, 改名的条目, 撞上的名字)
+        type Case = (
+            [&'static str; 2],
+            [&'static str; 2],
+            &'static [&'static str],
+            &'static str,
+        );
+        let cases: [Case; 3] = [
+            (
+                ["one", "two"],
+                ["one/shared", "two/shared"],
+                &["one", "two"],
+                "same",
+            ),
+            (
+                ["one.txt", "two.txt"],
+                ["one.txt", "two.txt"],
+                &["one.txt", "two.txt"],
+                "same.txt",
+            ),
+            (
+                ["one", "two"],
+                ["one/shared", "two/shared"],
+                &["two"],
+                "one",
+            ),
+        ];
+        for (tops, files, renamed, name) in cases {
+            let (a, b) = review_pair();
+            b.put_dir("/data/dst", 0o755, "ops:ops", 5);
+            for (file, body) in files.iter().zip([b"111", b"222"]) {
+                a.put_file(&format!("/srv/src/{file}"), body, 0o644, 10, 10);
+            }
+            let mut s = review_session("zt_k4", &tops, RsyncPreserveOptions::default());
+            let rename = |top: &str, to: &str| {
+                if top.ends_with(".txt") {
+                    DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(to.into()))
+                } else {
+                    DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename(to.into()))
+                }
+            };
+            for top in renamed {
+                s.set_top_decision(*top, rename(top, name));
+            }
+            let mut again = String::new();
+            for round in 0..2 {
+                let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+                assert_eq!(
+                    attention_key(&st),
+                    rk::DIRECT_RENAME_DUPLICATE,
+                    "{name} 第 {round} 次"
+                );
+                assert!(a.rsync_invocations.lock().unwrap().is_empty());
+                assert_eq!(s.pending_top_conflicts().len(), 1);
+                let prompt = s.pending_top_conflicts()[0].clone();
+                assert!(prompt.renamed_target);
+                assert_ne!(prompt.suggested_new_name, name);
+                again = prompt.suggested_new_name;
+                // 第一轮照旧填同一个名字
+                s.set_top_decision(prompt.top_name.clone(), rename(&prompt.top_name, name));
+            }
+            let asked = renamed[renamed.len() - 1];
+            s.set_top_decision(asked, rename(asked, &again));
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert_eq!(st, DirectJobState::Done, "{name}");
+            let copied =
+                b.fs.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(path, node)| {
+                        path.starts_with("/data/dst/") && node.kind == EntryKindTag::File
+                    })
+                    .count();
+            assert_eq!(copied, 2, "两个条目的内容必须分开存放");
+        }
+    }
+
+    /// 改名后重新弹出的面板显示的是新名字：那上面的覆盖 / 合并不能套到原名上，
+    /// 再填一次同一个新名字也不等于授权覆盖里面被改过的文件。
+    #[tokio::test]
+    async fn renamed_destination_prompt_never_authorises_an_overwrite() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+        b.put_file("/data/dst/dir/1.txt", b"KEEP", 0o644, 5, 5);
+        let rename =
+            DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename("dir-copy".into()));
+        let mut s = review_session("zt_renamed", &["dir"], RsyncPreserveOptions::default());
+        s.set_top_decision("dir", rename.clone());
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+            exit_code: 23,
+            stderr: "boom".to_owned(),
+        };
+        let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        b.put_file("/data/dst/dir-copy/1.txt", b"edited", 0o644, 900, 900);
+        for answer in [
+            None,
+            Some(DirectTopConflictDecision::Dir(
+                DirectDirConflictChoice::MergeOverwrite,
+            )),
+            Some(rename),
+        ] {
+            if let Some(answer) = answer {
+                s.set_top_decision("dir", answer);
+            }
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert_eq!(attention_key(&st), rk::DIRECT_RECONNECT_TARGET_CHANGED);
+            let prompt = &s.pending_top_conflicts()[0];
+            assert!(prompt.renamed_target);
+            assert_eq!(prompt.target_path, "/data/dst/dir-copy");
+            assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"KEEP");
+            assert_eq!(b.node("/data/dst/dir-copy/1.txt").unwrap().bytes, b"edited");
+            assert!(b.node("/data/dst/dir/2.txt").is_none());
+        }
+    }
+
+    /// 改名后的落位名被别人抢占：改名决定保留，重试仍然问新名字，绝不落回原名。
+    #[tokio::test]
+    async fn taken_rename_target_keeps_the_rename_choice() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/a.txt", b"mine", 0o644, 10, 10);
+        b.put_dir("/data/dst", 0o755, "ops:ops", 5);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::RaceCreateTargetBeforeLink {
+            abs_target_file: "/data/dst/b.txt".to_owned(),
+            raced_bytes: b"other".to_vec(),
+        };
+        let mut s = review_session("zt_taken", &["a.txt"], RsyncPreserveOptions::default());
+        s.set_top_decision(
+            "a.txt",
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Rename("b.txt".into())),
+        );
+        for round in 0..2 {
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)), "{round}");
+            let prompt = &s.pending_top_conflicts()[0];
+            assert!(prompt.renamed_target);
+            assert_eq!(prompt.target_path, "/data/dst/b.txt");
+            assert!(b.node("/data/dst/a.txt").is_none(), "落回了原名");
+            assert_eq!(b.node("/data/dst/b.txt").unwrap().bytes, b"other");
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        }
+    }
+
+    /// J3：上一轮没确认停掉、这次确认了，要先把上一轮传好的记下来再往下走。
+    #[tokio::test]
+    async fn j3_late_stop_confirmation_records_the_previous_attempt_first() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+            exit_code: 23,
+            stderr: "boom".to_owned(),
+        };
+        b.refuse_stop_task.store(true, Ordering::SeqCst);
+        let mut s = review_session("zt_j3_late", &["dir"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+        assert_eq!(attention_key(&st), rk::DIRECT_PROCESS_STOP_UNCONFIRMED);
+        b.refuse_stop_task.store(false, Ordering::SeqCst);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+        assert_eq!(
+            run_watching(&mut s, &a, &b, &|_| {}).await,
+            DirectJobState::Done
+        );
+    }
+
+    /// J3：覆盖前一刻发现目标被改、同时确认不了旧进程停没停，不能放锁。
+    #[tokio::test]
+    async fn j3_overwrite_recheck_keeps_locks_while_stop_is_unconfirmed() {
+        // true：源更新后的单独重传；false：用户选覆盖后的批次前核对
+        for source_updated in [true, false] {
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+            a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+            let mut s = review_session("zt_j3_site", &["dir"], RsyncPreserveOptions::default());
+            if source_updated {
+                *a.rsync_behavior.lock().unwrap() = RsyncBehavior::FailAfterFirstFile {
+                    exit_code: 23,
+                    stderr: "boom".to_owned(),
+                };
+            } else {
+                b.put_file("/data/dst/dir/1.txt", b"orig", 0o644, 5, 5);
+            }
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+            *a.rsync_behavior.lock().unwrap() = RsyncBehavior::Normal;
+            if source_updated {
+                a.put_file("/srv/src/dir/1.txt", b"one-v2", 0o644, 20, 20);
+            } else {
+                s.set_top_decision(
+                    "dir",
+                    DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+                );
+            }
+            let st = run_watching(&mut s, &a, &b, &|snap| {
+                if snap.state == DirectJobState::Transferring {
+                    b.put_file("/data/dst/dir/1.txt", b"external", 0o644, 900, 900);
+                    b.refuse_stop_task.store(true, Ordering::SeqCst);
+                }
+            })
+            .await;
+            assert_eq!(
+                attention_key(&st),
+                rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                "源更新={source_updated}"
+            );
+            assert!(s.locks_held() && s.process_stop_unconfirmed());
+            assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"external");
+        }
+    }
+
+    /// 传输中的文件数按整个任务累加（早已完成的 + 每趟 rsync 的 `xfr#`），不倒退、不超过总数；
+    /// 进入核对时显示已传的数量。
+    #[tokio::test]
+    async fn file_count_accumulates_across_passes_and_shows_while_verifying() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
+        a.put_file("/srv/src/top.txt", b"top", 0o644, 10, 10);
+        b.put_dir("/data/dst", 0o755, "ops:ops", 5);
+        let mut s = review_session(
+            "zt_count",
+            &["dir", "top.txt"],
+            RsyncPreserveOptions::default(),
+        );
+        let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
+        let frames = Mutex::new(Vec::new());
+        let verifying = Mutex::new(None);
+        let st = s
+            .run_with_callbacks(
+                &DirectRouteCache::new(),
+                a.as_ref(),
+                &ea,
+                b.as_ref(),
+                &eb,
+                None,
+                Some(&|snap: DirectJobSnapshot| {
+                    if snap.state == DirectJobState::Verifying {
+                        *verifying.lock().unwrap() = Some((snap.done_files, snap.total_files));
+                    }
+                }),
+                &|frame: ProgressFrame| frames.lock().unwrap().extend(frame.xfr_done),
+            )
+            .await;
+        assert_eq!(st, DirectJobState::Done);
+        assert_eq!(*frames.lock().unwrap(), vec![2, 3]);
+        assert_eq!(*verifying.lock().unwrap(), Some((3, 3)));
+    }
+
+    /// 停在「需要处理」时不能把只在进度里报过、没落位的文件算成完成。
+    #[tokio::test]
+    async fn file_count_after_a_failed_landing_only_counts_landed_files() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/f.txt", b"mine", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::RaceCreateTargetBeforeLink {
+            abs_target_file: "/data/dst/f.txt".to_owned(),
+            raced_bytes: b"other".to_vec(),
+        };
+        let mut s = review_session("zt_count_fail", &["f.txt"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+        assert!(matches!(st, DirectJobState::NeedsAttention(_)));
+        assert_eq!(s.snapshot().done_files, 0);
+    }
+
+    /// J5：连接没断但开不了传输通道，是失败而不是断线，不能停在「状态未知」。
+    #[tokio::test]
+    async fn j5_channel_failure_while_connected_is_a_failure_not_a_disconnect() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/f.txt", b"mine", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::StreamChannelFails;
+        let mut s = review_session("zt_j5_chan", &["f.txt"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+        assert_eq!(attention_key(&st), rk::DIRECT_TRANSFER_CHANNEL_FAILED);
+        assert!(!s.locks_held());
     }
 
     #[tokio::test]
