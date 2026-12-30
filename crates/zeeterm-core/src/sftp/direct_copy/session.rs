@@ -198,7 +198,9 @@ pub async fn stop_task_processes_on_host(
     let grace_ms = u64::try_from(term_grace.as_millis())
         .unwrap_or(5_000)
         .max(40);
-    let (sleep_secs_str, frac_iters) = if grace_ms >= 300 {
+    let (sleep_secs_str, frac_iters) = if grace_ms >= 800 {
+        ("0.4", (grace_ms / 400).max(1))
+    } else if grace_ms >= 300 {
         ("0.3", (grace_ms / 300).max(1))
     } else {
         ("0.02", (grace_ms / 20).max(1))
@@ -286,26 +288,29 @@ pub async fn stop_task_processes_on_host(
             "  fi\n",
             "  i=$((i + 1))\n",
             "done\n",
-            "pids=$(find_matching)\n",
-            "if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
             "for p in $pids; do\n",
-            "  if has_tag \"$p\"; then kill -KILL \"$p\" 2>/dev/null || true; fi\n",
+            "  if [ -d \"/proc/$p\" ] && has_tag \"$p\"; then kill -KILL \"$p\" 2>/dev/null || true; fi\n",
             "done\n",
+            "rem=$(find_matching)\n",
+            "for p in $rem; do\n",
+            "  if [ -d \"/proc/$p\" ] && has_tag \"$p\"; then kill -KILL \"$p\" 2>/dev/null || true; fi\n",
+            "done\n",
+            "all_killed=\"$pids $rem\"\n",
             "j=0\n",
-            "while [ \"$j\" -lt 5 ]; do\n",
-            "  if ! any_dir_alive \"$pids\"; then\n",
-            "    pids=$(find_matching)\n",
-            "    if [ -z \"$pids\" ]; then printf 'STOP_RESULT=STOPPED\\n'; exit 0; fi\n",
+            "while [ \"$j\" -lt 10 ]; do\n",
+            "  if ! any_dir_alive \"$all_killed\"; then\n",
+            "    printf 'STOP_RESULT=STOPPED\\n'\n",
+            "    exit 0\n",
             "  fi\n",
             "  if [ \"$use_frac\" = '1' ]; then\n",
-            "    sleep {sleep_secs} 2>/dev/null || true\n",
+            "    sleep 0.05 2>/dev/null || true\n",
             "  else\n",
             "    sleep 1 2>/dev/null || true\n",
             "    break\n",
             "  fi\n",
             "  j=$((j + 1))\n",
             "done\n",
-            "if [ -z \"$(find_matching)\" ]; then\n",
+            "if ! any_dir_alive \"$all_killed\"; then\n",
             "  printf 'STOP_RESULT=STOPPED\\n'\n",
             "else\n",
             "  printf 'STOP_RESULT=UNCONFIRMED\\n'\n",
