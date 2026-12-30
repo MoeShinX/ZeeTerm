@@ -2616,6 +2616,40 @@ fn j5_ui_cancel_queued_job_without_a_connection_ends_cancelled(cx: &mut TestAppC
     assert!(!original.fs.lock().unwrap().contains_key("/j5x.bin"));
 }
 
+/// 重试排到名额时槽位已是别的服务器：挂到「状态未知」，换回原服务器后接着跑。
+#[::gpui::test]
+fn j5_ui_retry_that_finds_no_connection_waits_for_reconnect(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-j5t-l"),
+        InProcServer::start("u80-j5t-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "j5t.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("j5t.bin");
+    h.wait("先失败一次", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::Normal;
+    let held = hold_both_permits();
+    let job_id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| right.update(cx, |v, cx| v.retry_direct_transfer(job_id, cx)));
+    let original = Arc::clone(&h.host_right);
+    let other = UiFakeDirectHost::new("deploy@db-2:22", "boot-db-2", "10.20.1.13", None);
+    UiFakeDirectHost::link(&h.host_left, &other);
+    set_right_slot(&mut h, &other);
+    drop(held);
+    h.wait("当作没连上", |r, _| {
+        review_state(r) == Some(DirectJobState::StatusUnknown)
+    });
+    UiFakeDirectHost::link(&h.host_left, &original);
+    review_reconnect_right(&mut h);
+    h.wait("换回原服务器后传完", |r, _| {
+        review_state(r) == Some(DirectJobState::Done)
+    });
+    assert!(!other.fs.lock().unwrap().contains_key("/j5t.bin"));
+}
+
 /// 排队期间连接换过、旧连接还没断开：轮到它时用现在的连接。
 #[::gpui::test]
 fn j5_ui_queued_job_uses_the_connection_current_when_it_starts(cx: &mut TestAppContext) {
