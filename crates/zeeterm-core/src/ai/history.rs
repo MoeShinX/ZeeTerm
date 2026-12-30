@@ -306,7 +306,9 @@ impl HistoryStore {
     pub fn mark_deleted(&self, agent: &str, id: &str, session_id: Option<&str>) {
         let coord = self.coord();
         let mut state = coord.lock_state();
-        state.deleted_ids.insert((agent.to_string(), id.to_string()));
+        state
+            .deleted_ids
+            .insert((agent.to_string(), id.to_string()));
         if let Some(sid) = session_id {
             if valid_agent_session_id(sid) {
                 state

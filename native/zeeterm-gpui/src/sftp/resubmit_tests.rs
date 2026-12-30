@@ -141,7 +141,11 @@ fn retrying_succeeds_after_source_reconnects_with_same_server_key() {
         provider: Arc::clone(&fresh),
     });
     let plan = plan_resubmit(&row).expect("源已重连且 server_key 不变，应允许重试");
-    assert_eq!(plan.job.peer.as_deref(), Some("view-3"), "绝不能退回成 peer: None");
+    assert_eq!(
+        plan.job.peer.as_deref(),
+        Some("view-3"),
+        "绝不能退回成 peer: None"
+    );
     let (name, provider) = plan.peer_provider.expect("应返回新数据面");
     assert_eq!(name, "view-3");
     assert!(Arc::ptr_eq(&provider, &fresh));
@@ -153,7 +157,12 @@ fn retrying_succeeds_after_source_reconnects_with_same_server_key() {
 
     // 刷新后的 PeerRef 指向新数据面。
     let refreshed = plan.refreshed_peer.expect("应刷新 PeerRef");
-    assert!(refreshed.provider.upgrade().is_some_and(|p| Arc::ptr_eq(&p, &fresh)));
+    assert!(
+        refreshed
+            .provider
+            .upgrade()
+            .is_some_and(|p| Arc::ptr_eq(&p, &fresh))
+    );
 }
 
 /// U79 N1a：源视图换成了另一台服务器（`server_key` 变了）必须拒绝重试，绝不退回成 `peer: None`。

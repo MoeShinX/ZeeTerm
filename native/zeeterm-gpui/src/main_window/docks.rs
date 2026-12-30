@@ -989,8 +989,8 @@ impl MainWindow {
             self.ensure_sftp_subscribed(&view, window, cx);
             let state = self.workspace.read(cx).terminal_cd_state(host_id, true);
             let left_host = view.read(cx).left_remote_host_id();
-            let left_state = left_host
-                .map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
+            let left_state =
+                left_host.map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
             view.update(cx, |view, cx| {
                 view.set_terminal_state(state, cx);
                 if let Some(left_state) = left_state {
@@ -1009,8 +1009,8 @@ impl MainWindow {
             self.ensure_sftp_subscribed(&view, window, cx);
             let state = self.workspace.read(cx).terminal_cd_state(host_id, false);
             let left_host = view.read(cx).left_remote_host_id();
-            let left_state = left_host
-                .map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
+            let left_state =
+                left_host.map(|left_id| self.workspace.read(cx).terminal_cd_state(left_id, false));
             view.update(cx, |view, cx| {
                 view.set_terminal_state(state, cx);
                 if let Some(left_state) = left_state {
@@ -2393,6 +2393,7 @@ mod tests {
                 main.toggle_ai_panel(window, cx); // 先关 AI（同时清空手动覆盖）
                 main.window_width = 800.0;
                 main.docks.set_sftp_open_for(tab_id, true);
+                #[cfg(debug_assertions)]
                 main.test_notices.clear();
                 main.ask_ai_with_selection("error: disk full".to_owned(), window, cx);
                 assert!(main.docks.ai_open, "点「问 AI」后 AI 面板必须开着");
@@ -2400,6 +2401,7 @@ mod tests {
                     !main.docks.sftp_open_for(Some(tab_id)),
                     "两个放不下时应改收起文件面板，而不是收起 AI"
                 );
+                #[cfg(debug_assertions)]
                 assert!(
                     !main.test_notices.is_empty(),
                     "收起文件面板留下 AI 时应提示一次"

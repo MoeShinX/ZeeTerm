@@ -2797,7 +2797,10 @@ fn continuing_history_clears_images_only_on_success_and_blocks_stale_restore(
                 demo.unsent_images.is_empty(),
                 "切到 B 后不能带着 A 的未发图片"
             );
-            assert!(demo.queue_edit.is_none(), "切到 B 后不能留着 A 的队列编辑态");
+            assert!(
+                demo.queue_edit.is_none(),
+                "切到 B 后不能留着 A 的队列编辑态"
+            );
 
             // 3. A 之前的启动失败迟到：不能把旧图放回 B。
             let _ = demo.host_tx.send(super::session::HostEvent::StartFailed {
@@ -2869,7 +2872,11 @@ fn pasting_ten_images_with_four_pending_reads_only_one_and_reports_overflow(
         .update(cx, |demo, _window, cx| {
             assert!(demo.handle_clipboard_paste(&item, cx));
             // 读文件在后台做：同步返回那一刻还没变成 5 张。
-            assert_eq!(demo.pending_images.len(), 4, "图片文件应在后台读，不能堵界面线程");
+            assert_eq!(
+                demo.pending_images.len(),
+                4,
+                "图片文件应在后台读，不能堵界面线程"
+            );
         })
         .expect("window");
 
@@ -2878,7 +2885,9 @@ fn pasting_ten_images_with_four_pending_reads_only_one_and_reports_overflow(
         .update(cx, |demo, _, _| {
             assert_eq!(demo.pending_images.len(), MAX_CHAT_IMAGES);
             assert_eq!(
-                demo.pending_images.last().and_then(|img| img.name.as_deref()),
+                demo.pending_images
+                    .last()
+                    .and_then(|img| img.name.as_deref()),
                 Some("ok-0.png")
             );
             assert!(
@@ -2938,9 +2947,15 @@ fn deleting_current_conversation_stops_turn_resets_chat_and_never_reappears(
             // 第一下武装删除，第二下真删。
             demo.delete_history(&id, cx);
             demo.delete_history(&id, cx);
-            assert!(!demo.chat.is_running(), "删除当前对话必须先停掉正在进行的回合");
+            assert!(
+                !demo.chat.is_running(),
+                "删除当前对话必须先停掉正在进行的回合"
+            );
             assert_eq!(demo.history_id, None, "删除当前对话后应回到新对话");
-            assert!(demo.chat.messages.is_empty(), "删除当前对话后应清空当前消息");
+            assert!(
+                demo.chat.messages.is_empty(),
+                "删除当前对话后应清空当前消息"
+            );
         })
         .expect("window");
 
@@ -3024,7 +3039,8 @@ fn deleting_in_one_window_blocks_other_window_save_and_notifies(cx: &mut gpui::T
             assert!(
                 demo.history_save
                     .as_ref()
-                    .is_some_and(|n| n.text.contains("删除") || n.text.to_ascii_lowercase().contains("deleted")),
+                    .is_some_and(|n| n.text.contains("删除")
+                        || n.text.to_ascii_lowercase().contains("deleted")),
                 "另一边删了之后，本窗口必须提示已被删除，实际 = {:?}",
                 demo.history_save
             );

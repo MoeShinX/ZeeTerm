@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ::gpui::{App, Entity, MouseButton, ScrollHandle, SharedString, Subscription, Window, hsla, px};
+use ::gpui::{App, Entity, MouseButton, ScrollHandle, SharedString, Subscription, Window, px};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -708,7 +708,14 @@ impl SftpDemo {
             .border_b_1()
             .border_color(tokens.border)
             .bg(tokens.surface)
-            .child(div().flex().flex_1().min_w_0().items_center().child(trigger))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .child(trigger),
+            )
             .when_some(
                 left_down.then_some(reconnect_entity).flatten(),
                 |bar, view| {
@@ -1016,7 +1023,7 @@ impl SftpDemo {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                .bg(super::view_dialogs::dialog_scrim_color())
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     close_scrim.update(cx, |this, cx| this.close_left_picker(window, cx));
                 })
@@ -1079,7 +1086,9 @@ impl SftpDemo {
                                 .max_h(px(340.0))
                                 .overflow_y_scroll()
                                 .track_scroll(&picker.scroll)
-                                .child(v_flex().gap_0p5().children(list_items).children(empty_note)),
+                                .child(
+                                    v_flex().gap_0p5().children(list_items).children(empty_note),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -1120,8 +1129,10 @@ mod tests {
     }
 
     fn host(id: i64, name: &str, group_id: Option<i64>, protocol: Protocol) -> Host {
-        let mut settings = ProtocolSettings::default();
-        settings.protocol = protocol;
+        let settings = ProtocolSettings {
+            protocol,
+            ..Default::default()
+        };
         Host {
             id,
             name: name.to_owned(),
@@ -1159,10 +1170,7 @@ mod tests {
 
     #[test]
     fn picker_lists_local_first_then_ssh_only_hosts_in_group_order() {
-        let groups = vec![
-            group(1, "Prod", None, 1),
-            group(2, "EmptyNonSsh", None, 2),
-        ];
+        let groups = vec![group(1, "Prod", None, 1), group(2, "EmptyNonSsh", None, 2)];
         let hosts = vec![
             host(10, "web-1", Some(1), Protocol::Ssh),
             host(11, "switch-telnet", Some(2), Protocol::Telnet),
@@ -1250,7 +1258,10 @@ mod tests {
             let read = view.read(cx);
             assert!(read.has_left_remote());
             assert_eq!(read.left_remote_host_id(), Some(202));
-            assert_eq!(read.local.path, original_local_dir, "切到服务器时保留本地路径");
+            assert_eq!(
+                read.local.path, original_local_dir,
+                "切到服务器时保留本地路径"
+            );
             // 左子视图禁止嵌套，且自己没有左栏。
             let child = read.left_remote_entity().expect("left child");
             let child_read = child.read(cx);
@@ -1344,7 +1355,10 @@ mod tests {
             });
             assert!(view.read(cx).has_left_remote(), "有未完成任务不能静默切换");
             assert_eq!(
-                view.read(cx).left_switch_prompt.as_ref().map(|p| p.unfinished),
+                view.read(cx)
+                    .left_switch_prompt
+                    .as_ref()
+                    .map(|p| p.unfinished),
                 Some(2)
             );
 
@@ -1364,9 +1378,7 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn lifecycle_forwards_dock_rebind_sidebar_clone_and_shutdown(
-        cx: &mut ::gpui::TestAppContext,
-    ) {
+    fn lifecycle_forwards_dock_rebind_sidebar_clone_and_shutdown(cx: &mut ::gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|window, cx| test_sftp_view(window, cx, 101, "db-1"));
         cx.update(|window, cx| {
@@ -1538,8 +1550,9 @@ mod tests {
             );
 
             // 目标正在切换目录时，拖放和右键都会被拒绝并给出切换中提示。
-            let drag_from_left =
-                left.update(cx, |l, cx| l.drag_payload(cx, crate::sftp::menu::Side::Remote, "/srv/app.tar.gz"));
+            let drag_from_left = left.update(cx, |l, cx| {
+                l.drag_payload(cx, crate::sftp::menu::Side::Remote, "/srv/app.tar.gz")
+            });
             right.update(cx, |r, cx| {
                 r.remote.loading = true;
                 r.remote.pending_path = Some("/data/next".to_owned());

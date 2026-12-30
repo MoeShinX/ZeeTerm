@@ -9341,9 +9341,10 @@ mod protocol_session_tests {
                 }
 
                 // 2. rz / sz 占用：同样拒绝粘贴，不滚底、不清选区。
-                ws.tabs.items_mut()[0].panes[0].zmodem_phase = Some(
-                    super::zmodem_ops::PaneZmodem::Picking(zeeterm_core::zmodem::ZmodemDirection::Send),
-                );
+                ws.tabs.items_mut()[0].panes[0].zmodem_phase =
+                    Some(super::zmodem_ops::PaneZmodem::Picking(
+                        zeeterm_core::zmodem::ZmodemDirection::Send,
+                    ));
                 ws.apply_uploaded_image_paths(pane_id, pane_gen, &path);
                 assert_eq!(counter.load(Ordering::SeqCst), 0, "rz/sz 占用不能写入终端");
                 let notice = ws.take_status_notice().expect("应有状态提示");
@@ -9359,7 +9360,11 @@ mod protocol_session_tests {
                 // 3. 上传期间重连（代次变了）：不能自动贴进新连接。
                 ws.tabs.items_mut()[0].panes[0].generation = pane_gen + 1;
                 ws.apply_uploaded_image_paths(pane_id, pane_gen, &path);
-                assert_eq!(counter.load(Ordering::SeqCst), 0, "重连换代后不能贴进新连接");
+                assert_eq!(
+                    counter.load(Ordering::SeqCst),
+                    0,
+                    "重连换代后不能贴进新连接"
+                );
                 let notice = ws.take_status_notice().expect("应有状态提示");
                 assert!(
                     notice.text.contains("没有粘贴") && notice.text.contains(&path[0]),

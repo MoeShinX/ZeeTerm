@@ -508,7 +508,9 @@ impl Msg for ChatMsg {
             Self::HistoryLoading => "Loading…",
             Self::Resumable => "Resumable",
             Self::ConfirmDelete => "Click \"Delete\" again to confirm",
-            Self::ConfirmDeleteCurrent => "This is the current conversation; deleting it will end it.",
+            Self::ConfirmDeleteCurrent => {
+                "This is the current conversation; deleting it will end it."
+            }
             Self::HistoryDeletedElsewhere => "This history record has been deleted",
             Self::HistoryClearedNotice => "History cleared; current conversation ended",
             Self::ResumeSelected => {

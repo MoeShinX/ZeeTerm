@@ -485,7 +485,10 @@ pub fn visible_rows(
         expanded,
     };
     let mut visited = HashSet::new();
-    let roots = groups_by_parent.get(&None).map(Vec::as_slice).unwrap_or(&[]);
+    let roots = groups_by_parent
+        .get(&None)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let root_count = roots.len();
     for group in roots {
         branch(&mut rows, &ctx, group, 0, &mut visited);
@@ -980,8 +983,7 @@ mod tests {
             }
 
             // 同步校验 visible_rows 里每个 Group 行的 count 都和 total_under 一致。
-            let all_open: BTreeSet<String> =
-                groups.iter().map(|g| group_key(Some(g.id))).collect();
+            let all_open: BTreeSet<String> = groups.iter().map(|g| group_key(Some(g.id))).collect();
             for row in visible_rows(&groups, &hosts, None, &all_open, false) {
                 if let TreeRow::Group { id, count, .. } = row {
                     assert_eq!(
