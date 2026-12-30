@@ -108,6 +108,7 @@ pub struct HostPrerequisites {
     pub os: String,
     pub rsync_version: RsyncVersion,
     pub boot_id: String,
+    pub has_ln_t: bool,
     pub ssh_connection: Option<String>,
 }
 
@@ -245,6 +246,21 @@ async fn check_host_prerequisites(
         "else\n",
         "  printf 'BOOT_ID=\\n'\n",
         "fi\n",
+        "has_ln_t=0\n",
+        "lnt_dir=$(mktemp -d \"${TMPDIR:-/tmp}/.zeeterm-lnt-XXXXXX\" 2>/dev/null || printf '')\n",
+        "if [ -z \"$lnt_dir\" ] && [ -n \"${HOME:-}\" ]; then\n",
+        "  lnt_dir=\"$HOME/.zeeterm-lnt-$$\"\n",
+        "  mkdir -m 700 -- \"$lnt_dir\" 2>/dev/null || lnt_dir=''\n",
+        "fi\n",
+        "if [ -n \"$lnt_dir\" ] && [ -d \"$lnt_dir\" ]; then\n",
+        "  : > \"$lnt_dir/a\" 2>/dev/null || true\n",
+        "  mkdir -- \"$lnt_dir/sub\" 2>/dev/null || true\n",
+        "  if ln -T -- \"$lnt_dir/a\" \"$lnt_dir/b\" 2>/dev/null && ! ln -T -- \"$lnt_dir/a\" \"$lnt_dir/sub\" 2>/dev/null && [ ! -e \"$lnt_dir/sub/a\" ]; then\n",
+        "    has_ln_t=1\n",
+        "  fi\n",
+        "  rm -rf -- \"$lnt_dir\" 2>/dev/null || true\n",
+        "fi\n",
+        "printf 'HAS_LN_T=%s\\n' \"$has_ln_t\"\n",
         "printf 'SSH_CONN=%s\\n' \"${SSH_CONNECTION:-}\"\n",
     );
 
@@ -278,6 +294,7 @@ async fn check_host_prerequisites(
     let mut os = String::new();
     let mut has_ssh = false;
     let mut has_rsync = false;
+    let mut has_ln_t = false;
     let mut rsync_line = String::new();
     let mut boot_id = String::new();
     let mut ssh_conn = String::new();
@@ -289,6 +306,8 @@ async fn check_host_prerequisites(
             has_ssh = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("HAS_RSYNC=") {
             has_rsync = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("HAS_LN_T=") {
+            has_ln_t = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("RSYNC_LINE=") {
             rsync_line = v.trim().to_owned();
         } else if let Some(v) = line.strip_prefix("BOOT_ID=") {
@@ -364,11 +383,21 @@ async fn check_host_prerequisites(
             .with("host", label),
         ));
     }
+    if !has_ln_t {
+        return Err(StepFailure::Reason(
+            Reason::new(
+                rk::DIRECT_NO_LN_T,
+                format!("{label} 上的 ln 命令不支持 -T 选项，无法安全落盘同名文件，暂不支持直传"),
+            )
+            .with("host", label),
+        ));
+    }
 
     Ok(HostPrerequisites {
         os,
         rsync_version: version,
         boot_id,
+        has_ln_t,
         ssh_connection: (!ssh_conn.is_empty()).then_some(ssh_conn),
     })
 }
@@ -1501,6 +1530,7 @@ mod tests {
         os: String,
         has_ssh: bool,
         has_rsync: bool,
+        has_ln_t: bool,
         rsync_version_line: String,
         boot_id: Option<String>,
         ssh_connection: Option<String>,
@@ -1524,6 +1554,7 @@ mod tests {
                 os: "Linux".to_owned(),
                 has_ssh: true,
                 has_rsync: true,
+                has_ln_t: true,
                 rsync_version_line: "rsync  version 3.5.0  protocol version 32".to_owned(),
                 boot_id: Some(boot_id.to_owned()),
                 ssh_connection: ssh_conn.map(str::to_owned),
@@ -1683,8 +1714,9 @@ mod tests {
                             out.push_str(&format!("RSYNC_LINE={}\n", self.rsync_version_line));
                         }
                         out.push_str(&format!(
-                            "BOOT_ID={}\nSSH_CONN={}\n",
+                            "BOOT_ID={}\nHAS_LN_T={}\nSSH_CONN={}\n",
                             self.boot_id.as_deref().unwrap_or(""),
+                            usize::from(self.has_ln_t),
                             self.ssh_connection.as_deref().unwrap_or("")
                         ));
                     }
@@ -2038,6 +2070,7 @@ mod tests {
             os: "Linux".to_owned(),
             has_ssh: true,
             has_rsync: true,
+            has_ln_t: true,
             rsync_version_line: "rsync  version 3.5.0  protocol version 32".to_owned(),
             boot_id: Some("boot-impostor-c".to_owned()),
             ssh_connection: None,
@@ -2157,6 +2190,7 @@ mod tests {
                 os: "Darwin".to_owned(),
                 has_ssh: true,
                 has_rsync: true,
+                has_ln_t: true,
                 rsync_version_line: "rsync  version 3.5.0  protocol version 32".to_owned(),
                 boot_id: Some("boot-a".to_owned()),
                 ssh_connection: None,
@@ -2185,6 +2219,7 @@ mod tests {
             os: "Linux".to_owned(),
             has_ssh: true,
             has_rsync: true,
+            has_ln_t: true,
             rsync_version_line: "rsync  version 3.0.9  protocol version 30".to_owned(),
             boot_id: Some("boot-a".to_owned()),
             ssh_connection: None,
@@ -2208,6 +2243,37 @@ mod tests {
             assert_eq!(rep.push_attempts[0].reason.key(), rk::DIRECT_RSYNC_TOO_OLD);
         } else {
             panic!("rsync 3.0.9 should be rejected");
+        }
+
+        // H17：对方的 ln 不支持 -T 时必须在探测阶段拒绝并写明原因
+        let ok_a = FakeHost::linux("ops@a:22", "boot-a", None);
+        let no_ln_t_b = Arc::new(FakeHost {
+            key: "ops@b:22".to_owned(),
+            epoch: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            os: "Linux".to_owned(),
+            has_ssh: true,
+            has_rsync: true,
+            has_ln_t: false,
+            rsync_version_line: "rsync  version 3.5.0  protocol version 32".to_owned(),
+            boot_id: Some("boot-b".to_owned()),
+            ssh_connection: None,
+            home: Arc::new(Mutex::new(HashMap::new())),
+            ssh_g_by_host: Mutex::new(HashMap::new()),
+            ssh_routes: Mutex::new(HashMap::new()),
+            prereq_calls: AtomicUsize::new(0),
+            ssh_probe_calls: AtomicUsize::new(0),
+            write_token_calls: AtomicUsize::new(0),
+            last_written_ssh_cfg: Mutex::new(None),
+        });
+        if let DirectProbeOutcome::Unavailable(rep) =
+            probe_direct_route(ok_a.as_ref(), &spec_a, no_ln_t_b.as_ref(), &spec_b, &cancel).await
+        {
+            assert_eq!(rep.push_attempts[0].reason.key(), rk::DIRECT_NO_LN_T);
+            assert!(rep.push_attempts[0].reason.zh().contains("ln"));
+            assert!(rep.push_attempts[0].reason.zh().contains("-T"));
+        } else {
+            panic!("missing ln -T support on target should be rejected");
         }
     }
 

@@ -640,7 +640,7 @@ impl DirectHost for UiFakeDirectHost {
             }
             if script.starts_with("# zt-op: host-prereq\n") {
                 return Ok(ok_exec(format!(
-                    "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={}\nSSH_CONN=10.20.1.1 51000 {} 22\n",
+                    "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={}\nHAS_LN_T=1\nSSH_CONN=10.20.1.1 51000 {} 22\n",
                     self.boot_id, self.internal_ip
                 )));
             }

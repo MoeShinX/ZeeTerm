@@ -19,6 +19,8 @@ pub mod ledger;
 pub(crate) mod ops;
 pub mod probe;
 pub mod progress;
+#[cfg(test)]
+pub(crate) mod real_sh;
 pub mod session;
 pub mod ssh_config;
 

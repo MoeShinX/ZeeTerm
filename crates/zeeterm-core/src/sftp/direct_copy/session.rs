@@ -370,6 +370,7 @@ fn ancestor_prefixes(abs_path: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug)]
 pub(crate) enum SessionStepError {
     Failed(Reason),
     Cancelled,
@@ -3230,7 +3231,7 @@ mod tests {
                 if script.starts_with("# zt-op: host-prereq\n") {
                     let bid = self.boot_id.lock().unwrap().clone();
                     return Ok(ok_cap(format!(
-                        "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={bid}\nSSH_CONN=\n"
+                        "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={bid}\nHAS_LN_T=1\nSSH_CONN=\n"
                     )));
                 }
 

@@ -266,9 +266,12 @@ pub(crate) async fn exclusive_mkdir_top_dir(
     ))
 }
 
-/// 顶层新文件 / 改名文件的独占无覆盖落位（P3 第 4 条 & P0 报告：`ln` 硬链接遇到已存在同名项必定失败、绝不覆盖）：
-/// 把已传到 `staged_path` 的文件以 `ln -- "$staged" "$final" && rm -f -- "$staged"` 原子落位；
-/// 若检查之后别人抢先创建了 `final_path`，则删掉 `staged_path`、保留别人的文件不动，并返回 `DIRECT_EXCLUSIVE_TARGET_TAKEN`。
+/// 顶层新文件 / 改名文件的独占无覆盖落位（P3 第 4 条、H17 与 H13.5）：
+/// - 必须使用 `ln -T -- "$st" "$fn"`，将最后一个参数严格视为准确目标文件名：
+///   即使别人抢先在同一路径建了**目录**或**指向目录的符号链接**，`ln -T` 也必定失败而绝不会把文件塞进该目录里；
+/// - 若因目标已存在（文件、目录、链接）失败：删掉 `staged_path`、保留目标原样不动，返回 `DIRECT_EXCLUSIVE_TARGET_TAKEN`；
+/// - 若目标并不存在但 `ln -T` 失败（如目标文件系统不支持硬链接，H13.5）：**保留 `staged_path` 暂存文件给重试用**，
+///   并返回 `DIRECT_LINK_UNSUPPORTED` 明确说明原因。
 pub(crate) async fn exclusive_link_staged_file(
     target_host: &dyn DirectHost,
     target_label: &str,
@@ -291,15 +294,16 @@ pub(crate) async fn exclusive_link_staged_file(
             "st={quoted_staged}\n",
             "fn={quoted_final}\n",
             "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then printf 'RESULT=MISSING_STAGE\\n'; exit 0; fi\n",
-            "if ln -- \"$st\" \"$fn\" 2>/dev/null; then\n",
+            "if err_msg=$(ln -T -- \"$st\" \"$fn\" 2>&1); then\n",
             "  rm -f -- \"$st\" 2>/dev/null || true\n",
             "  printf 'RESULT=LINKED\\n'\n",
             "else\n",
-            "  rm -f -- \"$st\" 2>/dev/null || true\n",
             "  if [ -e \"$fn\" ] || [ -L \"$fn\" ]; then\n",
+            "    rm -f -- \"$st\" 2>/dev/null || true\n",
             "    printf 'RESULT=TAKEN\\n'\n",
             "  else\n",
-            "    printf 'RESULT=ERR\\n'\n",
+            "    clean_err=$(printf '%s' \"$err_msg\" | tr '\\r\\n' '  ')\n",
+            "    printf 'RESULT=LINK_UNSUPPORTED\\nDETAIL=%s\\n' \"$clean_err\"\n",
             "  fi\n",
             "fi\n",
         ),
@@ -342,6 +346,26 @@ pub(crate) async fn exclusive_link_staged_file(
                 ),
             )
             .with("target", final_path),
+        ));
+    }
+    if cap.stdout.contains("RESULT=LINK_UNSUPPORTED") {
+        let raw_detail = cap
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("DETAIL="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hard link failed");
+        return Err(SessionStepError::Failed(
+            Reason::new(
+                rk::DIRECT_LINK_UNSUPPORTED,
+                format!(
+                    "在 {target_label} 上为 {final_path} 创建硬链接落盘失败（目标文件系统可能不支持硬链接：{raw_detail}），暂存文件已保留供重试"
+                ),
+            )
+            .with("host", target_label)
+            .with("target", final_path)
+            .with("detail", raw_detail.to_owned()),
         ));
     }
     Err(SessionStepError::Failed(
@@ -527,4 +551,223 @@ pub(crate) async fn replace_verified_staged_file(
         .with("host", target_label)
         .with("detail", cap.stdout.trim().to_owned()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::sftp::direct_copy::real_sh::{PosixTempDir, RealLocalShHost};
+
+    #[tokio::test]
+    async fn h17_real_sh_exclusive_link_rejects_file_dir_and_dir_symlink_without_touching_target() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let cancel = AtomicBool::new(false);
+
+        // 1. 目标不存在 -> 正常落位，暂存文件被清掉
+        let staged_ok = format!("{root}/stage_ok");
+        let final_ok = format!("{root}/landed.txt");
+        let c = host.run_sync(&format!(
+            "printf 'fresh-bytes' > {}",
+            shell_quote(&staged_ok)
+        ));
+        assert_eq!(c.exit_code, Some(0));
+        exclusive_link_staged_file(host, "srv-b", &staged_ok, &final_ok, &cancel)
+            .await
+            .expect("link onto fresh target must succeed");
+        let check_ok = host.run_sync(&format!(
+            "[ ! -e {st} ] && cat -- {fn_p}",
+            st = shell_quote(&staged_ok),
+            fn_p = shell_quote(&final_ok)
+        ));
+        assert_eq!(check_ok.exit_code, Some(0));
+        assert_eq!(check_ok.stdout, "fresh-bytes");
+
+        // 2. 目标已被抢先建为同名普通文件 -> 报已被占用，原文件内容分毫未动
+        let staged_f = format!("{root}/stage_file");
+        let final_f = format!("{root}/taken_file.txt");
+        let c = host.run_sync(&format!(
+            "printf 'new-content' > {} && printf 'user-original' > {}",
+            shell_quote(&staged_f),
+            shell_quote(&final_f)
+        ));
+        assert_eq!(c.exit_code, Some(0));
+        match exclusive_link_staged_file(host, "srv-b", &staged_f, &final_f, &cancel).await {
+            Err(SessionStepError::Failed(r)) => {
+                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
+            }
+            other => panic!("expected TAKEN on existing file, got {:?}", other.is_ok()),
+        }
+        let check_f = host.run_sync(&format!("cat -- {}", shell_quote(&final_f)));
+        assert_eq!(check_f.stdout, "user-original");
+
+        // 3. 目标已被抢先建为同名目录 -> 必须报已被占用，绝不能把文件塞进目录里面！
+        let staged_d = format!("{root}/stage_dir");
+        let final_d = format!("{root}/taken_dir");
+        let c = host.run_sync(&format!(
+            "printf 'sneaky' > {} && mkdir -- {}",
+            shell_quote(&staged_d),
+            shell_quote(&final_d)
+        ));
+        assert_eq!(c.exit_code, Some(0));
+        match exclusive_link_staged_file(host, "srv-b", &staged_d, &final_d, &cancel).await {
+            Err(SessionStepError::Failed(r)) => {
+                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
+            }
+            other => panic!(
+                "expected TAKEN on existing directory, got {:?}",
+                other.is_ok()
+            ),
+        }
+        let check_d = host.run_sync(&format!(
+            "[ -d {d} ] && ls -A -- {d}",
+            d = shell_quote(&final_d)
+        ));
+        assert_eq!(check_d.exit_code, Some(0));
+        assert!(
+            check_d.stdout.trim().is_empty(),
+            "目录里面绝不能被塞进任何文件，实际: {:?}",
+            check_d.stdout
+        );
+
+        // 4. 目标是指向目录的符号链接 -> 同样必须报已被占用，原链接与所指目录内容完全不变！
+        let staged_s = format!("{root}/stage_sym");
+        let real_sub = format!("{root}/real_user_dir");
+        let final_s = format!("{root}/sym_to_dir");
+        let c = host.run_sync(&format!(
+            "printf 'sneaky-sym' > {st} && mkdir -- {sub} && ln -s -- {sub} {sym} && [ -L {sym} ]",
+            st = shell_quote(&staged_s),
+            sub = shell_quote(&real_sub),
+            sym = shell_quote(&final_s),
+        ));
+        assert_eq!(
+            c.exit_code,
+            Some(0),
+            "symlink setup failed: {}",
+            c.stderr.trim()
+        );
+        match exclusive_link_staged_file(host, "srv-b", &staged_s, &final_s, &cancel).await {
+            Err(SessionStepError::Failed(r)) => {
+                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
+            }
+            other => panic!(
+                "expected TAKEN on symlink to directory, got {:?}",
+                other.is_ok()
+            ),
+        }
+        let check_s = host.run_sync(&format!(
+            "[ -L {sym} ] && ls -A -- {sub}",
+            sym = shell_quote(&final_s),
+            sub = shell_quote(&real_sub),
+        ));
+        assert_eq!(check_s.exit_code, Some(0));
+        assert!(
+            check_s.stdout.trim().is_empty(),
+            "符号链接指向的目录里绝不能出现新文件，实际: {:?}",
+            check_s.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn h13_5_real_sh_hard_link_unsupported_keeps_staged_file_and_reports_reason() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host_dir = tempfile::tempdir().expect("tempdir");
+        let fake_ln = host_dir.path().join("ln");
+        std::fs::write(
+            &fake_ln,
+            "#!/bin/sh\nprintf 'ln: failed to create hard link: Operation not permitted\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_ln).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_ln, perms).unwrap();
+        }
+
+        let Some(base_host) = RealLocalShHost::try_new() else {
+            return;
+        };
+        let host = base_host.with_prepended_bin_dir(host_dir.path().to_path_buf());
+        let root = &tmp.posix_path;
+        let staged = format!("{root}/keep_me.stage");
+        let final_p = format!("{root}/fat_target.bin");
+        let c = tmp.host().run_sync(&format!(
+            "printf 'precious-data' > {}",
+            shell_quote(&staged)
+        ));
+        assert_eq!(c.exit_code, Some(0));
+
+        let cancel = AtomicBool::new(false);
+        match exclusive_link_staged_file(&host, "srv-b", &staged, &final_p, &cancel).await {
+            Err(SessionStepError::Failed(r)) => {
+                assert_eq!(r.key(), rk::DIRECT_LINK_UNSUPPORTED);
+                assert!(
+                    r.zh().contains("Operation not permitted"),
+                    "reason: {}",
+                    r.zh()
+                );
+            }
+            other => panic!("expected DIRECT_LINK_UNSUPPORTED, got {:?}", other.is_ok()),
+        }
+
+        // 暂存文件必须保留在目标上供后续重试，不能被误删！
+        let check_kept = tmp.host().run_sync(&format!(
+            "[ -f {st} ] && cat -- {st}",
+            st = shell_quote(&staged)
+        ));
+        assert_eq!(check_kept.exit_code, Some(0));
+        assert_eq!(check_kept.stdout, "precious-data");
+    }
+
+    #[tokio::test]
+    async fn h17_real_sh_probe_detects_whether_ln_supports_dash_t() {
+        let Some(real_host) = RealLocalShHost::try_new() else {
+            return;
+        };
+        let probe_ln_t_snippet = concat!(
+            "has_ln_t=0\n",
+            "lnt_dir=$(mktemp -d \"${TMPDIR:-/tmp}/.zeeterm-lnt-XXXXXX\" 2>/dev/null || printf '')\n",
+            "if [ -n \"$lnt_dir\" ] && [ -d \"$lnt_dir\" ]; then\n",
+            "  : > \"$lnt_dir/a\" 2>/dev/null || true\n",
+            "  mkdir -- \"$lnt_dir/sub\" 2>/dev/null || true\n",
+            "  if ln -T -- \"$lnt_dir/a\" \"$lnt_dir/b\" 2>/dev/null && ! ln -T -- \"$lnt_dir/a\" \"$lnt_dir/sub\" 2>/dev/null && [ ! -e \"$lnt_dir/sub/a\" ]; then\n",
+            "    has_ln_t=1\n",
+            "  fi\n",
+            "  rm -rf -- \"$lnt_dir\" 2>/dev/null || true\n",
+            "fi\n",
+            "printf 'HAS_LN_T=%s\\n' \"$has_ln_t\"\n",
+        );
+        let ok_cap = real_host.run_sync(probe_ln_t_snippet);
+        assert_eq!(ok_cap.exit_code, Some(0));
+        assert_eq!(ok_cap.stdout.trim(), "HAS_LN_T=1");
+
+        // 模拟不支持 -T 的旧版 ln
+        let host_dir = tempfile::tempdir().expect("tempdir");
+        let legacy_ln = host_dir.path().join("ln");
+        std::fs::write(
+            &legacy_ln,
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = '-T' ] && { printf 'ln: invalid option -- T\\n' >&2; exit 1; }; done\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&legacy_ln).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&legacy_ln, perms).unwrap();
+        }
+        let legacy_host = real_host.with_prepended_bin_dir(host_dir.path().to_path_buf());
+        let bad_cap = legacy_host.run_sync(probe_ln_t_snippet);
+        assert_eq!(bad_cap.exit_code, Some(0));
+        assert_eq!(bad_cap.stdout.trim(), "HAS_LN_T=0");
+    }
 }

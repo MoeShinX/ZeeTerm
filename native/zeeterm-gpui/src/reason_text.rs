@@ -1160,6 +1160,12 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         "direct.unauthorized_target" => {
             "Refusing to start rsync: target path {path} is outside the user-confirmed destination scope"
         }
+        "direct.no_ln_t" => {
+            "The ln command on {host} does not support -T (--no-target-directory), so safe atomic file landing is unavailable"
+        }
+        "direct.link_unsupported" => {
+            "Cannot create hard link to land {target} on {host} (the target filesystem may not support hard links: {detail}); the staged file was kept for retry"
+        }
         _ => return None,
     })
 }
@@ -1573,6 +1579,15 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_UNAUTHORIZED_TARGET,
                 &[("path", "/data/dst/a.txt")],
+            ),
+            (reason_keys::DIRECT_NO_LN_T, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_LINK_UNSUPPORTED,
+                &[
+                    ("host", "srv-b"),
+                    ("target", "/mnt/fat/a.txt"),
+                    ("detail", "Operation not permitted"),
+                ],
             ),
         ];
 
