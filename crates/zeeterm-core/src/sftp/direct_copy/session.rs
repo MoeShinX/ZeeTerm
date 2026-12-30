@@ -795,7 +795,6 @@ pub struct DirectCopySession {
     attempt_source_stamps: HashMap<String, FileStamp>,
     attempt_pre_targets: HashMap<String, Option<FileStamp>>,
     attempt_touched_dst_files: Arc<Mutex<HashSet<String>>>,
-    ever_touched_dst_files: HashSet<String>,
 
     total_files: u64,
     done_files: u64,
@@ -861,7 +860,6 @@ impl DirectCopySession {
             attempt_source_stamps: HashMap::new(),
             attempt_pre_targets: HashMap::new(),
             attempt_touched_dst_files: Arc::new(Mutex::new(HashSet::new())),
-            ever_touched_dst_files: HashSet::new(),
             total_files: 0,
             done_files: 0,
             skipped_files: 0,
@@ -948,12 +946,13 @@ impl DirectCopySession {
                     self.ledger.remove(&r);
                 }
 
-                self.ever_touched_dst_files.retain(|r| {
+                // 「自己写的版本」只保留和用户刚看到的那一份一致的。
+                self.ledger.retain_own_versions(|r, stamp| {
                     !(rel_belongs_to_top(r, &key)
                         || prev_renamed_dst
                             .as_deref()
                             .is_some_and(|od| rel_belongs_to_top(r, od)))
-                        || self.ledger.get(r).is_some()
+                        || snap_for_top.get(r).and_then(|p| p.file_stamp) == Some(stamp)
                 });
 
                 self.verify_unchanged_before_overwrite.retain(|r, _| {
@@ -1142,7 +1141,6 @@ impl DirectCopySession {
     /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
     pub fn mark_disconnected(&mut self) {
         self.channel_cancel.store(true, Ordering::SeqCst);
-        self.flush_attempt_touches_to_ever();
         if matches!(
             self.state,
             DirectJobState::Queued
@@ -2026,18 +2024,15 @@ impl DirectCopySession {
                         needs_exclusive_file_link: true,
                     });
                 }
-                (EntryKindTag::File, Some((EntryKindTag::File, _)))
-                    if (completed_by_us || self.ever_touched_dst_files.contains(clean))
+                (EntryKindTag::File, Some((EntryKindTag::File, dst_stamp)))
+                    if (completed_by_us
+                        || dst_stamp.is_some() && self.ledger.own_version(clean) == dst_stamp)
                         && !self.top_decisions.contains_key(clean) =>
                 {
                     work_units.push(TopWorkUnit::InPlace {
                         top_name: clean.to_owned(),
                         is_dir: false,
-                        policy: if completed_by_us {
-                            self.input.existing_policy
-                        } else {
-                            ExistingFilePolicy::Overwrite
-                        },
+                        policy: self.input.existing_policy,
                         needs_exclusive_mkdir: false,
                         needs_exclusive_file_link: false,
                     });
@@ -2431,28 +2426,11 @@ impl DirectCopySession {
         let mut modified_source_retransfers: Vec<(String, FileStamp)> = Vec::new();
         let mut skipped_existing_files: Vec<(String, u64)> = Vec::new();
         let mut normal_transfer_files: HashSet<String> = HashSet::new();
-        let mut forced_overwrite_dst_files: HashSet<String> = HashSet::new();
         let mut attention_conflicts = Vec::new();
 
+        // 没有完成记录、也不是「自己写的版本」的目标文件一律当成别人的：目录是我们建的、
+        // rsync 报过名，都不能单独授权覆盖。
         for dst_rel in &ordered_dst_files {
-            // H2 第 3 条：目标上有普通文件、但没有完整完成记录时：
-            // 1. 在「这次任务碰过」的名单里 -> 重新传（覆盖），不问，也不算「已完成」
-            // 2. 在本次任务自己独占创建的顶层目录里 -> 同上
-            // 3. 其他 -> 走完成记录对账（未变既有文件按已选策略，外部新冒出或改动的文件进「需要处理」按 H4 让用户重选）
-            let dst_top_seg = dst_rel.split('/').next().unwrap_or(dst_rel.as_str());
-            let dst_top_abs =
-                remote_path::normalize(&remote_path::join(&self.input.target_root, dst_top_seg));
-            let in_created_top_dir =
-                dst_rel.contains('/') && self.created_top_dirs.contains(&dst_top_abs);
-            if self.ledger.get(dst_rel).is_none()
-                && matches!(current_targets.get(dst_rel), Some((EntryKindTag::File, _)))
-                && (self.ever_touched_dst_files.contains(dst_rel) || in_created_top_dir)
-            {
-                normal_transfer_files.insert(dst_rel.clone());
-                forced_overwrite_dst_files.insert(dst_rel.clone());
-                continue;
-            }
-
             let pol = dst_file_policy
                 .get(dst_rel)
                 .copied()
@@ -2717,7 +2695,17 @@ impl DirectCopySession {
         }
         self.attempt_target_label = target_spec.label.clone();
         self.attempt_scan_tops = final_scan_tops.clone();
-        self.attempt_ordered_dst_files = ordered_dst_files.clone();
+        // 本轮真正要传的文件：补记录和收尾核对只认这些，之前完成的另外比对旧记录。
+        let scheduled_dst_files: HashSet<String> = normal_transfer_files
+            .iter()
+            .cloned()
+            .chain(modified_source_retransfers.iter().map(|(r, _)| r.clone()))
+            .collect();
+        self.attempt_ordered_dst_files = ordered_dst_files
+            .iter()
+            .filter(|f| scheduled_dst_files.contains(*f))
+            .cloned()
+            .collect();
         self.attempt_source_stamps = source_stamps_by_dst.clone();
         self.attempt_pre_targets.clear();
         for dst_rel in &ordered_dst_files {
@@ -2730,20 +2718,6 @@ impl DirectCopySession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        let mut must_retransfer_dst_files: HashSet<String> = modified_source_retransfers
-            .iter()
-            .map(|(r, _)| r.clone())
-            .collect();
-        for f in &forced_overwrite_dst_files {
-            must_retransfer_dst_files.insert(f.clone());
-        }
-        for f in &normal_transfer_files {
-            if matches!(current_targets.get(f), Some((EntryKindTag::File, _)))
-                && dst_file_policy.get(f).copied() == Some(ExistingFilePolicy::Overwrite)
-            {
-                must_retransfer_dst_files.insert(f.clone());
-            }
-        }
 
         // 6a. 单独重传「源已更新的旧文件」（不带 --ignore-existing，带 --ignore-times，覆盖前再次核对目标快照）
         if !modified_source_retransfers.is_empty() {
@@ -2943,11 +2917,6 @@ impl DirectCopySession {
         let mut staged_exclusive_files: Vec<(String, String)> = Vec::new(); // (src_name, dst_name)
         let mut renamed_dirs: Vec<(String, String)> = Vec::new(); // (src_name, dst_name)
 
-        let forced_overwrite_tops: HashSet<&str> = forced_overwrite_dst_files
-            .iter()
-            .map(|f| top_segment_of(f))
-            .collect();
-
         for unit in &work_units {
             match unit {
                 TopWorkUnit::Skipped { .. } => {}
@@ -2980,8 +2949,6 @@ impl DirectCopySession {
                 TopWorkUnit::InPlace {
                     top_name, policy, ..
                 } => {
-                    let has_forced_under_top = *policy == ExistingFilePolicy::Skip
-                        && forced_overwrite_tops.contains(top_name.as_str());
                     if let Some(group) = src_by_top.get(top_name.as_str()) {
                         for &entry in group {
                             match entry.kind {
@@ -2991,12 +2958,6 @@ impl DirectCopySession {
                                             rel_path: entry.rel_path.clone(),
                                             is_dir: true,
                                         });
-                                        if has_forced_under_top {
-                                            batch_overwrite.push(PlannedSourceItem {
-                                                rel_path: entry.rel_path.clone(),
-                                                is_dir: true,
-                                            });
-                                        }
                                     } else {
                                         batch_overwrite.push(PlannedSourceItem {
                                             rel_path: entry.rel_path.clone(),
@@ -3007,9 +2968,7 @@ impl DirectCopySession {
                                 EntryKindTag::File
                                     if normal_transfer_files.contains(&entry.rel_path) =>
                                 {
-                                    if *policy == ExistingFilePolicy::Skip
-                                        && !forced_overwrite_dst_files.contains(&entry.rel_path)
-                                    {
+                                    if *policy == ExistingFilePolicy::Skip {
                                         batch_skip_existing.push(PlannedSourceItem {
                                             rel_path: entry.rel_path.clone(),
                                             is_dir: false,
@@ -3278,8 +3237,13 @@ impl DirectCopySession {
                         }),
                     };
                     if let Some(st) = dst_stamp {
-                        self.ledger
-                            .record_completed(dst_name.clone(), src_before, st);
+                        if st.size == src_before.size {
+                            self.ledger
+                                .record_completed(dst_name.clone(), src_before, st);
+                        } else {
+                            // 传的时候源在变：落位的内容不能算完成。
+                            self.ledger.record_own_version(dst_name.clone(), st);
+                        }
                     }
                 }
             }
@@ -3337,7 +3301,7 @@ impl DirectCopySession {
                 &dst_to_src_rel,
                 &skipped_existing_files,
                 &source_stamps_by_dst,
-                &must_retransfer_dst_files,
+                &scheduled_dst_files,
                 cancel_flag.as_ref(),
                 on_scan_progress,
             )
@@ -3523,17 +3487,6 @@ impl DirectCopySession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(dst_rel.to_owned());
-        self.ever_touched_dst_files.insert(dst_rel.to_owned());
-    }
-
-    fn flush_attempt_touches_to_ever(&mut self) {
-        let guard = self
-            .attempt_touched_dst_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        for item in guard.iter() {
-            self.ever_touched_dst_files.insert(item.clone());
-        }
     }
 
     fn clear_attempt_tracking(&mut self) {
@@ -3728,15 +3681,6 @@ impl DirectCopySession {
                 }
             }
         }
-        {
-            let guard = self
-                .attempt_touched_dst_files
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            for item in guard.iter() {
-                self.ever_touched_dst_files.insert(item.clone());
-            }
-        }
 
         if let Some(pid) = *seen_pid.lock().unwrap_or_else(|p| p.into_inner()) {
             self.runner_pid = Some(pid);
@@ -3782,12 +3726,10 @@ impl DirectCopySession {
 
     /// H2 / H3：在确认两端远端进程均已停掉之后，扫描目标端补记本轮实际完成的记录。
     ///
-    /// 必须**同时满足**以下三条，才可记为本轮完成（H3）：
-    /// 1. 在本轮 `--out-format` 回报的「碰过名单」（`attempt_touched_dst_files`）里；
-    /// 2. 目标文件大小与本轮开始前记录的源文件大小一致；
-    /// 3. 目标文件的 `(size, mtime, ctime)` 与**这一轮开始前**（`attempt_pre_targets`）不一样！
+    /// 记完成要同时满足：本轮要传的文件；这一轮确实变过（和 `attempt_pre_targets` 比）；
+    /// 大小等于本轮开始前的源大小；并且 rsync 报过名，或者开了「保留时间」且 mtime 和源一样
+    /// （断线时报名可能丢了）。其他情况一律不记，重试时按别人的文件处理。
     async fn harvest_attempt_into_ledger(&mut self, target_host: &dyn DirectHost) {
-        self.flush_attempt_touches_to_ever();
         if target_host.is_closed() || self.attempt_ordered_dst_files.is_empty() {
             return;
         }
@@ -3796,7 +3738,8 @@ impl DirectCopySession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if touched_snapshot.is_empty() {
+        let preserve_mtime = self.input.preserve.preserve_mtime;
+        if touched_snapshot.is_empty() && !preserve_mtime {
             self.clear_attempt_tracking();
             return;
         }
@@ -3818,6 +3761,10 @@ impl DirectCopySession {
         )
         .await
         else {
+            // 又断线了就留到下次重连再补；连接好着却扫不出来就不补，之后会问用户。
+            if !target_host.is_closed() {
+                self.clear_attempt_tracking();
+            }
             return;
         };
         let dst_map: HashMap<String, FileStamp> = dst_entries
@@ -3826,26 +3773,62 @@ impl DirectCopySession {
             .collect();
 
         for dst_rel in &self.attempt_ordered_dst_files {
-            if !touched_snapshot.contains(dst_rel) {
-                continue;
-            }
             let (Some(&src_before), Some(&dst_after)) = (
                 self.attempt_source_stamps.get(dst_rel),
                 dst_map.get(dst_rel),
             ) else {
                 continue;
             };
-            if dst_after.size != src_before.size {
+            let proven = touched_snapshot.contains(dst_rel)
+                || (preserve_mtime && mtime_matches(src_before, dst_after));
+            let pre_this_attempt = self.attempt_pre_targets.get(dst_rel).copied().flatten();
+            if !proven || dst_after.size != src_before.size || Some(dst_after) == pre_this_attempt {
                 continue;
             }
-            let pre_this_attempt = self.attempt_pre_targets.get(dst_rel).copied().flatten();
-            if Some(dst_after) == pre_this_attempt {
+            // 落位时已经按同一份源记过的不再用新快照覆盖：之后目标若被改过要能看出来。
+            if self
+                .ledger
+                .get(dst_rel)
+                .is_some_and(|rec| rec.source == src_before)
+            {
                 continue;
             }
             self.ledger
                 .record_completed(dst_rel.clone(), src_before, dst_after);
         }
         self.clear_attempt_tracking();
+    }
+
+    /// 本轮要传的文件在收尾时能不能算完成；不能算时返回给用户看的原因。
+    fn verify_written_file(
+        &mut self,
+        dst_rel: &str,
+        src_before: FileStamp,
+        source_size_now: u64,
+        dst_now: Option<FileStamp>,
+        reported: bool,
+    ) -> Result<(), String> {
+        let Some(dst) = dst_now else {
+            return Err(format!("{dst_rel} (missing on target)"));
+        };
+        let pre = self.attempt_pre_targets.get(dst_rel).copied().flatten();
+        let proven =
+            reported || (self.input.preserve.preserve_mtime && mtime_matches(src_before, dst));
+        if !proven || Some(dst) == pre {
+            return Err(format!("{dst_rel} (not written by this transfer)"));
+        }
+        if dst.size != src_before.size || dst.size != source_size_now {
+            // 传的时候或刚传完源在变：不能算完成。记下这是我们写的那一版，
+            // 重试时目标还是它就按新源重传，被别人改过就问。
+            self.ledger.record_own_version(dst_rel.to_owned(), dst);
+            return Err(format!(
+                "{dst_rel} (target {} B vs source {source_size_now} B)",
+                dst.size
+            ));
+        }
+        self.ledger
+            .record_completed(dst_rel.to_owned(), src_before, dst);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3860,7 +3843,7 @@ impl DirectCopySession {
         dst_to_src_rel: &HashMap<String, String>,
         skipped_existing: &[(String, u64)],
         source_stamps_before: &HashMap<String, FileStamp>,
-        must_retransfer_dst_files: &HashSet<String>,
+        scheduled: &HashSet<String>,
         cancel: &AtomicBool,
         on_scan_progress: Option<&(dyn Fn(DirectScanProgress) + Send + Sync)>,
     ) -> Result<(), SessionStepError> {
@@ -3892,10 +3875,18 @@ impl DirectCopySession {
             .into_iter()
             .filter_map(|e| (e.kind == EntryKindTag::File).then_some((e.rel_path, e.stamp?)))
             .collect();
-        let src_after_files: HashMap<String, FileStamp> = src_after_entries
-            .into_iter()
-            .filter_map(|e| (e.kind == EntryKindTag::File).then_some((e.rel_path, e.stamp?)))
-            .collect();
+        let mut src_after_files: HashMap<String, FileStamp> = HashMap::new();
+        let mut src_after_others: HashSet<String> = HashSet::new();
+        for e in src_after_entries {
+            match (e.kind, e.stamp) {
+                (EntryKindTag::File, Some(stamp)) => {
+                    src_after_files.insert(e.rel_path, stamp);
+                }
+                _ => {
+                    src_after_others.insert(e.rel_path);
+                }
+            }
+        }
 
         let skipped_set: HashSet<&str> = skipped_existing.iter().map(|(r, _)| r.as_str()).collect();
         let touched_snapshot: HashSet<String> = self
@@ -3930,43 +3921,54 @@ impl DirectCopySession {
                     );
                 }
             }
-            let expected_size = src_after_opt.map(|s| s.size).unwrap_or(src_before.size);
-            match dst_files.get(dst_rel) {
-                Some(&dst_stamp)
-                    if dst_stamp.size == expected_size && dst_stamp.size == src_before.size =>
-                {
-                    if must_retransfer_dst_files.contains(dst_rel) {
-                        let pre_this_attempt =
-                            self.attempt_pre_targets.get(dst_rel).copied().flatten();
-                        if Some(dst_stamp) == pre_this_attempt
-                            || !touched_snapshot.contains(dst_rel)
-                        {
-                            mismatches.push(format!(
-                                "{dst_rel} (retransfer required but target file did not update)"
-                            ));
-                            continue;
-                        }
-                    }
+            // 源已经没了时只能按传输前的大小核对。
+            let source_size_now = src_after_opt.map_or(src_before.size, |s| s.size);
+            let dst_now = dst_files.get(dst_rel).copied();
+            let outcome = if scheduled.contains(dst_rel) {
+                self.verify_written_file(
+                    dst_rel,
+                    src_before,
+                    source_size_now,
+                    dst_now,
+                    touched_snapshot.contains(dst_rel),
+                )
+            } else {
+                // 这一轮之前就完成的：目标必须还是记录里那一份，不用新快照盖掉旧记录。
+                let recorded = self.ledger.get(dst_rel).map(|rec| rec.target);
+                if dst_now.is_some() && dst_now == recorded && source_size_now == src_before.size {
+                    Ok(())
+                } else {
+                    Err(format!("{dst_rel} (changed since it was copied)"))
+                }
+            };
+            match outcome {
+                Ok(()) => {
                     verified_files += 1;
-                    verified_bytes = verified_bytes.saturating_add(dst_stamp.size);
-                    self.ledger
-                        .record_completed(dst_rel.clone(), src_before, dst_stamp);
+                    verified_bytes = verified_bytes.saturating_add(src_before.size);
+                    if src_after_opt.is_none() {
+                        let note = if src_after_others.contains(src_rel) {
+                            Reason::new(
+                                rk::DIRECT_NOTE_SOURCE_NOT_FILE_AT_VERIFY,
+                                format!(
+                                    "核对时源路径已不是普通文件，按传输前的大小核对：{src_rel}"
+                                ),
+                            )
+                        } else {
+                            Reason::new(
+                                rk::DIRECT_NOTE_SOURCE_GONE_AT_VERIFY,
+                                format!("核对时源文件已不存在，按传输前的大小核对：{src_rel}"),
+                            )
+                        };
+                        self.notes.push(note.with("path", src_rel));
+                    }
                 }
-                Some(&dst_stamp) => {
-                    self.ledger.remove(dst_rel);
-                    mismatches.push(format!(
-                        "{dst_rel} (target {} B vs source {} B)",
-                        dst_stamp.size, expected_size
-                    ));
-                }
-                None => {
-                    self.ledger.remove(dst_rel);
-                    mismatches.push(format!("{dst_rel} (missing on target)"));
-                }
+                Err(detail) => mismatches.push(detail),
             }
         }
 
         self.clear_attempt_tracking();
+        // 对不上时也只显示核对通过的数量，不能停在「已传」的数字上。
+        self.done_files = verified_files;
 
         if !mismatches.is_empty() {
             let detail = mismatches
@@ -4062,6 +4064,12 @@ fn overwrite_target_changed(dst_rel: &str) -> SessionStepError {
         )
         .with("detail", dst_rel),
     )
+}
+
+/// 开了「保留时间」时 rsync 会把源的 mtime 写到目标上；目标文件系统不存纳秒时为 0。
+fn mtime_matches(source: FileStamp, target: FileStamp) -> bool {
+    target.mtime_sec == source.mtime_sec
+        && (target.mtime_nsec == source.mtime_nsec || target.mtime_nsec == 0)
 }
 
 async fn query_runner_home(
@@ -4227,6 +4235,8 @@ mod tests {
         refuse_stop_task: AtomicBool,
         peer: Mutex<Option<std::sync::Weak<FakeExecHost>>>,
         rsync_behavior: Mutex<RsyncBehavior>,
+        /// 挂起前先按真实 rsync 的样子报出这些名字（`--out-format` 在开始传时就报名）。
+        report_before_hang: Mutex<Vec<String>>,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
         race_mkdir_target: Mutex<Option<String>>,
         /// 模拟指定 `# zt-op: <name>` 命令在线超时（`timed_out = true` 而连接不断）。
@@ -4260,6 +4270,7 @@ mod tests {
                 refuse_stop_task: AtomicBool::new(false),
                 peer: Mutex::new(None),
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
+                report_before_hang: Mutex::new(Vec::new()),
                 race_mkdir_target: Mutex::new(None),
                 timeout_op_marker: Mutex::new(None),
                 fail_remove_temp_dir: AtomicBool::new(false),
@@ -5026,6 +5037,13 @@ mod tests {
                 }
 
                 if behavior == 1 {
+                    let reported = self.report_before_hang.lock().unwrap().clone();
+                    for name in reported {
+                        on_chunk(
+                            ExecStreamKind::Stdout,
+                            format!("__ZT_OUT={name}\n").as_bytes(),
+                        );
+                    }
                     on_chunk(
                         ExecStreamKind::Stdout,
                         b"      1,048,576  20%    5.00MB/s    0:00:08 (xfr#1, to-chk=4/5)\r",
@@ -6976,6 +6994,7 @@ mod tests {
         a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
         a.put_file("/srv/src/dir/2.txt", b"two", 0o644, 10, 10);
         let mut s = review_session("zt_h2", &["dir"], RsyncPreserveOptions::default());
+        *a.report_before_hang.lock().unwrap() = vec!["dir/1.txt".to_owned()];
         let st = run_then_drop(
             &mut s,
             &a,
@@ -6990,7 +7009,8 @@ mod tests {
         assert_eq!(review_reconnect(&mut s, &a, &b).await, DirectJobState::Done);
     }
 
-    /// H2 补充：1) 取消前已写过文件，取消后重试能传完；2) 合并进已有目录（含跳过同名）时断线，自己碰过的半截文件会重传传完，而别人放进来的同名文件仍然会停下来问。
+    /// H2 补充：1) 取消前已写过文件，取消后重试能传完；2) 合并进已有目录（含跳过同名）时断线：报过名且大小对的文件
+    /// 自动续传完，大小不对的同名文件和别人放进来的同名文件都停下来问。
     #[tokio::test]
     async fn h2_cancel_then_retry_and_merge_disconnect_resume_while_foreign_prompts() {
         // 1. 传到一半用户点击取消（已有 1.txt 落盘），之后点重试能传完
@@ -7002,6 +7022,7 @@ mod tests {
             let cache = DirectRouteCache::new();
             let (ea, eb) = (ep("srv-a", "198.51.100.1"), ep("srv-b", "198.51.100.2"));
             *a.rsync_behavior.lock().unwrap() = RsyncBehavior::HangWithLiveProcesses;
+            *a.report_before_hang.lock().unwrap() = vec!["dir/1.txt".to_owned()];
             let cancel_handle = s.channel_cancel_handle();
             let a_ref = Arc::clone(&a);
             let b_ref = Arc::clone(&b);
@@ -7040,9 +7061,9 @@ mod tests {
             assert_eq!(b.node("/data/dst/dir/2.txt").unwrap().bytes, b"two");
         }
 
-        // 2. 合并进已有目录（MergeSkipExisting）：本任务碰过但未写完的 1.txt 在断线重连后会自动覆盖重传，既有 pre.txt 保持跳过，
-        //    而断线期间别人放进来的 3.txt 仍然停在 NeedsAttention 让用户选择！
-        {
+        // 2. 合并进已有目录（MergeSkipExisting）：报过名但大小对不上的 1.txt 不知道是谁写的，必须问；
+        //    报过名、大小对的自动续传完；既有 pre.txt 保持跳过；断线期间别人放进来的文件也要问。
+        for landed in [&b"half"[..], &b"full-one"[..]] {
             let (a, b) = review_pair();
             a.put_file("/srv/src/dir/pre.txt", b"src-pre", 0o644, 10, 10);
             a.put_file("/srv/src/dir/1.txt", b"full-one", 0o644, 10, 10);
@@ -7055,27 +7076,37 @@ mod tests {
                 "dir",
                 DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeSkipExisting),
             );
-            // 模拟第一轮碰过了 dir/1.txt 但只写了半截（"half"），随后断线
-            s.record_touched_dst_file("dir/1.txt");
+            // 第一轮 rsync 报了 dir/1.txt 的名字，断线时目标上出现了这个文件
+            *a.report_before_hang.lock().unwrap() = vec!["dir/1.txt".to_owned()];
             let st = run_then_drop(
                 &mut s,
                 &a,
                 &b,
-                &[("/data/dst/dir/1.txt", b"half")],
+                &[("/data/dst/dir/1.txt", landed)],
                 true,
                 false,
             )
             .await;
             assert_eq!(st, DirectJobState::StatusUnknown);
-            assert_eq!(review_reconnect(&mut s, &a, &b).await, DirectJobState::Done);
-            assert_eq!(
-                b.node("/data/dst/dir/1.txt").unwrap().bytes,
-                b"full-one",
-                "本任务碰过的半截文件即便在 MergeSkipExisting 下也必须重传完整"
-            );
-            assert_eq!(b.node("/data/dst/dir/2.txt").unwrap().bytes, b"full-two");
+            let after = review_reconnect(&mut s, &a, &b).await;
+            if landed == b"full-one" {
+                assert_eq!(after, DirectJobState::Done);
+                assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"full-one");
+                assert_eq!(b.node("/data/dst/dir/2.txt").unwrap().bytes, b"full-two");
+            } else {
+                assert!(
+                    matches!(after, DirectJobState::NeedsAttention(_)),
+                    "大小对不上的同名文件不能当成自己的覆盖掉，实际: {after:?}"
+                );
+                assert_eq!(
+                    s.pending_top_conflicts()[0].changed_files,
+                    vec!["dir/1.txt".to_owned()]
+                );
+                assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"half");
+            }
             assert_eq!(b.node("/data/dst/dir/pre.txt").unwrap().bytes, b"keep-pre");
-
+        }
+        {
             // 若别人放进了本任务没碰过的 foreign.txt，断线重连后必须停在 NeedsAttention 询问用户
             let (a2, b2) = review_pair();
             a2.put_file("/srv/src/dir/1.txt", b"mine-1", 0o644, 10, 10);
@@ -7086,13 +7117,13 @@ mod tests {
                 "dir",
                 DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeSkipExisting),
             );
-            s2.record_touched_dst_file("dir/1.txt");
+            *a2.report_before_hang.lock().unwrap() = vec!["dir/1.txt".to_owned()];
             let st2 = run_then_drop(
                 &mut s2,
                 &a2,
                 &b2,
                 &[
-                    ("/data/dst/dir/1.txt", b"half"),
+                    ("/data/dst/dir/1.txt", b"mine-1"),
                     ("/data/dst/dir/foreign.txt", b"stranger"),
                 ],
                 true,

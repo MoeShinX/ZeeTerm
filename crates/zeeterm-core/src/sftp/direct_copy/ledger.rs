@@ -91,6 +91,9 @@ pub struct RetryReconcilePlan {
 #[derive(Debug, Clone, Default)]
 pub struct CompletionLedger {
     records: HashMap<String, LedgerRecord>,
+    /// 「自己写的版本」：rsync 报过名、这一轮确实变过，但传的时候源在变，内容不能算完成。
+    /// 只有目标现在仍是这一版时，才可以不问用户直接重传。与 `records` 互斥。
+    own_versions: HashMap<String, FileStamp>,
 }
 
 impl CompletionLedger {
@@ -114,6 +117,20 @@ impl CompletionLedger {
         self.records.remove(rel_path)
     }
 
+    pub fn own_version(&self, rel_path: &str) -> Option<FileStamp> {
+        self.own_versions.get(rel_path).copied()
+    }
+
+    pub fn record_own_version(&mut self, rel_path: String, target_after: FileStamp) {
+        self.records.remove(&rel_path);
+        self.own_versions.insert(rel_path, target_after);
+    }
+
+    /// 用户重新选过之后，丢掉和他看到的不一致的「自己写的版本」。
+    pub fn retain_own_versions(&mut self, mut keep: impl FnMut(&str, FileStamp) -> bool) {
+        self.own_versions.retain(|rel, stamp| keep(rel, *stamp));
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.records.keys()
     }
@@ -125,6 +142,7 @@ impl CompletionLedger {
         source_before: FileStamp,
         target_after: FileStamp,
     ) {
+        self.own_versions.remove(&rel_path);
         self.records.insert(
             rel_path,
             LedgerRecord {
@@ -186,6 +204,14 @@ impl CompletionLedger {
                     }
                 }
                 continue;
+            }
+
+            // 目标还是我们上一轮写的那一版（当时源在变）：按「源更新过」单独重传。
+            if let Some(own) = self.own_version(rel) {
+                if dst_now == Some((EntryKindTag::File, Some(own))) {
+                    plan.modified_source_retransfers.push((rel.clone(), own));
+                    continue;
+                }
             }
 
             // 情况 4：没有完成记录（上一轮还没传到它，或读不出来）
