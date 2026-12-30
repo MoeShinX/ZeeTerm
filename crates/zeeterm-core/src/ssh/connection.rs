@@ -983,6 +983,39 @@ impl Connection {
         .await
     }
 
+    /// 边跑边回调输出块的 POSIX sh 脚本执行（不带 PTY），内存中只保留最后 `tail_bytes` 字节。
+    ///
+    /// 给 `rsync --info=progress2` 这类持续刷新的长时间任务用：输出直接挂在 exec 通道上（通道断开远端立即感知），
+    /// 每收到一块 stdout / stderr 立即调 `on_chunk`，同时环形保留尾部供出错诊断，内存不会随传输时长增长。
+    pub async fn exec_script_streaming(
+        &self,
+        script: &str,
+        wait: Duration,
+        tail_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+    ) -> Result<ExecStreamCapture, ZeetermError> {
+        let channel = self.open_session_channel().await?;
+        if cancel.load(Ordering::SeqCst) {
+            let _ = channel.close().await;
+            return Err(ZeetermError::Shell(Reason::new(
+                rk::EXEC_CANCELLED,
+                "已取消，命令没有发出",
+            )));
+        }
+        let stopped = || cancel.load(Ordering::SeqCst);
+        run_exec_streaming(
+            channel,
+            SCRIPT_EXEC_COMMAND,
+            Some(&script_stdin(script)),
+            wait,
+            tail_bytes,
+            Some(&stopped),
+            on_chunk,
+        )
+        .await
+    }
+
     /// 同 [`Connection::exec_script_capture`]，但按 [`Connection::exec`] 的口径返回：只要 stdout，
     /// 退出码非 0 或超时是错误。给"只关心输出、失败就是失败"的一次性脚本用（装公钥之类）。
     pub async fn exec_script(&self, script: &str, wait: Duration) -> Result<String, ZeetermError> {
@@ -1152,6 +1185,26 @@ pub struct ExecCapture {
     pub duration_ms: u64,
 }
 
+/// 流式 exec 回调里的输出流类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// [`Connection::exec_script_streaming`] 的结束汇总（内存中仅保留最后一段尾部）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecStreamCapture {
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub stdout_total_bytes: u64,
+    pub stderr_total_bytes: u64,
+    pub exit_code: Option<u32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
 /// 发 exec 之前要再核对一次的"这次请求还有效吗"（AI 工具桥的 `ExecGate` 实现它）。
 ///
 /// 放在 ssh 层而不是 ai 层：发 exec 的边界在这里，ssh 层不该知道"对话""目标列表"这些概念。
@@ -1265,6 +1318,103 @@ async fn run_exec(
         cancelled,
         duration_ms,
     })
+}
+
+/// 流式执行：每收到一块数据立即回调 `on_chunk`，内存里只保留最后 `tail_cap` 字节。
+async fn run_exec_streaming(
+    mut channel: Channel<client::Msg>,
+    command: &str,
+    stdin: Option<&[u8]>,
+    wait: Duration,
+    tail_cap: usize,
+    stopped: Option<&(dyn Fn() -> bool + Sync)>,
+    on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+) -> Result<ExecStreamCapture, ZeetermError> {
+    channel.exec(true, command).await.map_err(exec_failed)?;
+    if let Some(input) = stdin {
+        channel.data(input).await.map_err(exec_failed)?;
+        channel.eof().await.map_err(exec_failed)?;
+    }
+
+    let started = Instant::now();
+    let mut stdout_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
+    let mut stderr_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
+    let mut stdout_total = 0u64;
+    let mut stderr_total = 0u64;
+    let mut exit_code = None;
+    let mut cancelled = false;
+    let timed_out = loop {
+        if stopped.is_some_and(|stopped| stopped()) {
+            cancelled = true;
+            break false;
+        }
+        let remaining = wait.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break true;
+        }
+        let slice = if stopped.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match timeout(slice, channel.wait()).await {
+            Err(_) if stopped.is_some() => continue,
+            Err(_) => break true,
+            Ok(Some(event)) => match event {
+                russh::ChannelMsg::Data { ref data } => {
+                    stdout_total = stdout_total.saturating_add(data.len() as u64);
+                    append_tail(&mut stdout_tail, data, tail_cap);
+                    on_chunk(ExecStreamKind::Stdout, data);
+                }
+                russh::ChannelMsg::ExtendedData { ref data, .. } => {
+                    stderr_total = stderr_total.saturating_add(data.len() as u64);
+                    append_tail(&mut stderr_tail, data, tail_cap);
+                    on_chunk(ExecStreamKind::Stderr, data);
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                russh::ChannelMsg::Eof => {}
+                russh::ChannelMsg::Close => break false,
+                _ => {}
+            },
+            Ok(None) => break false,
+        }
+    };
+    if timed_out || cancelled {
+        let _ = channel.close().await;
+    }
+
+    let stdout_vec: Vec<u8> = stdout_tail.into_iter().collect();
+    let stderr_vec: Vec<u8> = stderr_tail.into_iter().collect();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(ExecStreamCapture {
+        stdout_tail: String::from_utf8_lossy(&stdout_vec).into_owned(),
+        stderr_tail: String::from_utf8_lossy(&stderr_vec).into_owned(),
+        stdout_total_bytes: stdout_total,
+        stderr_total_bytes: stderr_total,
+        exit_code,
+        timed_out,
+        cancelled,
+        duration_ms,
+    })
+}
+
+fn append_tail(buffer: &mut std::collections::VecDeque<u8>, data: &[u8], cap: usize) {
+    if cap == 0 {
+        buffer.clear();
+        return;
+    }
+    if data.len() >= cap {
+        buffer.clear();
+        buffer.extend(&data[data.len() - cap..]);
+        return;
+    }
+    let overflow = (buffer.len() + data.len()).saturating_sub(cap);
+    if overflow > 0 {
+        buffer.drain(..overflow);
+    }
+    buffer.extend(data.iter().copied());
 }
 
 /// 把"记录在哪儿"翻译成给人看的两段文字。
@@ -2420,6 +2570,19 @@ mod tests {
         }
         assert_eq!(buffer, b"abcd");
         assert_eq!(truncated, 4);
+    }
+
+    #[test]
+    fn append_tail_retains_only_the_most_recent_bytes_within_cap() {
+        let mut tail = std::collections::VecDeque::new();
+        append_tail(&mut tail, b"hello ", 8);
+        append_tail(&mut tail, b"world", 8);
+        let got: Vec<u8> = tail.iter().copied().collect();
+        assert_eq!(got, b"lo world");
+        append_tail(&mut tail, b"0123456789", 8);
+        let got2: Vec<u8> = tail.iter().copied().collect();
+        assert_eq!(got2, b"23456789");
+        assert_eq!(tail.len(), 8);
     }
 
     #[test]

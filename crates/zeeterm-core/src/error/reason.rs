@@ -932,6 +932,24 @@ pub mod keys {
         DIRECT_PROBE_TIMEOUT = "direct.probe_timeout";
         DIRECT_NOT_CHECKED = "direct.not_checked";
         DIRECT_EXEC_FAILED = "direct.exec_failed";
+        DIRECT_UNSAFE_FILENAME = "direct.unsafe_filename";
+        DIRECT_TARGET_SYMLINK_DIR = "direct.target_symlink_dir";
+        DIRECT_RSYNC_DISK_FULL = "direct.rsync_disk_full";
+        DIRECT_RSYNC_PERMISSION_DENIED = "direct.rsync_permission_denied";
+        DIRECT_RSYNC_PARTIAL_FAILURE = "direct.rsync_partial_failure";
+        DIRECT_RSYNC_SOURCE_VANISHED = "direct.rsync_source_vanished";
+        DIRECT_RSYNC_TIMEOUT = "direct.rsync_timeout";
+        DIRECT_RSYNC_SSH_FAILED = "direct.rsync_ssh_failed";
+        DIRECT_RSYNC_FAILED = "direct.rsync_failed";
+        DIRECT_RSYNC_NO_EXIT = "direct.rsync_no_exit";
+        DIRECT_STATUS_UNKNOWN = "direct.status_unknown";
+        DIRECT_PROCESS_STOP_UNCONFIRMED = "direct.process_stop_unconfirmed";
+        DIRECT_RECONNECT_TARGET_CHANGED = "direct.reconnect_target_changed";
+        DIRECT_RECONNECT_SOURCE_TYPE_CHANGED = "direct.reconnect_source_type_changed";
+        DIRECT_NOTE_SKIPPED_SYMLINK = "direct.note_skipped_symlink";
+        DIRECT_NOTE_SKIPPED_SPECIAL = "direct.note_skipped_special";
+        DIRECT_NOTE_SOURCE_UPDATED = "direct.note_source_updated";
+        DIRECT_TEMP_DIR_LEFTOVER = "direct.temp_dir_leftover";
         // @generated-keys-end
     }
 }

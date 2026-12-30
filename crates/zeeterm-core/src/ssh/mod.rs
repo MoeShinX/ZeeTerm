@@ -27,7 +27,8 @@ pub mod stream;
 pub use auth::{AuthConfig, KeySource, RememberedSecret};
 pub use connection::{
     keepalive_interval, script_stdin, set_keepalive_interval, ChainHop, ConnectParams, Connection,
-    ExecCapture, ServerKey, EXEC_MAX_STREAM_BYTES, EXEC_OUTPUT_LIMIT, SCRIPT_EXEC_COMMAND,
+    ExecCapture, ExecStreamCapture, ExecStreamKind, ServerKey, EXEC_MAX_STREAM_BYTES,
+    EXEC_OUTPUT_LIMIT, SCRIPT_EXEC_COMMAND,
 };
 pub use connections::{
     collect_connections, compute_rates, connections_command, matches_query, parse_connections,

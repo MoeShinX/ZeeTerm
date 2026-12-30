@@ -1100,6 +1100,48 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         }
         "direct.not_checked" => "Not checked (30-second check time limit reached)",
         "direct.exec_failed" => "Failed to run check command on {host}: {detail}",
+        "direct.unsafe_filename" => {
+            "A file name or path contains content that cannot be handled safely ({detail}); transfer refused"
+        }
+        "direct.target_symlink_dir" => {
+            "The target path contains a symbolic-link directory ({path}); direct transfer was refused to avoid modifying or replacing your symlink"
+        }
+        "direct.rsync_disk_full" => "Not enough disk space on the target server: {detail}",
+        "direct.rsync_permission_denied" => "Permission denied on the server: {detail}",
+        "direct.rsync_partial_failure" => {
+            "Some files failed to transfer (rsync exit code 23): {detail}"
+        }
+        "direct.rsync_source_vanished" => {
+            "Source files vanished during transfer (rsync exit code 24): {detail}"
+        }
+        "direct.rsync_timeout" => {
+            "The transfer link between the two servers timed out (rsync exit code {code})"
+        }
+        "direct.rsync_ssh_failed" => {
+            "The SSH / rsync data stream between the servers broke (exit code 12): {detail}"
+        }
+        "direct.rsync_failed" => "rsync transfer failed (exit code {code}): {detail}",
+        "direct.rsync_no_exit" => {
+            "The rsync channel closed without returning an exit code; transfer incomplete"
+        }
+        "direct.status_unknown" => "Status unknown, waiting to reconnect",
+        "direct.process_stop_unconfirmed" => {
+            "Still cannot confirm after reconnecting whether the old transfer process on {host} has exited"
+        }
+        "direct.reconnect_target_changed" => {
+            "Target files changed before resuming ({detail}); please choose how to proceed"
+        }
+        "direct.reconnect_source_type_changed" => {
+            "Source entry {path} no longer exists or changed its type; transfer stopped"
+        }
+        "direct.note_skipped_symlink" => "Skipped symbolic link: {path}",
+        "direct.note_skipped_special" => "Skipped special file: {path}",
+        "direct.note_source_updated" => {
+            "Source file changed before retry and was re-transferred with new content: {path}"
+        }
+        "direct.temp_dir_leftover" => {
+            "Not connected to {host}; temporary directory remains at {path}"
+        }
         _ => return None,
     })
 }
@@ -1421,6 +1463,69 @@ mod opencode_v2_tests {
             (
                 reason_keys::DIRECT_EXEC_FAILED,
                 &[("host", "srv-a"), ("detail", "channel closed")],
+            ),
+            (
+                reason_keys::DIRECT_UNSAFE_FILENAME,
+                &[("detail", "contains NUL")],
+            ),
+            (
+                reason_keys::DIRECT_TARGET_SYMLINK_DIR,
+                &[("path", "/srv/link_dir")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_DISK_FULL,
+                &[("detail", "No space left on device")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_PERMISSION_DENIED,
+                &[("detail", "Permission denied (13)")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_PARTIAL_FAILURE,
+                &[("detail", "secret.bin: Permission denied")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_SOURCE_VANISHED,
+                &[("detail", "file has vanished: /srv/tmp.log")],
+            ),
+            (reason_keys::DIRECT_RSYNC_TIMEOUT, &[("code", "30")]),
+            (
+                reason_keys::DIRECT_RSYNC_SSH_FAILED,
+                &[("detail", "Broken pipe")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_FAILED,
+                &[("code", "1"), ("detail", "syntax error")],
+            ),
+            (reason_keys::DIRECT_RSYNC_NO_EXIT, &[]),
+            (reason_keys::DIRECT_STATUS_UNKNOWN, &[]),
+            (
+                reason_keys::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                &[("host", "srv-b")],
+            ),
+            (
+                reason_keys::DIRECT_RECONNECT_TARGET_CHANGED,
+                &[("detail", "a.txt modified")],
+            ),
+            (
+                reason_keys::DIRECT_RECONNECT_SOURCE_TYPE_CHANGED,
+                &[("path", "/srv/a.txt")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SKIPPED_SYMLINK,
+                &[("path", "/srv/link")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SKIPPED_SPECIAL,
+                &[("path", "/srv/fifo")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_UPDATED,
+                &[("path", "a.txt")],
+            ),
+            (
+                reason_keys::DIRECT_TEMP_DIR_LEFTOVER,
+                &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
             ),
         ];
 
