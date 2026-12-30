@@ -6699,6 +6699,28 @@ mod tests {
         assert_eq!(b.node("/data/dst/dir/1.txt").unwrap().bytes, b"XXX");
     }
 
+    /// 传的时候源在变：落位成功也不能记完成（这时断线，不能被算进已完成）。
+    #[tokio::test]
+    async fn landed_file_from_a_growing_source_is_not_recorded_as_complete() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/f.bin", b"v1", 0o644, 10, 10);
+        *a.rsync_behavior.lock().unwrap() = RsyncBehavior::GrowSourceWhileSending {
+            abs_source_file: "/srv/src/f.bin".to_owned(),
+            extra_bytes: b"++".to_vec(),
+        };
+        let mut s = review_session("zt_link_grow", &["f.bin"], RsyncPreserveOptions::default());
+        let st = run_watching(&mut s, &a, &b, &|snap| {
+            if snap.state == DirectJobState::Verifying {
+                b.disconnect();
+                a.disconnect();
+            }
+        })
+        .await;
+        assert_eq!(st, DirectJobState::StatusUnknown);
+        assert!(s.ledger().get("f.bin").is_none());
+        assert!(s.ledger().own_version("f.bin").is_some());
+    }
+
     /// 落位时已经记过完成的文件，断线后补记录不能用新快照盖掉旧记录。
     #[tokio::test]
     async fn harvest_keeps_the_record_written_when_the_file_landed() {
