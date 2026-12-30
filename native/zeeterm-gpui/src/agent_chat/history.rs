@@ -27,15 +27,6 @@ pub(super) fn history_id_for_turn(slot: &mut Option<String>) -> String {
     slot.get_or_insert_with(allocate_history_id).clone()
 }
 
-/// 读某个智能体的历史列表（0.2.14：当前智能体的）。只扫本地目录（每种智能体最多 50 个文件），
-/// 不碰网络。
-#[allow(dead_code)]
-pub(super) fn load_history_rows(agent: AgentKind) -> Result<Vec<HistorySummary>, String> {
-    history_store()
-        .list(agent.id())
-        .map_err(|err| crate::error_text::error_text(&err))
-}
-
 /// 读一条历史会话（回看 / 续接都要先读整条）。
 pub(super) fn load_history_record(agent: AgentKind, id: &str) -> Result<HistoryRecord, String> {
     history_store()

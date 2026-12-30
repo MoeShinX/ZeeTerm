@@ -2190,6 +2190,8 @@ pub struct SftpDemo {
     sidebar_single: bool,
     /// 左栏切到另一台服务器时挂在这里的独立 `SftpDemo` 实体；为 `None` 时左栏显示本地。
     left_remote: Option<left_remote::LeftRemote>,
+    /// 左右都是服务器时，当前那一栏是不是左栏（选中边框、行光标只画在当前栏）；父视图和左子视图同值。
+    left_active: bool,
     /// 左栏来源选择浮层。
     left_picker: Option<left_remote::LeftPickerState>,
     /// 切换左栏来源时存在未完成任务，等待用户确认。
@@ -2438,6 +2440,7 @@ impl SftpDemo {
             parent_peer: None,
             sidebar_single: false,
             left_remote: None,
+            left_active: false,
             left_picker: None,
             left_switch_prompt: None,
             relay_notice_shown: false,
