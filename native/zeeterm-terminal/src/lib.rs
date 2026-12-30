@@ -923,34 +923,70 @@ impl TerminalModel {
 
     /// 使用已编译的查询搜索屏幕 + 回滚，返回 `(命中列表（从旧到新，最多保留最新 MAX_SEARCH_MATCHES 条）, 是否超出上限)`。
     pub fn search_with(&self, compiled: &mut CompiledSearch) -> (Vec<SearchMatch>, bool) {
+        /// 一段扫多少行：够大，省去逐行起步的开销；够小，命中很多时不会多扫太多旧内容。
+        const CHUNK_LINES: i32 = 256;
         let grid = self.term.grid();
-        let last_col = grid.columns().saturating_sub(1);
-        let top = Point::new(grid.topmost_line(), Column(0));
-        let bottom = Point::new(grid.bottommost_line(), Column(last_col));
-        // 从最新一端（bottom）往最旧一端（top）扫，最多取 MAX_SEARCH_MATCHES + 1 条再反转：
-        // 超过上限时保留最新的 1 万条，同时不用在 5 万行里从头扫完旧日志。
-        let mut found: Vec<SearchMatch> = RegexIter::new(
-            bottom,
-            top,
-            Direction::Left,
+        let topmost = grid.topmost_line().0;
+        let mut bottom = grid.bottommost_line().0;
+        // 从最新一端往回一段一段取，够了上限就停；每段里面仍从左到右搜。不能直接用
+        // `Direction::Left`：它会给出互相重叠的命中（`-----` 里搜 `--` 得 4 条而不是 2 条）。
+        // 段的开头落在逻辑行开头，所以跨软换行的命中不会被切断。
+        let mut chunks: Vec<Vec<SearchMatch>> = Vec::new();
+        let mut total = 0;
+        loop {
+            let top = self.wrap_start((bottom - CHUNK_LINES + 1).max(topmost), i32::MAX);
+            let found: Vec<SearchMatch> = self.matches_between(top, bottom, compiled).collect();
+            total += found.len();
+            chunks.push(found);
+            if top <= topmost || total > MAX_SEARCH_MATCHES {
+                break;
+            }
+            bottom = top - 1;
+        }
+        let extra = total.saturating_sub(MAX_SEARCH_MATCHES);
+        let found = chunks.into_iter().rev().flatten().skip(extra).collect();
+        (found, extra > 0)
+    }
+
+    /// `line` 所在逻辑行的第一行（顺着软换行往上找，最多找 `limit` 行）。
+    fn wrap_start(&self, line: i32, limit: i32) -> i32 {
+        let grid = self.term.grid();
+        let last_col = Column(grid.columns().saturating_sub(1));
+        let lowest = grid.topmost_line().0.max(line.saturating_sub(limit));
+        let mut start = line;
+        while start > lowest
+            && grid[Line(start - 1)][last_col]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            start -= 1;
+        }
+        start
+    }
+
+    /// `top..=bottom` 行里从左到右、互不重叠的命中。
+    fn matches_between<'a>(
+        &'a self,
+        top: i32,
+        bottom: i32,
+        compiled: &'a mut CompiledSearch,
+    ) -> impl Iterator<Item = SearchMatch> + 'a {
+        let last_col = self.term.grid().columns().saturating_sub(1);
+        RegexIter::new(
+            Point::new(Line(top), Column(0)),
+            Point::new(Line(bottom), Column(last_col)),
+            Direction::Right,
             &self.term,
             &mut compiled.regex,
         )
-        .take(MAX_SEARCH_MATCHES + 1)
-        .map(|m| SearchMatch {
-            start: (m.start().line.0, m.start().column.0),
-            end: (m.end().line.0, m.end().column.0),
+        .map(|found| SearchMatch {
+            start: (found.start().line.0, found.start().column.0),
+            end: (found.end().line.0, found.end().column.0),
         })
-        .collect();
-        let capped = found.len() > MAX_SEARCH_MATCHES;
-        if capped {
-            found.truncate(MAX_SEARCH_MATCHES);
-        }
-        found.reverse();
-        (found, capped)
     }
 
     /// 只搜索当前可见视口（含跨软换行延展到上下相邻的行），用于高频输出期间保证屏幕上高亮不错位。
+    /// 和 [`Self::search_with`] 切出的命中一致；只有一行折了超过 `WRAP_GUARD` 行、又搜重复字符时可能差几格。
     pub fn search_visible_with(&self, compiled: &mut CompiledSearch) -> Vec<SearchMatch> {
         const WRAP_GUARD: i32 = 16;
         let grid = self.term.grid();
@@ -962,21 +998,14 @@ impl TerminalModel {
         let topmost = grid.topmost_line().0;
         let bottommost = grid.bottommost_line().0;
         let offset = grid.display_offset() as i32;
-        let mut scan_top = (-offset).clamp(topmost, bottommost);
-        let mut scan_bottom = (grid.screen_lines() as i32 - 1 - offset).clamp(scan_top, bottommost);
+        let first_visible = (-offset).clamp(topmost, bottommost);
+        let mut scan_bottom =
+            (grid.screen_lines() as i32 - 1 - offset).clamp(first_visible, bottommost);
 
         // 若视口顶行是上一行软折行下来的，往上扩到该逻辑行起点（最多扩 WRAP_GUARD 行）。
-        let mut steps = 0;
-        while scan_top > topmost && steps < WRAP_GUARD {
-            let prev = Line(scan_top - 1);
-            if !grid[prev][Column(last_col)].flags.contains(Flags::WRAPLINE) {
-                break;
-            }
-            scan_top -= 1;
-            steps += 1;
-        }
+        let scan_top = self.wrap_start(first_visible, WRAP_GUARD);
         // 若视口底行软折行到下一行，往下扩到该逻辑行终点（最多扩 WRAP_GUARD 行）。
-        steps = 0;
+        let mut steps = 0;
         while scan_bottom < bottommost && steps < WRAP_GUARD {
             if !grid[Line(scan_bottom)][Column(last_col)]
                 .flags
@@ -988,21 +1017,9 @@ impl TerminalModel {
             steps += 1;
         }
 
-        let start = Point::new(Line(scan_top), Column(0));
-        let end = Point::new(Line(scan_bottom), Column(last_col));
-        RegexIter::new(
-            start,
-            end,
-            Direction::Right,
-            &self.term,
-            &mut compiled.regex,
-        )
-        .take(MAX_SEARCH_MATCHES)
-        .map(|m| SearchMatch {
-            start: (m.start().line.0, m.start().column.0),
-            end: (m.end().line.0, m.end().column.0),
-        })
-        .collect()
+        self.matches_between(scan_top, scan_bottom, compiled)
+            .take(MAX_SEARCH_MATCHES)
+            .collect()
     }
 
     /// 让网格行 `line`（负数在回滚里）出现在可见区；本来就看得见就不动，否则把它放到大约居中的位置。
@@ -2261,6 +2278,51 @@ mod tests {
             term.feed(format!("{line}\r\n").as_bytes());
         }
         assert_eq!(term.search("a", false).len(), MAX_SEARCH_MATCHES);
+    }
+
+    /// 重复字符的命中不能互相重叠，完整搜索和只搜可见区要切在同样的位置。
+    #[test]
+    fn repeated_characters_never_give_overlapping_matches() {
+        let columns = |found: &[SearchMatch]| -> Vec<(usize, usize)> {
+            found.iter().map(|m| (m.start.1, m.end.1)).collect()
+        };
+        let both = |term: &TerminalModel, query: &str| {
+            let mut compiled = CompiledSearch::new(query, false).unwrap();
+            let full = term.search_with(&mut compiled).0;
+            assert_eq!(full, term.search_visible_with(&mut compiled), "{query}");
+            full
+        };
+
+        let mut term = model(6, 40, 100);
+        term.feed(b"-----\r\naaa\r\n");
+        assert_eq!(columns(&both(&term, "--")), [(0, 1), (2, 3)]);
+        assert_eq!(columns(&both(&term, "aa")), [(0, 1)]);
+
+        // 整行分隔线。
+        let mut term = model(6, 80, 100);
+        term.feed("-".repeat(80).as_bytes());
+        assert_eq!(both(&term, "--").len(), 40);
+
+        // 软换行：7 列放 `=` 共 17 个，折成三行；`====` 跨行接着数，得 4 条。
+        let mut term = model(6, 7, 100);
+        term.feed("=".repeat(17).as_bytes());
+        let starts: Vec<_> = both(&term, "====").iter().map(|m| m.start).collect();
+        assert_eq!(starts, [(0, 0), (0, 4), (1, 1), (1, 5)]);
+    }
+
+    /// 完整搜索分段往回扫：段与段之间不漏、不重，跨软换行的命中不会被段的边界切断。
+    #[test]
+    fn a_long_scrollback_is_searched_without_gaps_between_chunks() {
+        let mut term = model(4, 7, 5_000);
+        // 每条 10 个字符，折成两行，`needle` 跨在折行处；段的边界会落在各种位置。
+        for _ in 0..1_000 {
+            term.feed(b"abcdneedle\r\n");
+        }
+        assert_eq!(term.search("needle", false).len(), 1_000);
+        // 一条折了一千多行，比一段还长。
+        let mut term = model(4, 7, 5_000);
+        term.feed("=".repeat(8_000).as_bytes());
+        assert_eq!(term.search("===", false).len(), 8_000 / 3);
     }
 
     #[test]
