@@ -2693,7 +2693,7 @@ impl DirectCopySession {
             let summary: Vec<String> = attention_conflicts
                 .iter()
                 .take(4)
-                .map(|c| format!("{} ({:?})", c.rel_path, c.kind))
+                .map(|c| c.rel_path.clone())
                 .collect();
             let detail = summary.join(", ");
             self.release_locks_after_confirmed_stop();
@@ -2852,7 +2852,10 @@ impl DirectCopySession {
         if let Some(cb) = on_state_change {
             cb(self.snapshot());
         }
-        let mut cumulative_done = self.done_bytes;
+        let mut cumulative = PassBase {
+            bytes: self.done_bytes,
+            files: self.done_files,
+        };
 
         let mut final_scan_tops = target_scan_tops.clone();
         for unit in &work_units {
@@ -2976,7 +2979,7 @@ impl DirectCopySession {
                         Some(""),
                         &rels,
                         RsyncPassMode::IgnoreTimes,
-                        cumulative_done,
+                        cumulative,
                         on_progress,
                     )
                     .await
@@ -2985,7 +2988,7 @@ impl DirectCopySession {
                 }
                 for (dst_rel, _) in &direct_retransfers {
                     if let Some(st) = source_stamps_by_dst.get(dst_rel) {
-                        cumulative_done = cumulative_done.saturating_add(st.size);
+                        cumulative.add(1, st.size);
                     }
                 }
             }
@@ -3006,7 +3009,7 @@ impl DirectCopySession {
                         Some(dst_top.as_str()),
                         &rels,
                         RsyncPassMode::IgnoreTimes,
-                        cumulative_done,
+                        cumulative,
                         on_progress,
                     )
                     .await
@@ -3015,7 +3018,7 @@ impl DirectCopySession {
                 }
                 for (dst_rel, _) in pairs {
                     if let Some(st) = source_stamps_by_dst.get(dst_rel) {
-                        cumulative_done = cumulative_done.saturating_add(st.size);
+                        cumulative.add(1, st.size);
                     }
                 }
             }
@@ -3046,7 +3049,7 @@ impl DirectCopySession {
                         None,
                         &src_names,
                         RsyncPassMode::IgnoreTimes,
-                        cumulative_done,
+                        cumulative,
                         on_progress,
                     )
                     .await
@@ -3071,7 +3074,7 @@ impl DirectCopySession {
                     }
                     self.record_touched_dst_file(dst_rel);
                     if let Some(st) = source_stamps_by_dst.get(dst_rel) {
-                        cumulative_done = cumulative_done.saturating_add(st.size);
+                        cumulative.add(1, st.size);
                     }
                 }
             }
@@ -3239,19 +3242,18 @@ impl DirectCopySession {
                     Some(""),
                     &list_entries,
                     pass_mode,
-                    cumulative_done,
+                    cumulative,
                     on_progress,
                 )
                 .await
             {
                 return self.handle_step_error(err, source_host, target_host).await;
             }
-            let batch_bytes: u64 = items
-                .iter()
-                .filter(|i| !i.is_dir)
-                .filter_map(|i| source_stamps_by_dst.get(&i.rel_path).map(|s| s.size))
-                .sum();
-            cumulative_done = cumulative_done.saturating_add(batch_bytes);
+            for item in items.iter().filter(|i| !i.is_dir) {
+                if let Some(st) = source_stamps_by_dst.get(&item.rel_path) {
+                    cumulative.add(1, st.size);
+                }
+            }
         }
 
         // 处理改名顶层目录（从 source_root/<src_name> 传到已独占建好的 target_root/<dst_name>）
@@ -3306,22 +3308,19 @@ impl DirectCopySession {
                         Some(dst_name.as_str()),
                         &list_entries,
                         RsyncPassMode::IgnoreTimes,
-                        cumulative_done,
+                        cumulative,
                         on_progress,
                     )
                     .await
                 {
                     return self.handle_step_error(err, source_host, target_host).await;
                 }
-                let sub_bytes: u64 = sub_items
-                    .iter()
-                    .filter(|i| !i.is_dir)
-                    .filter_map(|i| {
-                        let full_dst_rel = format!("{dst_name}/{}", i.rel_path);
-                        source_stamps_by_dst.get(&full_dst_rel).map(|s| s.size)
-                    })
-                    .sum();
-                cumulative_done = cumulative_done.saturating_add(sub_bytes);
+                for item in sub_items.iter().filter(|i| !i.is_dir) {
+                    let full_dst_rel = format!("{dst_name}/{}", item.rel_path);
+                    if let Some(st) = source_stamps_by_dst.get(&full_dst_rel) {
+                        cumulative.add(1, st.size);
+                    }
+                }
             }
         }
 
@@ -3353,12 +3352,18 @@ impl DirectCopySession {
                     None,
                     &stage_src_list,
                     RsyncPassMode::IgnoreTimes,
-                    cumulative_done,
+                    cumulative,
                     on_progress,
                 )
                 .await
             {
                 return self.handle_step_error(err, source_host, target_host).await;
+            }
+
+            for (_, dst_name) in &staged_exclusive_files {
+                if let Some(st) = source_stamps_by_dst.get(dst_name) {
+                    cumulative.add(1, st.size);
+                }
             }
 
             // H11 + H5 + H17：批量执行 `ln -T` 独占无覆盖落位（每批 200 个，批间可取消），
@@ -3452,6 +3457,8 @@ impl DirectCopySession {
 
         // 7. 收尾核对（P3 第 8、9 条 & H3 & H16：进入核对时先同步一次快照给界面，再流式核对文件数和总字节数）
         self.state = DirectJobState::Verifying;
+        // 核对中先显示已传的数量，核对完换成核对通过的数量。
+        self.done_files = cumulative.files;
         self.done_bytes = self.total_bytes.saturating_sub(self.skipped_bytes);
         self.speed_bps = None;
         self.eta_secs = None;
@@ -3691,7 +3698,7 @@ impl DirectCopySession {
         pass_dst_prefix: Option<&str>,
         list_entries: &[String],
         pass_mode: RsyncPassMode,
-        base_done_bytes: u64,
+        base: PassBase,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> Result<(), SessionStepError> {
         if list_entries.is_empty() {
@@ -3792,8 +3799,13 @@ impl DirectCopySession {
 
         let payable_total = self.total_bytes.saturating_sub(self.skipped_bytes);
         let max_pct_ref = &self.max_reported_percent;
+        let active_files = self.total_files.saturating_sub(self.skipped_files);
         let normalize_job_frame = |mut frame: ProgressFrame| -> ProgressFrame {
-            frame.transferred_bytes = base_done_bytes.saturating_add(frame.transferred_bytes);
+            frame.transferred_bytes = base.bytes.saturating_add(frame.transferred_bytes);
+            // rsync 的 xfr# 每趟从头数，加上之前各趟和早已完成的数量才是整个任务的进度。
+            frame.xfr_done = frame
+                .xfr_done
+                .map(|n| base.files.saturating_add(n).min(active_files));
             if frame.total_known {
                 let raw_pct = if payable_total == 0 {
                     100u8
@@ -3873,6 +3885,9 @@ impl DirectCopySession {
                 .transferred_bytes
                 .min(self.total_bytes.max(frame.transferred_bytes));
             self.percent = frame.percent;
+            if let Some(files) = frame.xfr_done {
+                self.done_files = self.done_files.max(files);
+            }
             self.speed_bps = frame.speed_bps;
             self.eta_secs = frame.eta_secs;
         }
@@ -4178,7 +4193,6 @@ impl DirectCopySession {
             ));
         }
 
-        self.done_files = verified_files;
         self.done_bytes = verified_bytes;
         Ok(())
     }
@@ -4210,6 +4224,8 @@ impl DirectCopySession {
                 if self.remote_started {
                     if self.stop_both_hosts(source_host, target_host).await {
                         self.harvest_attempt_into_ledger(target_host).await;
+                        // 停下来之后只显示确认传好的数量（进度里报过的可能还没落位）。
+                        self.done_files = self.done_files.min(self.ledger.len() as u64);
                         self.release_locks_after_confirmed_stop();
                         self.state = DirectJobState::NeedsAttention(reason);
                     } else if source_host.is_closed() || target_host.is_closed() {
@@ -4247,6 +4263,26 @@ impl DirectCopySession {
     }
 }
 
+/// 本趟 rsync 之前已经完成的量：rsync 的进度每趟从零数起。
+#[derive(Debug, Clone, Copy)]
+struct PassBase {
+    bytes: u64,
+    files: u64,
+}
+
+impl PassBase {
+    fn add(&mut self, files: u64, bytes: u64) {
+        self.files = self.files.saturating_add(files);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+/// 开了「保留时间」时 rsync 会把源的 mtime 写到目标上；目标文件系统不存纳秒时为 0。
+fn mtime_matches(source: FileStamp, target: FileStamp) -> bool {
+    target.mtime_sec == source.mtime_sec
+        && (target.mtime_nsec == source.mtime_nsec || target.mtime_nsec == 0)
+}
+
 /// 覆盖前一刻发现目标已不是用户看到的那一份。走统一的失败处理：停进程确认不了时，
 /// 落到「进程状态未确认」，而不是直接放锁。
 fn overwrite_target_changed(dst_rel: &str) -> SessionStepError {
@@ -4257,12 +4293,6 @@ fn overwrite_target_changed(dst_rel: &str) -> SessionStepError {
         )
         .with("detail", dst_rel),
     )
-}
-
-/// 开了「保留时间」时 rsync 会把源的 mtime 写到目标上；目标文件系统不存纳秒时为 0。
-fn mtime_matches(source: FileStamp, target: FileStamp) -> bool {
-    target.mtime_sec == source.mtime_sec
-        && (target.mtime_nsec == source.mtime_nsec || target.mtime_nsec == 0)
 }
 
 async fn query_runner_home(

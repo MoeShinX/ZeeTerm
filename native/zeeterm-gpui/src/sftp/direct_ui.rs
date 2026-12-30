@@ -1638,6 +1638,9 @@ impl SftpDemo {
                     row.done_bytes = frame
                         .transferred_bytes
                         .min(row.total_bytes.max(frame.transferred_bytes));
+                    if let Some(files) = frame.xfr_done {
+                        row.done_files = row.done_files.max(files);
+                    }
                     row.speed_bps = frame.speed_bps.unwrap_or(0);
                     row.eta_secs = frame.eta_secs;
                 }
