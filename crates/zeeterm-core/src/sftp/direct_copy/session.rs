@@ -1698,6 +1698,30 @@ impl DirectCopySession {
         if self.cancel_requested {
             return self.cancel(source_host, target_host).await;
         }
+        // J3：所有入口（首次、答完同名询问、重试、重连）都经过这里。旧进程没确认停掉之前，
+        // 绝不开新的 rsync，也不放锁；停掉了先把上一轮的结果补记下来。
+        if self.remote_started || self.process_stop_unconfirmed {
+            if !self.stop_both_hosts(source_host, target_host).await {
+                if source_host.is_closed() || target_host.is_closed() {
+                    self.state = DirectJobState::StatusUnknown;
+                } else {
+                    let bad_host = if self.last_unconfirmed_is_source {
+                        &source_spec.label
+                    } else {
+                        &target_spec.label
+                    };
+                    self.state = DirectJobState::NeedsAttention(
+                        Reason::new(
+                            rk::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                            format!("仍无法确认 {bad_host} 上的旧传输进程是否已退出"),
+                        )
+                        .with("host", bad_host),
+                    );
+                }
+                return self.state.clone();
+            }
+            self.harvest_attempt_into_ledger(target_host).await;
+        }
 
         // 先校验所有 Rename 目标名字合法，再统一占锁
         for decision in self.top_decisions.values() {
@@ -2746,16 +2770,8 @@ impl DirectCopySession {
                 if latest_map.get(dst_rel).copied()
                     != Some((EntryKindTag::File, Some(*expected_dst)))
                 {
-                    self.state = DirectJobState::NeedsAttention(
-                        Reason::new(
-                            rk::DIRECT_RECONNECT_TARGET_CHANGED,
-                            format!("覆盖前发现目标文件 {dst_rel} 已被外部修改，已停止覆盖"),
-                        )
-                        .with("detail", dst_rel.clone()),
-                    );
-                    let _ = self.stop_both_hosts(source_host, target_host).await;
-                    self.release_locks_after_confirmed_stop();
-                    return self.state.clone();
+                    let err = overwrite_target_changed(dst_rel);
+                    return self.handle_step_error(err, source_host, target_host).await;
                 }
             }
 
@@ -3058,16 +3074,8 @@ impl DirectCopySession {
                             )
                             .await;
                         }
-                        self.state = DirectJobState::NeedsAttention(
-                            Reason::new(
-                                rk::DIRECT_RECONNECT_TARGET_CHANGED,
-                                format!("覆盖前发现目标文件 {dst_rel} 已被外部修改，已停止覆盖"),
-                            )
-                            .with("detail", dst_rel.clone()),
-                        );
-                        let _ = self.stop_both_hosts(source_host, target_host).await;
-                        self.release_locks_after_confirmed_stop();
-                        return self.state.clone();
+                        let err = overwrite_target_changed(dst_rel);
+                        return self.handle_step_error(err, source_host, target_host).await;
                     }
                 }
                 for (dst_rel, _) in &recheck_files {
@@ -4042,6 +4050,18 @@ impl DirectCopySession {
             }
         }
     }
+}
+
+/// 覆盖前一刻发现目标已不是用户看到的那一份。走统一的失败处理：停进程确认不了时，
+/// 落到「进程状态未确认」，而不是直接放锁。
+fn overwrite_target_changed(dst_rel: &str) -> SessionStepError {
+    SessionStepError::Failed(
+        Reason::new(
+            rk::DIRECT_RECONNECT_TARGET_CHANGED,
+            format!("覆盖前发现目标文件 {dst_rel} 已被外部修改，已停止覆盖"),
+        )
+        .with("detail", dst_rel),
+    )
 }
 
 async fn query_runner_home(
