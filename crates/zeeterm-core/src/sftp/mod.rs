@@ -12,6 +12,7 @@
 //! 说法，不笼统地报"失败"。
 
 pub mod archive;
+pub mod direct_copy;
 pub mod edit;
 pub mod error;
 pub mod fs;

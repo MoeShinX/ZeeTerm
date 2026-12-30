@@ -41,6 +41,10 @@ const KEEPALIVE_MAX: usize = 3;
 static KEEPALIVE_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(KEEPALIVE_INTERVAL.as_secs());
 
+/// 进程内单调递增的连接代号：每次新建 [`Connection`] 加一，重连后的新连接一定拿到新代号。
+static NEXT_CONNECTION_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// 设置 keepalive 间隔（0 = 关闭），对新建立的连接生效。
 pub fn set_keepalive_interval(seconds: u64) {
     KEEPALIVE_SECS.store(seconds, std::sync::atomic::Ordering::SeqCst);
@@ -219,6 +223,8 @@ pub struct Connection {
     /// 这条连接上一共开过多少个通道（shell / exec / sftp / 转发）。
     /// 诊断和测试用：SFTP 要证明自己是开在**已有连接**上，不是偷偷又连了一条。
     channels_opened: AtomicUsize,
+    /// 进程内唯一的连接实例代号（重连后变化，供直传路由缓存等按连接生命周期失效）。
+    epoch: u64,
     /// 这条连接**实际连到的**服务器：用户名@主机:端口（见 [`server_identity`]）。
     /// 主机、用户名是空的（不应该发生）时是 `None`。
     identity: Option<String>,
@@ -441,6 +447,7 @@ impl Connection {
             auth_outcome,
             jumps: Vec::new(),
             channels_opened: AtomicUsize::new(0),
+            epoch: NEXT_CONNECTION_EPOCH.fetch_add(1, Ordering::Relaxed),
             identity,
             server_version: version_slot.get().cloned(),
             latency: LatencyMonitor::new(ProbeKind::Ssh),
@@ -811,6 +818,11 @@ impl Connection {
         self.channels_opened.load(Ordering::Relaxed)
     }
 
+    /// 这条连接在当前进程内的唯一实例代号（断线重连换新连接后会变化）。
+    pub fn connection_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// 在这条连接上开 `sftp` 子系统通道，返回双向字节流（不重新认证）。
     ///
     /// - 服务器没开 SFTP：子系统请求被拒 → [`ZeetermError::SftpUnavailable`]；
@@ -939,6 +951,34 @@ impl Connection {
             wait,
             max_stream_bytes,
             None,
+        )
+        .await
+    }
+
+    /// 同 [`Connection::exec_script_capture`]，但等待期间可由 `cancel` 取消（关闭执行通道）。
+    pub async fn exec_script_capture_cancellable(
+        &self,
+        script: &str,
+        wait: Duration,
+        max_stream_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ExecCapture, ZeetermError> {
+        let channel = self.open_session_channel().await?;
+        if cancel.load(Ordering::SeqCst) {
+            let _ = channel.close().await;
+            return Err(ZeetermError::Shell(Reason::new(
+                rk::EXEC_CANCELLED,
+                "已取消，命令没有发出",
+            )));
+        }
+        let stopped = || cancel.load(Ordering::SeqCst);
+        run_exec(
+            channel,
+            SCRIPT_EXEC_COMMAND,
+            Some(&script_stdin(script)),
+            wait,
+            max_stream_bytes,
+            Some(&stopped),
         )
         .await
     }

@@ -1055,6 +1055,51 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "tool authorization for the previous session was revoked; please send again"
         }
         "agent.binary_not_found" => "could not find {agent}",
+        "direct.not_linux" => {
+            "{host} is not running Linux (found {os}); direct server-to-server transfer is not supported"
+        }
+        "direct.no_ssh" => "The ssh client is not installed on {host}",
+        "direct.no_rsync" => "rsync is not installed on {host}",
+        "direct.rsync_too_old" => {
+            "rsync on {host} is too old (found {version}, requires 3.1 or newer)"
+        }
+        "direct.no_boot_id" => {
+            "Cannot read the boot ID (/proc/sys/kernel/random/boot_id) on {host} to verify server identity"
+        }
+        "direct.unsafe_endpoint" => {
+            "The address or user name for {host} contains unsafe characters ({detail}) and was refused"
+        }
+        "direct.proxy_command" => {
+            "The SSH configuration on {runner} uses ProxyCommand for {target}, which prevents enforcing host-key safety options across hops (use ProxyJump instead)"
+        }
+        "direct.ssh_config_error" => {
+            "Failed to inspect the SSH configuration (ssh -G) on {runner}: {detail}"
+        }
+        "direct.host_key_unconfirmed" => {
+            "{runner} has not confirmed the host key fingerprint of {target}; run `ssh {ssh_hint}` once manually in {runner}'s terminal to confirm it first"
+        }
+        "direct.host_key_changed" => {
+            "The host key fingerprint recorded on {runner} for {target} has changed (or is revoked); connection refused"
+        }
+        "direct.auth_failed" => {
+            "{runner} cannot sign in to {target} without a password (configure passwordless SSH key login between the two servers first)"
+        }
+        "direct.dns_failed" => "{runner} cannot resolve host name {target}",
+        "direct.connection_refused" => {
+            "Connection from {runner} to {target} was refused (port closed or blocked by firewall)"
+        }
+        "direct.connect_timeout" => {
+            "Connection from {runner} to {target} timed out (network unreachable or blocked by firewall)"
+        }
+        "direct.network_unreachable" => "{runner} cannot reach {target}: {detail}",
+        "direct.identity_mismatch" => {
+            "{target} reached from {runner} is not the same machine as the target server (verification token or boot_id mismatch)"
+        }
+        "direct.probe_timeout" => {
+            "Direct transfer check reached the 30-second time limit and stopped"
+        }
+        "direct.not_checked" => "Not checked (30-second check time limit reached)",
+        "direct.exec_failed" => "Failed to run check command on {host}: {detail}",
         _ => return None,
     })
 }
@@ -1301,6 +1346,98 @@ mod opencode_v2_tests {
             assert!(
                 !text.contains('{') && !text.contains('}'),
                 "{key} 英文里残留占位符：{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_copy_p1_reason_keys_have_complete_english_translations() {
+        let cases: &[(&str, &[(&'static str, &str)])] = &[
+            (
+                reason_keys::DIRECT_NOT_LINUX,
+                &[("host", "srv-a"), ("os", "FreeBSD")],
+            ),
+            (reason_keys::DIRECT_NO_SSH, &[("host", "srv-a")]),
+            (reason_keys::DIRECT_NO_RSYNC, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_RSYNC_TOO_OLD,
+                &[("host", "srv-a"), ("version", "3.0.9")],
+            ),
+            (reason_keys::DIRECT_NO_BOOT_ID, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_UNSAFE_ENDPOINT,
+                &[("host", "srv-b"), ("detail", "leading '-'")],
+            ),
+            (
+                reason_keys::DIRECT_PROXY_COMMAND,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_SSH_CONFIG_ERROR,
+                &[("runner", "srv-a"), ("detail", "bad config option")],
+            ),
+            (
+                reason_keys::DIRECT_HOST_KEY_UNCONFIRMED,
+                &[
+                    ("runner", "srv-a"),
+                    ("target", "198.51.100.2:22"),
+                    ("ssh_hint", "ops@198.51.100.2"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_HOST_KEY_CHANGED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_AUTH_FAILED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_DNS_FAILED,
+                &[("runner", "srv-a"), ("target", "bad.internal:22")],
+            ),
+            (
+                reason_keys::DIRECT_CONNECTION_REFUSED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_CONNECT_TIMEOUT,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_NETWORK_UNREACHABLE,
+                &[
+                    ("runner", "srv-a"),
+                    ("target", "198.51.100.2:22"),
+                    ("detail", "No route to host"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_IDENTITY_MISMATCH,
+                &[("runner", "srv-a"), ("target", "10.0.0.2:22")],
+            ),
+            (reason_keys::DIRECT_PROBE_TIMEOUT, &[]),
+            (reason_keys::DIRECT_NOT_CHECKED, &[]),
+            (
+                reason_keys::DIRECT_EXEC_FAILED,
+                &[("host", "srv-a"), ("detail", "channel closed")],
+            ),
+        ];
+
+        for (key, raw_params) in cases {
+            let params: Vec<(&'static str, String)> = raw_params
+                .iter()
+                .map(|(k, v)| (*k, (*v).to_owned()))
+                .collect();
+            let text = sentence(key, &params).unwrap_or_else(|| panic!("缺少英文模板：{key}"));
+            assert!(!text.is_empty(), "{key} 英文为空");
+            assert!(
+                !text.contains('{') && !text.contains('}'),
+                "{key} 英文里残留占位符：{text}"
+            );
+            assert!(
+                !text.chars().any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
+                "{key} 英文里包含中文：{text}"
             );
         }
     }

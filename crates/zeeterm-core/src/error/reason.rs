@@ -913,6 +913,25 @@ pub mod keys {
         AGENT_INVALID_MODEL_ID = "agent.invalid_model_id";
         AGENT_SCOPE_REVOKED = "agent.scope_revoked";
         AGENT_BINARY_NOT_FOUND = "agent.binary_not_found";
+        DIRECT_NOT_LINUX = "direct.not_linux";
+        DIRECT_NO_SSH = "direct.no_ssh";
+        DIRECT_NO_RSYNC = "direct.no_rsync";
+        DIRECT_RSYNC_TOO_OLD = "direct.rsync_too_old";
+        DIRECT_NO_BOOT_ID = "direct.no_boot_id";
+        DIRECT_UNSAFE_ENDPOINT = "direct.unsafe_endpoint";
+        DIRECT_PROXY_COMMAND = "direct.proxy_command";
+        DIRECT_SSH_CONFIG_ERROR = "direct.ssh_config_error";
+        DIRECT_HOST_KEY_UNCONFIRMED = "direct.host_key_unconfirmed";
+        DIRECT_HOST_KEY_CHANGED = "direct.host_key_changed";
+        DIRECT_AUTH_FAILED = "direct.auth_failed";
+        DIRECT_DNS_FAILED = "direct.dns_failed";
+        DIRECT_CONNECTION_REFUSED = "direct.connection_refused";
+        DIRECT_CONNECT_TIMEOUT = "direct.connect_timeout";
+        DIRECT_NETWORK_UNREACHABLE = "direct.network_unreachable";
+        DIRECT_IDENTITY_MISMATCH = "direct.identity_mismatch";
+        DIRECT_PROBE_TIMEOUT = "direct.probe_timeout";
+        DIRECT_NOT_CHECKED = "direct.not_checked";
+        DIRECT_EXEC_FAILED = "direct.exec_failed";
         // @generated-keys-end
     }
 }
