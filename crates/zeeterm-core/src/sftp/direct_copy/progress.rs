@@ -2,8 +2,8 @@
 
 use crate::error::{reason_keys as rk, Reason};
 
-/// 单行缓冲的最大字节数：容纳全八进制转义（`\#ooo`，每字节 4 字符）的最长 `PATH_MAX` 输出行，同时防止无换行异常占满内存。
-const MAX_LINE_BUFFER_BYTES: usize = 17 * 1024;
+/// 单行缓冲的最大字节数：容纳全八进制转义（`\#ooo`，每字节 5 字符）的最长 `PATH_MAX` 输出行，同时防止无换行异常占满内存。
+const MAX_LINE_BUFFER_BYTES: usize = 21 * 1024;
 
 /// 从 `rsync --info=progress2` 解析出的一帧进度。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,23 +105,18 @@ fn parse_single_frame(raw: &[u8]) -> Option<ProgressStreamEvent> {
 /// 还原 `LC_ALL=C rsync --out-format='%n'` 的 `\#ooo` 三位八进制转义（H2 / H3）。
 ///
 /// - 保留文件名首尾空格（不在外层 `trim`）；
-/// - 遇到残缺转义、越界八进制（> `0o377`）或无法还原为合法 UTF-8 的字节序列时返回 `None`（按「未记录」处理）。
+/// - rsync 只在 `\#` 后面跟三个数字时才转义反斜杠，所以其他 `\#` 都是文件名里本来就有的，原样保留；
+/// - 遇到越界八进制（> `0o377`）或无法还原为合法 UTF-8 的字节序列时返回 `None`（按「未记录」处理）。
 pub fn unescape_rsync_out_format(escaped: &str) -> Option<String> {
     let bytes = escaped.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
-            if i + 4 >= bytes.len() {
-                return None;
-            }
-            let d0 = bytes[i + 2];
-            let d1 = bytes[i + 3];
-            let d2 = bytes[i + 4];
-            if !(b'0'..=b'7').contains(&d0)
-                || !(b'0'..=b'7').contains(&d1)
-                || !(b'0'..=b'7').contains(&d2)
-            {
+        let digits = bytes
+            .get(i + 2..i + 5)
+            .filter(|d| bytes[i..].starts_with(b"\\#") && d.iter().all(u8::is_ascii_digit));
+        if let Some(&[d0, d1, d2]) = digits {
+            if [d0, d1, d2].iter().any(|d| *d > b'7') {
                 return None;
             }
             let val: u16 =
@@ -515,8 +510,11 @@ mod tests {
             unescape_rsync_out_format("\\#344\\#270\\#255\\#346\\#226\\#207/a.bin"),
             Some("中文/a.bin".to_owned())
         );
-        // 还原不了（越界、截断、非 UTF-8）必须返回 None（按没记录处理）
-        assert_eq!(unescape_rsync_out_format("bad\\#99"), None);
+        // `\#` 后面不是三个数字：rsync 不转义，就是文件名本身
+        for literal in ["C\\#notes.txt", "a\\#99", "tail\\#"] {
+            assert_eq!(unescape_rsync_out_format(literal), Some(literal.to_owned()));
+        }
+        // 还原不了（越界、非 UTF-8）必须返回 None（按没记录处理）
         assert_eq!(unescape_rsync_out_format("bad\\#777"), None);
         assert_eq!(unescape_rsync_out_format("bad\\#377"), None);
 
@@ -525,6 +523,18 @@ mod tests {
         assert_eq!(
             evs,
             vec![ProgressStreamEvent::TouchedPath(" dir/\n.txt ".to_owned())]
+        );
+
+        // 接近 PATH_MAX 的中文路径，每字节转义成 5 个字符，也要整行收下
+        let long = "中".repeat(1360);
+        let mut line = b"__ZT_OUT=".to_vec();
+        for b in long.bytes() {
+            line.extend_from_slice(format!("\\#{b:03o}").as_bytes());
+        }
+        line.push(b'\n');
+        assert_eq!(
+            parser.push_bytes(&line),
+            vec![ProgressStreamEvent::TouchedPath(long)]
         );
     }
 }

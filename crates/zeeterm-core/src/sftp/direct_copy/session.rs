@@ -1071,6 +1071,7 @@ impl DirectCopySession {
             .retain(|r, _| !rel_belongs_to_top(r, top));
     }
 
+    /// 尚未回答的顶层同名冲突列表。
     pub fn pending_top_conflicts(&self) -> &[DirectTopConflict] {
         &self.pending_top_conflicts
     }
@@ -1226,10 +1227,6 @@ impl DirectCopySession {
         self.process_stop_unconfirmed = false;
     }
 
-    /// 连接断开通知（P2「断线和重连」第 1 条 & H1）。
-    ///
-    /// 注意：只中断当前通道（`channel_cancel`），绝不设置 `cancel_requested`！
-    /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
     /// 还没开始跑（排到名额时没连上，或重试 / 答完询问后刚要跑）就断线：不管原来停在哪个
     /// 状态都挂到「状态未知」，重连后按原任务恢复。`cancelled` 是用户这一次有没有点取消。
     pub fn park_for_reconnect(&mut self, cancelled: bool) {
@@ -1241,6 +1238,10 @@ impl DirectCopySession {
         self.state = DirectJobState::StatusUnknown;
     }
 
+    /// 连接断开通知（P2「断线和重连」第 1 条 & H1）。
+    ///
+    /// 注意：只中断当前通道（`channel_cancel`），绝不设置 `cancel_requested`！
+    /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
     pub fn mark_disconnected(&mut self) {
         self.channel_cancel.store(true, Ordering::SeqCst);
         if matches!(
