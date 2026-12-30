@@ -619,8 +619,10 @@ impl PlannedJobRoutes {
                                         dst_to_src_rel
                                             .insert(dst_rel.clone(), entry.rel_path.clone());
                                         dst_to_src_top.insert(dst_rel.clone(), src_name.clone());
-                                        dst_file_policy
-                                            .insert(dst_rel.clone(), ExistingFilePolicy::Overwrite);
+                                        dst_file_policy.insert(
+                                            dst_rel.clone(),
+                                            ExistingFilePolicy::NeedsPrompt,
+                                        );
                                         source_stamps_by_dst.insert(dst_rel.clone(), st);
                                         let delivery = if *is_dir {
                                             let sub_rel = entry
@@ -705,6 +707,47 @@ pub(crate) fn ensure_pass_targets_authorized(
     Ok(())
 }
 
+fn renamed_to(decision: &DirectTopConflictDecision) -> Option<&str> {
+    match decision {
+        DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(n))
+        | DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename(n)) => Some(n.trim()),
+        _ => None,
+    }
+}
+
+fn writes_into_existing(decision: &DirectTopConflictDecision) -> bool {
+    matches!(
+        decision,
+        DirectTopConflictDecision::File(DirectFileConflictChoice::Overwrite)
+            | DirectTopConflictDecision::Dir(
+                DirectDirConflictChoice::MergeOverwrite
+                    | DirectDirConflictChoice::MergeSkipExisting
+            )
+    )
+}
+
+/// 和别的条目撞名的改名条目：`(源条目名, 目标名)`。原名条目（或第一个）保留这个名字。
+fn duplicated_rename_targets(units: &[TopWorkUnit]) -> Vec<(String, String)> {
+    let mut claims: Vec<(&str, &str, bool)> = Vec::new(); // (目标名, 源名, 是否改名)
+    for unit in units {
+        match unit {
+            TopWorkUnit::Skipped { .. } => {}
+            TopWorkUnit::InPlace { top_name, .. } => claims.push((top_name, top_name, false)),
+            TopWorkUnit::Renamed {
+                src_name, dst_name, ..
+            } => claims.push((dst_name, src_name, true)),
+        }
+    }
+    // 原名条目排在前面，剩下的顺序不变：每个名字的第一个就是保留者。
+    claims.sort_by_key(|&(_, _, renamed)| renamed);
+    let mut held: HashSet<&str> = HashSet::new();
+    claims
+        .into_iter()
+        .filter(|&(dst, _, renamed)| !held.insert(dst) && renamed)
+        .map(|(dst, src, _)| (src.to_owned(), dst.to_owned()))
+        .collect()
+}
+
 fn insert_prompt_snapshot_for_top(
     out: &mut HashMap<String, HashMap<String, PreTargetRecord>>,
     src_top: &str,
@@ -784,6 +827,8 @@ pub struct DirectCopySession {
     initial_snapshot_recorded: bool,
     /// H4：弹出同名/变化面板时为每个顶层条目拍下的目标快照，供用户重新选择后刷新该条目快照并在覆盖前核对。
     prompted_target_snapshots: HashMap<String, HashMap<String, PreTargetRecord>>,
+    /// K2：首次回答「覆盖 / 合并覆盖」的条目，弹窗当时看到的目标；记录初始快照时以它为准。
+    bound_prompt_snapshots: HashMap<String, HashMap<String, PreTargetRecord>>,
     verify_unchanged_before_overwrite: HashMap<String, FileStamp>,
     ledger: CompletionLedger,
 
@@ -851,6 +896,7 @@ impl DirectCopySession {
             initial_targets: HashMap::new(),
             initial_snapshot_recorded: false,
             prompted_target_snapshots: HashMap::new(),
+            bound_prompt_snapshots: HashMap::new(),
             verify_unchanged_before_overwrite: HashMap::new(),
             ledger: CompletionLedger::new(),
             attempt_source_label: String::new(),
@@ -898,40 +944,52 @@ impl DirectCopySession {
         decision: DirectTopConflictDecision,
     ) {
         let key = top_name.into().trim_matches('/').to_owned();
-        let prev_renamed_dst = match self.top_decisions.get(&key) {
-            Some(DirectTopConflictDecision::File(DirectFileConflictChoice::Rename(n)))
-            | Some(DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename(n))) => {
-                Some(n.trim().to_owned())
-            }
-            _ => None,
-        };
+        let prev_renamed_dst = self
+            .top_decisions
+            .get(&key)
+            .and_then(renamed_to)
+            .map(str::to_owned);
+        // 改名之后弹出的面板显示的是新名字，用户并没有看过原名位置，覆盖 / 合并不能套到原名上。
+        // 界面不给这几个选项，这里兜底：保留原来的改名决定，下一次运行重新问。
+        if prev_renamed_dst.as_deref().is_some_and(|od| od != key)
+            && writes_into_existing(&decision)
+        {
+            return;
+        }
         self.pending_top_conflicts.retain(|c| c.top_name != key);
+
+        let old_dst = prev_renamed_dst.clone().unwrap_or_else(|| key.clone());
+        let new_dst = renamed_to(&decision).map_or_else(|| key.clone(), str::to_owned);
+        // 别的条目正在用的名字下面的记录不归这个决定管。
+        let prev_own_dst = prev_renamed_dst.filter(|od| !self.name_claimed_by_other(od, &key));
+        let overwrite = matches!(
+            decision,
+            DirectTopConflictDecision::File(DirectFileConflictChoice::Overwrite)
+                | DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite)
+        );
+        let under_this = |r: &str| {
+            rel_belongs_to_top(r, &key)
+                || prev_own_dst
+                    .as_deref()
+                    .is_some_and(|od| rel_belongs_to_top(r, od))
+        };
+        let shown = self.prompted_target_snapshots.remove(&key);
 
         // H4.1 & H4.3：已启动过的任务在「需要处理」中对某个顶层条目重新选择后：
         // 1. 该条目下的目标快照更新为用户刚看到的那一份；
-        // 2. 原来目标未被改动的完成记录保留，目标已被外部改动的旧记录与碰过标记清掉以执行新选择；
+        // 2. 原来目标未被改动的完成记录保留，和用户看到的不一致的记录清掉以执行新选择；
         // 3. 若选了「覆盖 / 合并覆盖」，记住用户看到的那份目标快照，覆盖前再次核对未被二次改动。
         if self.initial_snapshot_recorded {
-            if let Some(snap_for_top) = self.prompted_target_snapshots.remove(&key) {
-                self.initial_targets.retain(|r, _| {
-                    !rel_belongs_to_top(r, &key)
-                        && !prev_renamed_dst
-                            .as_deref()
-                            .is_some_and(|od| rel_belongs_to_top(r, od))
-                });
-                for (r, pre) in &snap_for_top {
+            if let Some(snap_for_top) = &shown {
+                self.initial_targets.retain(|r, _| !under_this(r));
+                for (r, pre) in snap_for_top {
                     self.initial_targets.insert(r.clone(), *pre);
                 }
 
                 let stale_ledger_keys: Vec<String> = self
                     .ledger
                     .keys()
-                    .filter(|r| {
-                        rel_belongs_to_top(r, &key)
-                            || prev_renamed_dst
-                                .as_deref()
-                                .is_some_and(|od| rel_belongs_to_top(r, od))
-                    })
+                    .filter(|r| under_this(r))
                     .filter(|r| {
                         let rec_target = self.ledger.get(r).map(|rec| rec.target);
                         let cur_target = snap_for_top
@@ -945,41 +1003,74 @@ impl DirectCopySession {
                 for r in stale_ledger_keys {
                     self.ledger.remove(&r);
                 }
-
                 // 「自己写的版本」只保留和用户刚看到的那一份一致的。
                 self.ledger.retain_own_versions(|r, stamp| {
-                    !(rel_belongs_to_top(r, &key)
-                        || prev_renamed_dst
-                            .as_deref()
-                            .is_some_and(|od| rel_belongs_to_top(r, od)))
-                        || snap_for_top.get(r).and_then(|p| p.file_stamp) == Some(stamp)
+                    !under_this(r) || snap_for_top.get(r).and_then(|p| p.file_stamp) == Some(stamp)
                 });
-
-                self.verify_unchanged_before_overwrite.retain(|r, _| {
-                    !rel_belongs_to_top(r, &key)
-                        && !prev_renamed_dst
-                            .as_deref()
-                            .is_some_and(|od| rel_belongs_to_top(r, od))
-                });
-                if matches!(
-                    decision,
-                    DirectTopConflictDecision::File(DirectFileConflictChoice::Overwrite)
-                        | DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite)
-                ) {
-                    for (r, pre) in &snap_for_top {
-                        if pre.kind == EntryKindTag::File && self.ledger.get(r).is_none() {
-                            if let Some(st) = pre.file_stamp {
-                                self.verify_unchanged_before_overwrite.insert(r.clone(), st);
-                            }
-                        }
+                self.verify_unchanged_before_overwrite
+                    .retain(|r, _| !under_this(r));
+            }
+        }
+        if let Some(snap_for_top) = shown.as_ref().filter(|_| overwrite) {
+            for (r, pre) in snap_for_top {
+                if pre.kind == EntryKindTag::File && self.ledger.get(r).is_none() {
+                    if let Some(st) = pre.file_stamp {
+                        self.verify_unchanged_before_overwrite.insert(r.clone(), st);
                     }
+                }
+            }
+        }
+        // K2：第一次回答时还没有初始快照。选覆盖的绑定弹窗里看到的那一份；其他选择按当时现状走。
+        match shown {
+            Some(snap) if overwrite && !self.initial_snapshot_recorded => {
+                self.bound_prompt_snapshots.insert(key.clone(), snap);
+            }
+            _ => {
+                self.bound_prompt_snapshots.remove(&key);
+            }
+        }
+
+        // 目标名换了：旧名字和新名字下面以前的记录都不是这个决定写出来的。
+        if old_dst != new_dst {
+            for name in [&old_dst, &new_dst] {
+                if !self.name_claimed_by_other(name, &key) {
+                    self.forget_records_under(name);
                 }
             }
         }
         self.top_decisions.insert(key, decision);
     }
 
-    /// 尚未回答的顶层同名冲突列表。
+    /// 除 `key` 之外还有没有别的顶层条目要写到目标端的 `name`。
+    fn name_claimed_by_other(&self, name: &str, key: &str) -> bool {
+        self.input
+            .top_entries
+            .iter()
+            .map(|t| t.trim_matches('/'))
+            .filter(|t| *t != key)
+            .any(|t| match self.top_decisions.get(t) {
+                Some(DirectTopConflictDecision::File(DirectFileConflictChoice::Skip))
+                | Some(DirectTopConflictDecision::Dir(DirectDirConflictChoice::SkipDir)) => false,
+                decision => decision.and_then(renamed_to).unwrap_or(t) == name,
+            })
+    }
+
+    fn forget_records_under(&mut self, top: &str) {
+        let stale: Vec<String> = self
+            .ledger
+            .keys()
+            .filter(|r| rel_belongs_to_top(r, top))
+            .cloned()
+            .collect();
+        for r in stale {
+            self.ledger.remove(&r);
+        }
+        self.ledger
+            .retain_own_versions(|r, _| !rel_belongs_to_top(r, top));
+        self.verify_unchanged_before_overwrite
+            .retain(|r, _| !rel_belongs_to_top(r, top));
+    }
+
     pub fn pending_top_conflicts(&self) -> &[DirectTopConflict] {
         &self.pending_top_conflicts
     }
@@ -1990,6 +2081,30 @@ impl DirectCopySession {
             // 同理，若这个单文件在上一轮已由本任务自己写进完成记录，重试时直接走完成记录对账！
             let completed_by_us = self.ledger.get(clean).is_some();
 
+            // J4：改名的决定不看原名位置现在是什么（没有、文件还是目录），先定下来。
+            let renamed = match src_kind {
+                EntryKindTag::File | EntryKindTag::Dir => {
+                    self.top_decisions.get(clean).and_then(renamed_to)
+                }
+                EntryKindTag::Symlink | EntryKindTag::Special => None,
+            };
+            if let Some(new_name) = renamed {
+                let valid_new = match validate_renamed_top_name(new_name) {
+                    Ok(v) => v,
+                    Err(bad) => {
+                        self.release_locks_after_confirmed_stop();
+                        self.state = DirectJobState::NeedsAttention(bad);
+                        return self.state.clone();
+                    }
+                };
+                work_units.push(TopWorkUnit::Renamed {
+                    src_name: clean.to_owned(),
+                    dst_name: valid_new,
+                    is_dir: src_kind == EntryKindTag::Dir,
+                });
+                continue;
+            }
+
             match (src_kind, dst_top) {
                 (EntryKindTag::Symlink, _) | (EntryKindTag::Special, _) => {
                     work_units.push(TopWorkUnit::Skipped { files: 0, bytes: 0 });
@@ -2083,23 +2198,6 @@ impl DirectCopySession {
                                 needs_exclusive_file_link: false,
                             });
                         }
-                        Some(DirectTopConflictDecision::File(
-                            DirectFileConflictChoice::Rename(new_name),
-                        )) => {
-                            let valid_new = match validate_renamed_top_name(&new_name) {
-                                Ok(v) => v,
-                                Err(bad) => {
-                                    self.release_locks_after_confirmed_stop();
-                                    self.state = DirectJobState::NeedsAttention(bad);
-                                    return self.state.clone();
-                                }
-                            };
-                            work_units.push(TopWorkUnit::Renamed {
-                                src_name: clean.to_owned(),
-                                dst_name: valid_new,
-                                is_dir: false,
-                            });
-                        }
                         _ => match self.input.existing_policy {
                             ExistingFilePolicy::Overwrite => {
                                 work_units.push(TopWorkUnit::InPlace {
@@ -2128,6 +2226,7 @@ impl DirectCopySession {
                                     is_dir: false,
                                     source_path: full_src,
                                     target_path: full_dst,
+                                    renamed_target: false,
                                     source_size: src_top_stamp.map(|s| s.size),
                                     target_size: dst_stamp.map(|s| s.size),
                                     source_mtime: src_top_stamp
@@ -2177,23 +2276,6 @@ impl DirectCopySession {
                                 needs_exclusive_file_link: false,
                             });
                         }
-                        Some(DirectTopConflictDecision::Dir(DirectDirConflictChoice::Rename(
-                            new_name,
-                        ))) => {
-                            let valid_new = match validate_renamed_top_name(&new_name) {
-                                Ok(v) => v,
-                                Err(bad) => {
-                                    self.release_locks_after_confirmed_stop();
-                                    self.state = DirectJobState::NeedsAttention(bad);
-                                    return self.state.clone();
-                                }
-                            };
-                            work_units.push(TopWorkUnit::Renamed {
-                                src_name: clean.to_owned(),
-                                dst_name: valid_new,
-                                is_dir: true,
-                            });
-                        }
                         _ => match self.input.existing_policy {
                             ExistingFilePolicy::Overwrite => {
                                 work_units.push(TopWorkUnit::InPlace {
@@ -2225,6 +2307,7 @@ impl DirectCopySession {
                                     is_dir: true,
                                     source_path: full_src,
                                     target_path: full_dst,
+                                    renamed_target: false,
                                     source_size: None,
                                     target_size: None,
                                     source_mtime: None,
@@ -2258,6 +2341,70 @@ impl DirectCopySession {
                 Reason::new(
                     rk::DIRECT_RECONNECT_TARGET_CHANGED,
                     format!("目标端已存在同名项（{detail}），请先选择处理方式"),
+                )
+                .with("detail", detail),
+            );
+            return self.state.clone();
+        }
+
+        // K4：写任何东西之前确认没有两个条目落到同一个名字上。建目录时才拦是不够的：
+        // 第一个目录建好后就算「自己建的」，重试时会把第二个条目也放进去。
+        let duplicates = duplicated_rename_targets(&work_units);
+        if !duplicates.is_empty() {
+            let mut taken = existing_top_names.clone();
+            for unit in &work_units {
+                match unit {
+                    TopWorkUnit::InPlace { top_name, .. } => {
+                        taken.insert(top_name.clone());
+                    }
+                    TopWorkUnit::Renamed {
+                        src_name, dst_name, ..
+                    } => {
+                        taken.insert(src_name.clone());
+                        taken.insert(dst_name.clone());
+                    }
+                    TopWorkUnit::Skipped { .. } => {}
+                }
+            }
+            for (src_name, dst_name) in &duplicates {
+                let (src_kind, src_top_stamp, _) = seen_tops[src_name.as_str()];
+                let is_dir = src_kind == EntryKindTag::Dir;
+                insert_prompt_snapshot_for_top(
+                    &mut self.prompted_target_snapshots,
+                    src_name,
+                    dst_name,
+                    &dst_by_rel,
+                );
+                let dst_stamp = dst_by_rel.get(dst_name).and_then(|(_, s)| *s);
+                let suggestion = suggest_free_top_name(dst_name, &taken);
+                taken.insert(suggestion.clone());
+                self.pending_top_conflicts.push(DirectTopConflict {
+                    top_name: src_name.clone(),
+                    is_dir,
+                    source_path: remote_path::join(&self.input.source_root, src_name),
+                    target_path: remote_path::join(&self.input.target_root, dst_name),
+                    renamed_target: dst_name != src_name,
+                    source_size: (!is_dir).then_some(src_top_stamp.map(|s| s.size)).flatten(),
+                    target_size: (!is_dir).then_some(dst_stamp.map(|s| s.size)).flatten(),
+                    source_mtime: (!is_dir)
+                        .then(|| src_top_stamp.and_then(|s| u32::try_from(s.mtime_sec).ok()))
+                        .flatten(),
+                    target_mtime: (!is_dir)
+                        .then(|| dst_stamp.and_then(|s| u32::try_from(s.mtime_sec).ok()))
+                        .flatten(),
+                    suggested_new_name: suggestion,
+                    changed_files: Vec::new(),
+                    changed_total: 0,
+                });
+            }
+            let mut names: Vec<&str> = duplicates.iter().map(|(_, d)| d.as_str()).collect();
+            names.dedup();
+            let detail = names.join(", ");
+            self.release_locks_after_confirmed_stop();
+            self.state = DirectJobState::NeedsAttention(
+                Reason::new(
+                    rk::DIRECT_RENAME_DUPLICATE,
+                    format!("有两个条目要用同一个名字（{detail}），请给改名的那个换一个名字"),
                 )
                 .with("detail", detail),
             );
@@ -2415,8 +2562,18 @@ impl DirectCopySession {
 
         if !self.initial_snapshot_recorded {
             for (rel, &(kind, file_stamp)) in &current_targets {
+                // 绑定过弹窗快照的条目不能用当前状态冲掉，弹窗后的改动要能看出来。
+                if self
+                    .bound_prompt_snapshots
+                    .contains_key(top_segment_of(rel))
+                {
+                    continue;
+                }
                 self.initial_targets
                     .insert(rel.clone(), PreTargetRecord { kind, file_stamp });
+            }
+            for snap in std::mem::take(&mut self.bound_prompt_snapshots).into_values() {
+                self.initial_targets.extend(snap);
             }
             self.initial_snapshot_recorded = true;
         }
@@ -2507,6 +2664,7 @@ impl DirectCopySession {
                     is_dir,
                     source_path: full_src,
                     target_path: full_dst,
+                    renamed_target: dst_top_name != clean,
                     source_size: (!is_dir).then_some(src_top_stamp.map(|s| s.size)).flatten(),
                     target_size: (!is_dir).then_some(dst_stamp.map(|s| s.size)).flatten(),
                     source_mtime: (!is_dir)
@@ -3417,7 +3575,16 @@ impl DirectCopySession {
         seen_tops: &HashMap<String, (EntryKindTag, Option<FileStamp>, Option<u32>)>,
         scan_tops: &[String],
     ) {
-        self.top_decisions.remove(src_top);
+        // 覆盖之类的决定作废、重新问；改名的决定要留着，否则重试会落回原名。
+        let renamed = self
+            .top_decisions
+            .get(src_top)
+            .and_then(renamed_to)
+            .map(str::to_owned);
+        if renamed.is_none() {
+            self.top_decisions.remove(src_top);
+        }
+        let dst_name = renamed.as_deref().unwrap_or(src_top);
         if target_host.is_closed() {
             return;
         }
@@ -3443,10 +3610,10 @@ impl DirectCopySession {
         for e in &latest_entries {
             latest_by_rel.insert(e.rel_path.clone(), (e.kind, e.stamp));
         }
-        let Some(&(dst_kind, dst_stamp)) = latest_by_rel.get(src_top) else {
+        let Some(&(dst_kind, dst_stamp)) = latest_by_rel.get(dst_name) else {
             return;
         };
-        if dst_kind != src_kind {
+        if dst_kind != src_kind && dst_name == src_top {
             return;
         }
         let existing_top_names: HashSet<String> = latest_by_rel
@@ -3456,18 +3623,19 @@ impl DirectCopySession {
         insert_prompt_snapshot_for_top(
             &mut self.prompted_target_snapshots,
             src_top,
-            src_top,
+            dst_name,
             &latest_by_rel,
         );
         let is_dir = src_kind == EntryKindTag::Dir;
         let full_src = remote_path::join(&self.input.source_root, src_top);
-        let full_dst = remote_path::join(&self.input.target_root, src_top);
+        let full_dst = remote_path::join(&self.input.target_root, dst_name);
         self.pending_top_conflicts.retain(|c| c.top_name != src_top);
         self.pending_top_conflicts.push(DirectTopConflict {
             top_name: src_top.to_owned(),
             is_dir,
             source_path: full_src,
             target_path: full_dst,
+            renamed_target: dst_name != src_top,
             source_size: (!is_dir).then_some(src_top_stamp.map(|s| s.size)).flatten(),
             target_size: (!is_dir).then_some(dst_stamp.map(|s| s.size)).flatten(),
             source_mtime: (!is_dir)
@@ -3476,7 +3644,7 @@ impl DirectCopySession {
             target_mtime: (!is_dir)
                 .then(|| dst_stamp.and_then(|s| u32::try_from(s.mtime_sec).ok()))
                 .flatten(),
-            suggested_new_name: suggest_free_top_name(src_top, &existing_top_names),
+            suggested_new_name: suggest_free_top_name(dst_name, &existing_top_names),
             changed_files: Vec::new(),
             changed_total: 0,
         });

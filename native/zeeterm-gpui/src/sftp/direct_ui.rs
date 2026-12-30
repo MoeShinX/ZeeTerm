@@ -2526,6 +2526,16 @@ impl SftpDemo {
         } else {
             typed
         };
+        if front.renamed_target
+            && matches!(
+                choice,
+                DirectUiConflictAction::FileOverwrite
+                    | DirectUiConflictAction::DirMergeOverwrite
+                    | DirectUiConflictAction::DirMergeSkipExisting
+            )
+        {
+            return;
+        }
 
         let decision = match (front.is_dir, choice) {
             (false, DirectUiConflictAction::FileOverwrite) => {

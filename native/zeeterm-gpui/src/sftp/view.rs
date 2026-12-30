@@ -2094,46 +2094,45 @@ impl SftpDemo {
                     .w(px(180.0))
                     .child(Input::new(&self.direct_conflict_name_input)),
             );
+        // 面板指的是改名后的位置时，只给跳过和改名：覆盖 / 合并作用在原名上，用户没看过那里。
         if conflict.is_dir {
-            choice_row = choice_row
-                .child(action_btn(
-                    "sftp-direct-conflict-skip-dir",
-                    t(DirectUiMsg::ChoiceSkipWholeDir),
-                    DirectUiConflictAction::DirSkipWhole,
-                ))
-                .child(action_btn(
-                    "sftp-direct-conflict-merge-skip",
-                    t(DirectUiMsg::ChoiceMergeSkipExisting),
-                    DirectUiConflictAction::DirMergeSkipExisting,
-                ))
-                .child(action_btn(
-                    "sftp-direct-conflict-merge-overwrite",
-                    t(DirectUiMsg::ChoiceMergeOverwrite),
-                    DirectUiConflictAction::DirMergeOverwrite,
-                ))
-                .child(action_btn(
-                    "sftp-direct-conflict-rename",
-                    t(DirectUiMsg::ChoiceRename),
-                    DirectUiConflictAction::Rename,
-                ));
+            choice_row = choice_row.child(action_btn(
+                "sftp-direct-conflict-skip-dir",
+                t(DirectUiMsg::ChoiceSkipWholeDir),
+                DirectUiConflictAction::DirSkipWhole,
+            ));
+            if !conflict.renamed_target {
+                choice_row = choice_row
+                    .child(action_btn(
+                        "sftp-direct-conflict-merge-skip",
+                        t(DirectUiMsg::ChoiceMergeSkipExisting),
+                        DirectUiConflictAction::DirMergeSkipExisting,
+                    ))
+                    .child(action_btn(
+                        "sftp-direct-conflict-merge-overwrite",
+                        t(DirectUiMsg::ChoiceMergeOverwrite),
+                        DirectUiConflictAction::DirMergeOverwrite,
+                    ));
+            }
         } else {
-            choice_row = choice_row
-                .child(action_btn(
+            if !conflict.renamed_target {
+                choice_row = choice_row.child(action_btn(
                     "sftp-direct-conflict-overwrite",
                     t(DirectUiMsg::ChoiceOverwriteFile),
                     DirectUiConflictAction::FileOverwrite,
-                ))
-                .child(action_btn(
-                    "sftp-direct-conflict-skip",
-                    t(DirectUiMsg::ChoiceSkipFile),
-                    DirectUiConflictAction::FileSkip,
-                ))
-                .child(action_btn(
-                    "sftp-direct-conflict-rename",
-                    t(DirectUiMsg::ChoiceRename),
-                    DirectUiConflictAction::Rename,
                 ));
+            }
+            choice_row = choice_row.child(action_btn(
+                "sftp-direct-conflict-skip",
+                t(DirectUiMsg::ChoiceSkipFile),
+                DirectUiConflictAction::FileSkip,
+            ));
         }
+        choice_row = choice_row.child(action_btn(
+            "sftp-direct-conflict-rename",
+            t(DirectUiMsg::ChoiceRename),
+            DirectUiConflictAction::Rename,
+        ));
         choice_row = choice_row.child(
             Button::new("sftp-direct-conflict-cancel")
                 .label(t(SftpViewMsg::Cancel))

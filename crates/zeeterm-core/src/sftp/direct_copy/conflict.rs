@@ -46,6 +46,9 @@ pub struct DirectTopConflict {
     pub is_dir: bool,
     pub source_path: String,
     pub target_path: String,
+    /// `target_path` 是改名后的位置，不是源条目的原名：这时不能选覆盖 / 合并，
+    /// 因为那两项作用在原名上，而用户看到的不是原名位置。
+    pub renamed_target: bool,
     pub source_size: Option<u64>,
     pub target_size: Option<u64>,
     pub source_mtime: Option<u32>,
