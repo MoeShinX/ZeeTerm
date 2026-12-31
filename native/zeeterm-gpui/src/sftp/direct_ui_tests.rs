@@ -13,6 +13,7 @@ use ::gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use zeeterm_core::error::{Reason, reason_keys as rk};
 use zeeterm_core::sftp::direct_copy::{
     DirectDirection, DirectEndpointSpec, DirectHost, DirectJobState, EntryKindTag,
+    decode_land_script,
 };
 use zeeterm_core::sftp::path as remote_path;
 use zeeterm_core::sftp::transfer::lock::TargetLocks;
@@ -796,7 +797,12 @@ impl DirectHost for UiFakeDirectHost {
                 return Ok(ok_exec("READY=1\n"));
             }
             if script.starts_with("# zt-op: prepare-stage-dir\n") {
-                let st = unquote_var(script, "mkdir -p -- ").unwrap();
+                let st = remote_path::normalize(&unquote_var(script, "d=").unwrap());
+                let inside = format!("{st}/");
+                self.fs
+                    .lock()
+                    .unwrap()
+                    .retain(|k, _| !k.starts_with(&inside));
                 self.put_dir(&st);
                 return Ok(ok_exec(""));
             }
@@ -828,37 +834,45 @@ impl DirectHost for UiFakeDirectHost {
             if script.starts_with("# zt-op: chmod-top-dirs-batch\n") {
                 return Ok(ok_exec("CHMOD_OK=1\n"));
             }
-            if script.starts_with("# zt-op: exclusive-link-batch\n") {
+            if script.starts_with("# zt-op: sub-mkdir-batch\n") {
+                let mut out = String::from("UMASK=0022\n");
+                for line in script.lines().filter(|l| l.starts_with("sub_dir '")) {
+                    let q = unquote_all(line);
+                    self.put_dir(&q[2]);
+                    out.push_str(&format!("ITEM={}|CREATED|\n", q[0]));
+                }
+                return Ok(ok_exec(out));
+            }
+            if script.starts_with("# zt-op: land-staged-batch\n") {
                 let mut out = String::new();
-                for line in script.lines() {
-                    let Some(rest) = line.strip_prefix("link_one ") else {
+                for item in decode_land_script(script) {
+                    let st = remote_path::normalize(&item.staged_path);
+                    let dst = remote_path::normalize(&item.final_path);
+                    let mut fs = self.fs.lock().unwrap();
+                    let current = fs.get(&dst).map(|n| (n.bytes.len() as u64, n.mtime));
+                    if current != item.expected.map(|e| (e.size, e.mtime_sec)) {
+                        out.push_str(&format!("ITEM={}|BLOCKED|\n", item.index));
+                        continue;
+                    }
+                    let Some(node) = fs.remove(&st) else {
+                        out.push_str(&format!("ITEM={}|GONE|\n", item.index));
                         continue;
                     };
-                    let idx_s = rest.split_whitespace().next().unwrap();
-                    let quoted = unquote_all(rest);
-                    let st = remote_path::normalize(&quoted[0]);
-                    let fn_p = remote_path::normalize(&quoted[1]);
-                    let mut fs = self.fs.lock().unwrap();
-                    let Some(node) = fs.remove(&st) else {
-                        out.push_str(&format!("ITEM={idx_s}|MISSING_STAGE|\n"));
-                        break;
-                    };
-                    if fs.contains_key(&fn_p) {
-                        out.push_str(&format!("ITEM={idx_s}|TAKEN|\n"));
-                        break;
-                    }
-                    let stamp = format!("{}|{}|{}", node.bytes.len(), node.mtime, node.mtime);
-                    let bytes = node.bytes.clone();
-                    fs.insert(fn_p.clone(), node);
+                    let (size, tick, bytes) = (node.bytes.len(), node.mtime, node.bytes.clone());
+                    fs.insert(dst.clone(), node);
                     drop(fs);
                     if let Some(root) = &self.mirror_local_root {
-                        let local_p = root.join(fn_p.trim_start_matches('/'));
+                        let local_p = root.join(dst.trim_start_matches('/'));
                         if let Some(p) = local_p.parent() {
                             let _ = std::fs::create_dir_all(p);
                         }
                         let _ = std::fs::write(local_p, bytes);
                     }
-                    out.push_str(&format!("ITEM={idx_s}|LINKED|{stamp}\n"));
+                    // 每次写入的时间都不同，拿它当 inode
+                    out.push_str(&format!(
+                        "ITEM={}|HERE|1|{tick}|{size}|{tick}|{tick}\n",
+                        item.index
+                    ));
                 }
                 return Ok(ok_exec(out));
             }
@@ -973,6 +987,30 @@ impl DirectHost for UiFakeDirectHost {
                 });
             }
 
+            if script.starts_with("# zt-op: stage-idents\n") {
+                let stage = format!("{}/", unquote_var(script, "d=").unwrap());
+                let mut out = String::new();
+                for (path, n) in self.fs.lock().unwrap().iter() {
+                    if let Some(rel) = path.strip_prefix(&stage)
+                        && n.kind == EntryKindTag::File
+                    {
+                        let (size, tick) = (n.bytes.len(), n.mtime);
+                        out.push_str(&format!("1\0{tick}\0{size}\0{tick}\0{rel}\0"));
+                    }
+                }
+                on_chunk(ExecStreamKind::Stdout, out.as_bytes());
+                return Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    stdout_total_bytes: out.len() as u64,
+                    stderr_total_bytes: 0,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: 1,
+                });
+            }
+
             let tag = unquote_var(script, "ZT_TASK=").unwrap();
             self.rsync_runs.fetch_add(1, Ordering::SeqCst);
             let peer = self
@@ -1060,7 +1098,6 @@ impl DirectHost for UiFakeDirectHost {
             let second_start = after_sep.find("' ").unwrap() + 2;
             let dst_spec = unquote_var(&after_sep[second_start..], "").unwrap();
             let dst_root = dst_spec.rsplit_once(':').unwrap().1.to_owned();
-            let ignore_existing = rsync_line.contains("--ignore-existing");
 
             for rel in &rels {
                 let sp = remote_path::join(&src_root, rel);
@@ -1075,14 +1112,7 @@ impl DirectHost for UiFakeDirectHost {
                     match n.kind {
                         EntryKindTag::Dir => peer.put_dir(&dp),
                         EntryKindTag::File => {
-                            if ignore_existing && peer.read_file(&dp).is_some() {
-                                continue;
-                            }
                             peer.put_file(&dp, &n.bytes);
-                            on_chunk(
-                                ExecStreamKind::Stdout,
-                                format!("__ZT_OUT={rel}\n").as_bytes(),
-                            );
                         }
                         _ => {}
                     }

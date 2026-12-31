@@ -1,6 +1,7 @@
 //! P3 远端辅助操作：流式万级文件扫描（不受 64 KiB 输出上限限制）、独占顶层建目录（`mkdir`）、
-//! 独占顶层文件无覆盖落盘（`ln` 硬链接落位）以及 `realpath` 自包含校验。
+//! 暂存文件的落位（新文件不覆盖，覆盖前核对目标）以及 `realpath` 自包含校验。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use crate::sftp::direct_copy::ledger::FileStamp;
 use crate::sftp::direct_copy::session::{RemoteTreeEntry, SessionStepError};
 use crate::sftp::direct_copy::{DirectHost, DIRECT_STREAM_TAIL_BYTES};
 use crate::sftp::server_copy::shell_quote;
-use crate::ssh::connection::ExecStreamKind;
+use crate::ssh::connection::{ExecCapture, ExecStreamKind};
 
 /// 默认的目录树流式扫描「无新输出」空闲超时时长（120 秒，持续有输出时不超时，H12.1）。
 pub(crate) const DEFAULT_SCAN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -245,28 +246,6 @@ pub(crate) fn parse_sec_nsec(raw: &str) -> Option<(i64, u32)> {
             Some((sec, 0))
         }
     }
-}
-
-/// 单文件独占落位入口（单测辅助，直接走 [`exclusive_link_staged_files_batch`] 真实批处理脚本）。
-#[cfg(test)]
-pub(crate) async fn exclusive_link_staged_file(
-    target_host: &dyn DirectHost,
-    target_label: &str,
-    staged_path: &str,
-    final_path: &str,
-    cancel: &AtomicBool,
-) -> Result<Option<FileStamp>, SessionStepError> {
-    let reqs = [ExclusiveLinkRequest {
-        src_name: "single".to_owned(),
-        staged_path: staged_path.to_owned(),
-        final_path: final_path.to_owned(),
-    }];
-    let (linked, err_opt) =
-        exclusive_link_staged_files_batch(target_host, target_label, &reqs, cancel).await;
-    if let Some((_, err)) = err_opt {
-        return Err(err);
-    }
-    Ok(linked.into_iter().next().and_then(|(_, st)| st))
 }
 
 /// H11：批量解析多个远端路径的真实位置（`readlink -f` / `realpath`）及 `boot_id`（每批最多 200 个，批间可取消）。
@@ -625,225 +604,669 @@ pub(crate) async fn chmod_top_dirs_batch(
     Ok(())
 }
 
-/// 批量顶层文件独占 `ln -T` 落位请求项。
-pub(crate) struct ExclusiveLinkRequest {
-    pub src_name: String,
-    pub staged_path: String,
-    pub final_path: String,
+/// 执行一段目标端批处理脚本，把断线、取消、超时统一换成步骤错误。
+#[allow(clippy::too_many_arguments)]
+async fn run_target_step(
+    host: &dyn DirectHost,
+    host_label: &str,
+    script: &str,
+    wait: Duration,
+    cancel: &AtomicBool,
+    step_zh: &str,
+    step_en: &'static str,
+) -> Result<ExecCapture, SessionStepError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if host.is_closed() {
+        return Err(SessionStepError::Disconnected);
+    }
+    let cap = host
+        .exec_script(script, wait, cancel)
+        .await
+        .map_err(|err| {
+            if host.is_closed() {
+                SessionStepError::Disconnected
+            } else {
+                step_failed(host_label, step_zh, &err.to_string())
+            }
+        })?;
+    if cap.cancelled || cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if cap.timed_out {
+        return Err(step_timeout_or_disconnected(
+            host, host_label, step_zh, step_en,
+        ));
+    }
+    Ok(cap)
 }
 
-/// H11 + H5 + H17 + H13.5：批量对暂存文件执行 `ln -T` 独占无覆盖落位（每批最多 200 个，批间可取消）。
+fn step_failed(host_label: &str, step_zh: &str, detail: &str) -> SessionStepError {
+    SessionStepError::Failed(
+        Reason::new(
+            rk::DIRECT_EXEC_FAILED,
+            format!("在 {host_label} 上{step_zh}失败：{detail}"),
+        )
+        .with("host", host_label)
+        .with("detail", detail.to_owned()),
+    )
+}
+
+/// 建目标端子目录的请求（父目录在前）。`mode` 是源目录的权限。
+pub(crate) struct SubDirRequest {
+    pub dir_path: String,
+    pub mode: u32,
+}
+
+/// 建目标端还没有的子目录。返回这次确实建出来的目录，以及传完文件后还要改成的权限
+/// （不用改的为 `None`）。
 ///
-/// 结果逐个回报 `(request_index, Option<FileStamp>)`：即使同一批后面某一项因 `TAKEN` 停下，
-/// 前面已成功 `LINKED` 的每一项都会完整带回时间戳供会话立即写入 `CompletionLedger`（H5）。
-pub(crate) async fn exclusive_link_staged_files_batch(
+/// 权限和 rsync 一样：没开「保留权限」时是源权限去掉 umask，开了就等于源权限；都不带特殊位。
+/// 传文件期间自己总能进出和写入。已经有的目录一律不改。
+pub(crate) async fn create_sub_dirs(
     target_host: &dyn DirectHost,
     target_label: &str,
-    requests: &[ExclusiveLinkRequest],
+    requests: &[SubDirRequest],
+    preserve_permissions: bool,
+    created: &mut Vec<(String, Option<u32>)>,
     cancel: &AtomicBool,
-) -> (
-    Vec<(usize, Option<FileStamp>)>,
-    Option<(String, SessionStepError)>,
-) {
-    let mut linked = Vec::with_capacity(requests.len());
-    if requests.is_empty() {
-        return (linked, None);
-    }
-
+) -> Result<(), SessionStepError> {
+    const STEP_ZH: &str = "创建目标目录";
     for (chunk_idx, chunk) in requests.chunks(200).enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            return (linked, Some((String::new(), SessionStepError::Cancelled)));
-        }
-        if target_host.is_closed() {
-            return (
-                linked,
-                Some((String::new(), SessionStepError::Disconnected)),
-            );
-        }
         let base = chunk_idx * 200;
         let mut script = String::from(concat!(
-            "# zt-op: exclusive-link-batch\n",
+            "# zt-op: sub-mkdir-batch\n",
             "LC_ALL=C\n",
             "export LC_ALL\n",
-            "link_one() {\n",
-            "  idx=\"$1\"; st=\"$2\"; fn=\"$3\"\n",
-            "  if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then\n",
-            "    printf 'ITEM=%s|MISSING_STAGE|\\n' \"$idx\"\n",
-            "    return 1\n",
+            "um=$(umask)\n",
+            "printf 'UMASK=%s\\n' \"$um\"\n",
+            "last=''\n",
+            "sub_dir() {\n",
+            "  if [ -L \"$3\" ]; then printf 'ITEM=%s|SYMLINK|\\n' \"$1\"; return 1; fi\n",
+            "  if [ -d \"$3\" ]; then printf 'ITEM=%s|EXISTS|\\n' \"$1\"; return 0; fi\n",
+            "  if [ \"$2\" != \"$last\" ]; then\n",
+            "    umask \"$(printf '%04o' \"$(( (0$um & 077) | (0777 & ~0$2) ))\")\"\n",
+            "    last=$2\n",
             "  fi\n",
-            "  if err_msg=$(ln -T -- \"$st\" \"$fn\" 2>&1); then\n",
-            "    rm -f -- \"$st\" 2>/dev/null || true\n",
-            "    stamp=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
-            "    printf 'ITEM=%s|LINKED|%s\\n' \"$idx\" \"$stamp\"\n",
-            "    return 0\n",
-            "  else\n",
-            "    if [ -e \"$fn\" ] || [ -L \"$fn\" ]; then\n",
-            "      rm -f -- \"$st\" 2>/dev/null || true\n",
-            "      printf 'ITEM=%s|TAKEN|\\n' \"$idx\"\n",
-            "    else\n",
-            "      clean_err=$(printf '%s' \"$err_msg\" | tr '\\r\\n' '  ')\n",
-            "      printf 'ITEM=%s|LINK_UNSUPPORTED|%s\\n' \"$idx\" \"$clean_err\"\n",
-            "    fi\n",
-            "    return 1\n",
-            "  fi\n",
+            "  if err=$(mkdir -- \"$3\" 2>&1); then printf 'ITEM=%s|CREATED|\\n' \"$1\"; return 0; fi\n",
+            "  if [ -d \"$3\" ] && [ ! -L \"$3\" ]; then printf 'ITEM=%s|EXISTS|\\n' \"$1\"; return 0; fi\n",
+            "  printf 'ITEM=%s|ERR|%s\\n' \"$1\" \"$(printf '%s' \"$err\" | tr '\\r\\n' '  ')\"\n",
+            "  return 1\n",
             "}\n",
         ));
         for (offset, req) in chunk.iter().enumerate() {
-            let idx = base + offset;
             script.push_str(&format!(
-                "link_one {idx} {qst} {qfn} || exit 0\n",
-                qst = shell_quote(&req.staged_path),
-                qfn = shell_quote(&req.final_path),
+                "sub_dir '{}' '{:o}' {} || exit 0\n",
+                base + offset,
+                (req.mode & 0o777) | 0o700,
+                shell_quote(&req.dir_path),
             ));
         }
+        let cap = run_target_step(
+            target_host,
+            target_label,
+            &script,
+            Duration::from_secs(30),
+            cancel,
+            STEP_ZH,
+            "creating target directories",
+        )
+        .await?;
 
-        let cap = match target_host
-            .exec_script(&script, Duration::from_secs(30), cancel)
-            .await
-        {
-            Ok(c) => c,
-            Err(_) => {
-                let err = if target_host.is_closed() {
-                    SessionStepError::Disconnected
-                } else {
-                    SessionStepError::Failed(
-                        Reason::new(
-                            rk::DIRECT_EXEC_FAILED,
-                            format!("在 {target_label} 上落盘文件失败"),
-                        )
-                        .with("host", target_label)
-                        .with("detail", "exclusive link batch failed"),
-                    )
-                };
-                return (linked, Some((String::new(), err)));
-            }
-        };
-        if cap.cancelled || cancel.load(Ordering::SeqCst) {
-            return (linked, Some((String::new(), SessionStepError::Cancelled)));
-        }
-        if cap.timed_out {
-            return (
-                linked,
-                Some((
-                    String::new(),
-                    step_timeout_or_disconnected(
-                        target_host,
-                        target_label,
-                        "原子落盘文件",
-                        "landing staged files",
-                    ),
-                )),
-            );
-        }
-
-        let mut handled_in_chunk = 0usize;
+        let mut umask = 0o022u32;
+        let mut handled = 0usize;
         for line in cap.stdout.lines() {
-            let Some(rest) = line.strip_prefix("ITEM=") else {
+            if let Some(raw) = line.strip_prefix("UMASK=") {
+                umask = u32::from_str_radix(raw.trim(), 8).unwrap_or(umask);
                 continue;
-            };
-            let Some((idx_s, after_idx)) = rest.split_once('|') else {
-                continue;
-            };
-            let Ok(idx) = idx_s.parse::<usize>() else {
-                continue;
-            };
-            let Some((status, payload)) = after_idx.split_once('|') else {
-                continue;
-            };
-            let Some(req) = requests.get(idx) else {
+            }
+            let Some((req, status, detail)) = parse_item_line(line)
+                .and_then(|(idx, status, rest)| Some((requests.get(idx)?, status, rest)))
+            else {
                 continue;
             };
             match status {
-                "LINKED" => {
-                    linked.push((idx, parse_stamp_spec(payload)));
-                    handled_in_chunk += 1;
-                }
-                "TAKEN" => {
-                    return (
-                        linked,
-                        Some((
-                            req.src_name.clone(),
-                            SessionStepError::Failed(
-                                Reason::new(
-                                    rk::DIRECT_EXCLUSIVE_TARGET_TAKEN,
-                                    format!(
-                                        "目标 {} 在开始传输前已被其他操作创建，已停止传输，请重新选择同名处理方式",
-                                        req.final_path
-                                    ),
-                                )
-                                .with("target", &req.final_path),
-                            ),
-                        )),
-                    );
-                }
-                "LINK_UNSUPPORTED" => {
-                    let raw_detail = payload.trim();
-                    let detail = if raw_detail.is_empty() {
-                        "hard link failed"
+                "CREATED" => {
+                    let while_copying = (req.mode & 0o777 | 0o700) & !(umask & 0o077);
+                    let wanted = if preserve_permissions {
+                        req.mode & 0o777
                     } else {
-                        raw_detail
+                        req.mode & 0o777 & !umask
                     };
-                    return (
-                        linked,
-                        Some((
-                            req.src_name.clone(),
-                            SessionStepError::Failed(
-                                Reason::new(
-                                    rk::DIRECT_LINK_UNSUPPORTED,
-                                    format!(
-                                        "在 {target_label} 上为 {} 创建硬链接落盘失败（目标文件系统可能不支持硬链接：{detail}），暂存文件已保留供重试",
-                                        req.final_path
-                                    ),
-                                )
-                                .with("host", target_label)
-                                .with("target", &req.final_path)
-                                .with("detail", detail.to_owned()),
-                            ),
-                        )),
-                    );
+                    created.push((
+                        req.dir_path.clone(),
+                        (wanted != while_copying).then_some(wanted),
+                    ));
+                    handled += 1;
                 }
-                _ => {
-                    return (
-                        linked,
-                        Some((
-                            req.src_name.clone(),
-                            SessionStepError::Failed(
-                                Reason::new(
-                                    rk::DIRECT_EXEC_FAILED,
-                                    format!("在 {target_label} 上落盘文件 {} 失败", req.final_path),
-                                )
-                                .with("host", target_label)
-                                .with("detail", status.to_owned()),
-                            ),
-                        )),
-                    );
+                "EXISTS" => handled += 1,
+                "SYMLINK" => {
+                    return Err(SessionStepError::Failed(
+                        Reason::new(
+                            rk::DIRECT_TARGET_SYMLINK_DIR,
+                            format!("目标路径上存在符号链接目录（{}），已拒绝传输", req.dir_path),
+                        )
+                        .with("path", &req.dir_path),
+                    ));
+                }
+                _ => return Err(step_failed(target_label, STEP_ZH, detail)),
+            }
+        }
+        if handled != chunk.len() {
+            return Err(step_failed(target_label, STEP_ZH, cap.stderr.trim()));
+        }
+    }
+    Ok(())
+}
+
+fn parse_item_line(line: &str) -> Option<(usize, &str, &str)> {
+    let (idx, rest) = line.strip_prefix("ITEM=")?.split_once('|')?;
+    let (status, payload) = rest.split_once('|')?;
+    Some((idx.parse().ok()?, status, payload))
+}
+
+/// 清空并重建本任务的暂存目录：里面只会有这一趟 rsync 完整收下的文件。
+pub(crate) async fn reset_stage_dir(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    stage_dir: &str,
+    cancel: &AtomicBool,
+) -> Result<(), SessionStepError> {
+    const STEP_ZH: &str = "准备暂存目录";
+    let script = format!(
+        concat!(
+            "# zt-op: prepare-stage-dir\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "d={}\n",
+            "rm -rf -- \"$d\" || exit 2\n",
+            "mkdir -- \"$d\" || exit 3\n",
+            "chmod 700 -- \"$d\" || exit 4\n",
+        ),
+        shell_quote(stage_dir),
+    );
+    let cap = run_target_step(
+        target_host,
+        target_label,
+        &script,
+        Duration::from_secs(60),
+        cancel,
+        STEP_ZH,
+        "preparing the staging directory",
+    )
+    .await?;
+    if cap.exit_code != Some(0) {
+        return Err(step_failed(target_label, STEP_ZH, cap.stderr.trim()));
+    }
+    Ok(())
+}
+
+/// 一个暂存文件的身份。落位（硬链接或改名）不会改变它，所以目标上的文件身份和它一致，
+/// 就能证明那一份是本任务放上去的，而且之后没人动过内容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedIdent {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime: (i64, u32),
+}
+
+/// 读出暂存目录里所有已经完整收下的文件（rsync 整个传完才会改名放进来）。
+pub(crate) async fn scan_stage_idents(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    stage_dir: &str,
+    idle_timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<HashMap<String, StagedIdent>, SessionStepError> {
+    const STEP_ZH: &str = "读取暂存文件";
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if target_host.is_closed() {
+        return Err(SessionStepError::Disconnected);
+    }
+    let script = format!(
+        concat!(
+            "# zt-op: stage-idents\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "d={}\n",
+            "cd -- \"$d\" || exit 2\n",
+            "find . -type f -printf '%D\\000%i\\000%s\\000%T@\\000%P\\000'\n",
+        ),
+        shell_quote(stage_dir),
+    );
+    let raw: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let cap = target_host
+        .exec_script_streaming(
+            &script,
+            Some(idle_timeout),
+            DIRECT_STREAM_TAIL_BYTES,
+            cancel,
+            &|kind, bytes| {
+                if kind == ExecStreamKind::Stdout {
+                    raw.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend_from_slice(bytes);
+                }
+            },
+        )
+        .await
+        .map_err(|err| {
+            if target_host.is_closed() {
+                SessionStepError::Disconnected
+            } else {
+                step_failed(target_label, STEP_ZH, &err.to_string())
+            }
+        })?;
+    if cap.cancelled || cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if cap.timed_out {
+        return Err(step_timeout_or_disconnected(
+            target_host,
+            target_label,
+            STEP_ZH,
+            "reading staged files",
+        ));
+    }
+    if cap.exit_code != Some(0) {
+        return Err(step_failed(target_label, STEP_ZH, cap.stderr_tail.trim()));
+    }
+    let raw = raw.into_inner().unwrap_or_else(|p| p.into_inner());
+    parse_stage_idents(&raw)
+        .ok_or_else(|| step_failed(target_label, STEP_ZH, "unreadable staged file list"))
+}
+
+fn parse_stage_idents(raw: &[u8]) -> Option<HashMap<String, StagedIdent>> {
+    let mut out = HashMap::new();
+    if raw.is_empty() {
+        return Some(out);
+    }
+    let text = std::str::from_utf8(raw.strip_suffix(b"\0")?).ok()?;
+    let fields: Vec<&str> = text.split('\0').collect();
+    if !fields.len().is_multiple_of(5) {
+        return None;
+    }
+    for rec in fields.chunks_exact(5) {
+        out.insert(
+            rec[4].to_owned(),
+            StagedIdent {
+                dev: rec[0].parse().ok()?,
+                ino: rec[1].parse().ok()?,
+                size: rec[2].parse().ok()?,
+                mtime: parse_sec_nsec(rec[3])?,
+            },
+        );
+    }
+    Some(out)
+}
+
+/// 落位时允许对目标做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandRule {
+    /// 目标上不该有这个文件：绝不覆盖。
+    New,
+    /// 只在目标仍是 `expected` 这一版时替换。`mode` 为替换前先给新文件设好的权限。
+    Replace {
+        expected: FileStamp,
+        mode: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LandRequest {
+    pub staged_path: String,
+    pub final_path: String,
+    pub rule: LandRule,
+    pub ident: StagedIdent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LandOutcome {
+    /// 目标上现在就是我们的这一份。
+    Landed(FileStamp),
+    /// 目标上有别人的东西（`New`），或已不是用户同意覆盖的那一版（`Replace`）。没有动它。
+    Blocked,
+    /// 没放上去，附原因。
+    Failed(String),
+}
+
+const LAND_BATCH: usize = 200;
+
+/// 把暂存文件放到最终位置。每批最多 200 个，同一目录的一次放完；`outcomes` 里先到先记，
+/// 中途断线或取消时，已经收到结果的仍然有效。
+///
+/// - 新文件用硬链接落位，目标上已有任何东西都会失败，不会覆盖。目标文件系统不支持硬链接，
+///   或子目录在另一个文件系统上时，先独占建一个空文件占住名字，再换成暂存文件。
+/// - 覆盖前在同一段脚本里核对目标的大小、修改时间、ctime。
+/// - 可以重复执行：上次放好了、结果没收到的，会认出目标就是暂存的那一份。
+pub(crate) async fn land_staged_files(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    task_tag: &str,
+    requests: &[LandRequest],
+    outcomes: &mut Vec<(usize, LandOutcome)>,
+    cancel: &AtomicBool,
+) -> Result<(), SessionStepError> {
+    for (chunk_idx, chunk) in requests.chunks(LAND_BATCH).enumerate() {
+        let base = chunk_idx * LAND_BATCH;
+        let script = build_land_script(task_tag, base, chunk);
+        // 正常是瞬间完成；跨文件系统时要整个拷过去，按 5 MB/s 留足时间。
+        let bytes: u64 = chunk.iter().map(|r| r.ident.size).sum();
+        let wait = Duration::from_secs(60 + bytes / (5 * 1024 * 1024));
+        let cap = run_target_step(
+            target_host,
+            target_label,
+            &script,
+            wait,
+            cancel,
+            "落盘文件",
+            "landing staged files",
+        )
+        .await?;
+        let mut seen = vec![false; chunk.len()];
+        for line in cap.stdout.lines() {
+            let Some((idx, status, payload)) = parse_item_line(line) else {
+                continue;
+            };
+            let Some((req, slot)) = idx
+                .checked_sub(base)
+                .and_then(|i| Some((chunk.get(i)?, seen.get_mut(i)?)))
+            else {
+                continue;
+            };
+            if std::mem::replace(slot, true) {
+                continue;
+            }
+            let outcome = match status {
+                "HERE" => match parse_landed_ident(payload) {
+                    Some((ident, stamp)) if is_same_file(&req.ident, &ident) => {
+                        LandOutcome::Landed(stamp)
+                    }
+                    _ => LandOutcome::Blocked,
+                },
+                "BLOCKED" => LandOutcome::Blocked,
+                "GONE" => LandOutcome::Failed("staged file is missing".to_owned()),
+                _ => LandOutcome::Failed(payload.trim().to_owned()),
+            };
+            outcomes.push((idx, outcome));
+        }
+        if let Some(missing) = seen.iter().position(|s| !s) {
+            return Err(step_failed(
+                target_label,
+                "落盘文件",
+                &format!("{} {}", chunk[missing].final_path, cap.stderr.trim()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 目标上的文件是不是暂存的那一份。跨文件系统落位会换 inode，只能比大小和修改时间。
+fn is_same_file(staged: &StagedIdent, landed: &StagedIdent) -> bool {
+    if staged.dev == landed.dev {
+        return staged == landed;
+    }
+    staged.size == landed.size
+        && staged.mtime.0 == landed.mtime.0
+        && (staged.mtime.1 == landed.mtime.1 || landed.mtime.1 == 0)
+}
+
+fn parse_landed_ident(payload: &str) -> Option<(StagedIdent, FileStamp)> {
+    let (dev, rest) = payload.trim().split_once('|')?;
+    let (ino, spec) = rest.split_once('|')?;
+    let stamp = parse_stamp_spec(spec)?;
+    Some((
+        StagedIdent {
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+            size: stamp.size,
+            mtime: (stamp.mtime_sec, stamp.mtime_nsec),
+        },
+        stamp,
+    ))
+}
+
+/// 和 `find -printf '%s|%T@|%C@'` 的输出一字不差（小数部分固定 10 位）。
+fn find_stamp_spec(st: FileStamp) -> String {
+    format!(
+        "{}|{}.{:09}0|{}.{:09}0",
+        st.size, st.mtime_sec, st.mtime_nsec, st.ctime_sec, st.ctime_nsec
+    )
+}
+
+const LAND_SCRIPT_HEAD: &str = r#"export LC_ALL ZT_TASK
+say() { printf 'ITEM=%s|%s|%s\n' "$1" "$2" "$3"; }
+fail() { say "$1" ERR "$(printf '%s' "$2" | tr '\r\n' '  ')"; }
+settled() {
+  id=$(find "$2" -maxdepth 0 -type f -printf '%D|%i|%s|%T@|%C@' 2>/dev/null)
+  if [ -n "$id" ]; then say "$1" HERE "$id"
+  elif [ -e "$2" ] || [ -L "$2" ]; then say "$1" BLOCKED ''
+  else say "$1" GONE ''; fi
+}
+report() {
+  k=$1; d=$2; shift 2
+  ids=$(cd -- "$d" && find "$@" -maxdepth 0 -type f -printf '%D|%i|%s|%T@|%C@\n' 2>/dev/null)
+  [ -n "$ids" ] && [ "$(printf '%s\n' "$ids" | wc -l)" -eq "$#" ] || return 1
+  printf '%s\n' "$ids" | while IFS= read -r l; do say "$k" HERE "$l"; k=$((k + 1)); done
+}
+new_one() {
+  if [ ! -f "$2" ] || [ -L "$2" ]; then settled "$1" "$3"; return; fi
+  if [ ! -L "$3" ] && [ "$2" -ef "$3" ]; then rm -f -- "$2"; settled "$1" "$3"; return; fi
+  if err=$(ln -T -- "$2" "$3" 2>&1); then rm -f -- "$2"; settled "$1" "$3"; return; fi
+  if [ -e "$3" ] || [ -L "$3" ]; then say "$1" BLOCKED ''; return; fi
+  if (set -C; : > "$3") 2>/dev/null; then
+    if err=$(mv -fT -- "$2" "$3" 2>&1); then settled "$1" "$3"; return; fi
+    [ -s "$3" ] || rm -f -- "$3"
+  fi
+  fail "$1" "$err"
+}
+rep_one() {
+  if [ ! -f "$4" ] || [ -L "$4" ]; then settled "$1" "$5"; return; fi
+  cur=$(find "$5" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null)
+  if [ "$cur" != "$3" ]; then say "$1" BLOCKED ''; return; fi
+  if [ -n "$2" ]; then chmod "$2" -- "$4" 2>/dev/null; fi
+  if err=$(mv -fT -- "$4" "$5" 2>&1); then settled "$1" "$5"; else fail "$1" "$err"; fi
+}
+land_new() {
+  i=$1; S=$2; D=$3; shift 3
+  (cd -- "$S" && ln -t "$D" -- "$@") >/dev/null 2>&1
+  ok=1
+  for n in "$@"; do
+    if [ -L "$D/$n" ] || ! [ "$S/$n" -ef "$D/$n" ]; then ok=0; break; fi
+  done
+  if [ "$ok" = 1 ]; then
+    (cd -- "$S" && rm -f -- "$@") 2>/dev/null
+    if report "$i" "$D" "$@"; then return; fi
+  fi
+  for n in "$@"; do new_one "$i" "$S/$n" "$D/$n"; i=$((i + 1)); done
+}
+land_rep() {
+  i=$1; m=$2; e=$3; S=$4; D=$5; shift 5
+  cur=$(cd -- "$D" && find "$@" -maxdepth 0 -type f -printf '%s|%T@|%C@ ' 2>/dev/null)
+  if [ "$cur" = "$e" ]; then
+    (cd -- "$S" && { [ -z "$m" ] || chmod "$m" -- "$@"; } && mv -f -t "$D" -- "$@") >/dev/null 2>&1
+  fi
+  ok=1
+  for n in "$@"; do if [ -e "$S/$n" ]; then ok=0; break; fi; done
+  if [ "$ok" = 1 ] && report "$i" "$D" "$@"; then return; fi
+  for n in "$@"; do
+    rep_one "$i" "$m" "${e%% *}" "$S/$n" "$D/$n"
+    e=${e#* }; i=$((i + 1))
+  done
+}
+"#;
+
+fn build_land_script(task_tag: &str, base: usize, chunk: &[LandRequest]) -> String {
+    use crate::sftp::path as remote_path;
+
+    let mut script = format!(
+        "# zt-op: land-staged-batch\nLC_ALL=C\nZT_TASK={}\n{LAND_SCRIPT_HEAD}",
+        shell_quote(task_tag)
+    );
+    let mode_text = |rule: &LandRule| match rule {
+        LandRule::Replace { mode: Some(m), .. } => format!("{:o}", m & 0o777),
+        _ => String::new(),
+    };
+    // 相邻、同目录、不改名、同一种规则的放在一行里一起做。
+    let group_key = |r: &LandRequest| {
+        (
+            remote_path::parent(&r.staged_path),
+            remote_path::parent(&r.final_path),
+            matches!(r.rule, LandRule::New),
+            mode_text(&r.rule),
+        )
+    };
+    let keeps_name = |r: &LandRequest| {
+        remote_path::file_name(&r.staged_path) == remote_path::file_name(&r.final_path)
+    };
+    let mut start = 0;
+    while start < chunk.len() {
+        let first = &chunk[start];
+        let key = group_key(first);
+        let mut end = start + 1;
+        if keeps_name(first) {
+            while end < chunk.len() && keeps_name(&chunk[end]) && group_key(&chunk[end]) == key {
+                end += 1;
+            }
+        }
+        let group = &chunk[start..end];
+        let idx = base + start;
+        let (stage_dir, final_dir, is_new, mode) = &key;
+        let mut expected = String::new();
+        for r in group {
+            if let LandRule::Replace { expected: st, .. } = r.rule {
+                expected.push_str(&find_stamp_spec(st));
+                if keeps_name(first) {
+                    expected.push(' ');
                 }
             }
         }
-
-        if handled_in_chunk != chunk.len() {
-            let failed_req = &chunk[handled_in_chunk.min(chunk.len() - 1)];
-            return (
-                linked,
-                Some((
-                    failed_req.src_name.clone(),
-                    SessionStepError::Failed(
-                        Reason::new(
-                            rk::DIRECT_EXEC_FAILED,
-                            format!(
-                                "在 {target_label} 上落盘文件 {} 失败",
-                                failed_req.final_path
-                            ),
-                        )
-                        .with("host", target_label)
-                        .with("detail", cap.stdout.trim().to_owned()),
-                    ),
-                )),
+        if !keeps_name(first) {
+            let (st, dst) = (
+                shell_quote(&first.staged_path),
+                shell_quote(&first.final_path),
             );
+            if *is_new {
+                script.push_str(&format!("new_one '{idx}' {st} {dst}\n"));
+            } else {
+                script.push_str(&format!(
+                    "rep_one '{idx}' '{mode}' '{expected}' {st} {dst}\n"
+                ));
+            }
+        } else {
+            let (sd, dd) = (shell_quote(stage_dir), shell_quote(final_dir));
+            if *is_new {
+                script.push_str(&format!("land_new '{idx}' {sd} {dd}"));
+            } else {
+                script.push_str(&format!("land_rep '{idx}' '{mode}' '{expected}' {sd} {dd}"));
+            }
+            for r in group {
+                script.push(' ');
+                script.push_str(&shell_quote(&format!(
+                    "./{}",
+                    remote_path::file_name(&r.final_path)
+                )));
+            }
+            script.push('\n');
+        }
+        start = end;
+    }
+    script
+}
+
+/// 落位脚本里的一项（供纯内存假执行器还原 [`land_staged_files`] 要做的事）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedLandItem {
+    pub index: usize,
+    pub staged_path: String,
+    pub final_path: String,
+    /// `None` 是新文件；`Some` 是覆盖前目标必须仍是的那一版。
+    pub expected: Option<FileStamp>,
+    pub mode: Option<u32>,
+}
+
+/// 从落位脚本中还原每一项（供纯内存假执行器与单测核对使用，不支持带换行的文件名）。
+pub fn decode_land_script(script: &str) -> Vec<DecodedLandItem> {
+    fn quoted(mut s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(rest) = s.trim_start().strip_prefix('\'') {
+            let mut val = String::new();
+            let mut tail = rest;
+            loop {
+                let Some(end) = tail.find('\'') else {
+                    return out;
+                };
+                val.push_str(&tail[..end]);
+                tail = &tail[end + 1..];
+                match tail.strip_prefix("\\''") {
+                    Some(more) => {
+                        val.push('\'');
+                        tail = more;
+                    }
+                    None => break,
+                }
+            }
+            out.push(val);
+            s = tail;
+        }
+        out
+    }
+    let mut items = Vec::new();
+    for line in script.lines() {
+        let Some((op, args)) = line.split_once(' ') else {
+            continue;
+        };
+        let a = quoted(args);
+        let index = |a: &[String]| a.first().and_then(|s| s.parse::<usize>().ok());
+        let Some(first) = index(&a) else { continue };
+        let mode = |s: &str| u32::from_str_radix(s, 8).ok();
+        match (op, a.len()) {
+            ("new_one", 3) => items.push(DecodedLandItem {
+                index: first,
+                staged_path: a[1].clone(),
+                final_path: a[2].clone(),
+                expected: None,
+                mode: None,
+            }),
+            ("rep_one", 5) => items.push(DecodedLandItem {
+                index: first,
+                staged_path: a[3].clone(),
+                final_path: a[4].clone(),
+                expected: parse_stamp_spec(&a[2]),
+                mode: mode(&a[1]),
+            }),
+            ("land_new", n) if n > 3 => {
+                for (i, name) in a[3..].iter().enumerate() {
+                    let name = name.trim_start_matches("./");
+                    items.push(DecodedLandItem {
+                        index: first + i,
+                        staged_path: format!("{}/{name}", a[1]),
+                        final_path: format!("{}/{name}", a[2]),
+                        expected: None,
+                        mode: None,
+                    });
+                }
+            }
+            ("land_rep", n) if n > 5 => {
+                for ((i, name), exp) in a[5..].iter().enumerate().zip(a[2].split(' ')) {
+                    let name = name.trim_start_matches("./");
+                    items.push(DecodedLandItem {
+                        index: first + i,
+                        staged_path: format!("{}/{name}", a[3]),
+                        final_path: format!("{}/{name}", a[4]),
+                        expected: parse_stamp_spec(exp),
+                        mode: mode(&a[1]),
+                    });
+                }
+            }
+            _ => {}
         }
     }
-
-    (linked, None)
+    items
 }
 
 /// 解析单个远端路径的真实位置（`readlink -f` / `realpath`）及 `boot_id`。
@@ -858,143 +1281,6 @@ pub(crate) async fn resolve_remote_realpath_and_boot_id(
     Some((rp, bid))
 }
 
-/// H14：重传顶层改名单文件（或已落盘独占顶层单文件）时，先由 `rsync` 传进暂存目录 `staged_path`，
-/// 再在目标机上核对最终副本 `final_path` 仍是上一轮本任务落盘的快照 `expected_target`（普通文件、非链接、
-/// `(size, mtime, ctime)` 一致），核对通过后以 `mv -f -- "$st" "$fn"` 原子替换副本，绝不碰原文件！
-pub(crate) async fn replace_verified_staged_file(
-    target_host: &dyn DirectHost,
-    target_label: &str,
-    staged_path: &str,
-    final_path: &str,
-    dst_rel: &str,
-    expected_target: FileStamp,
-    cancel: &AtomicBool,
-) -> Result<(), SessionStepError> {
-    if cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if target_host.is_closed() {
-        return Err(SessionStepError::Disconnected);
-    }
-
-    let expected_spec = format!(
-        "{}|{}.{:09}|{}.{:09}",
-        expected_target.size,
-        expected_target.mtime_sec,
-        expected_target.mtime_nsec,
-        expected_target.ctime_sec,
-        expected_target.ctime_nsec
-    );
-
-    let script = format!(
-        concat!(
-            "# zt-op: replace-verified-staged-file\n",
-            "LC_ALL=C\n",
-            "export LC_ALL\n",
-            "st={quoted_staged}\n",
-            "fn={quoted_final}\n",
-            "exp={quoted_exp}\n",
-            "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then printf 'RESULT=MISSING_STAGE\\n'; exit 0; fi\n",
-            "if [ -L \"$fn\" ] || [ ! -f \"$fn\" ]; then\n",
-            "  rm -f -- \"$st\" 2>/dev/null || true\n",
-            "  printf 'RESULT=CHANGED\\n'\n",
-            "  exit 0\n",
-            "fi\n",
-            "norm_ts() {{\n",
-            "  case \"$1\" in\n",
-            "    *.*)\n",
-            "      sec=${{1%%.*}}\n",
-            "      frac=\"${{1#*.}}000000000\"\n",
-            "      frac=$(printf '%.9s' \"$frac\")\n",
-            "      printf '%s.%s' \"$sec\" \"$frac\"\n",
-            "      ;;\n",
-            "    *)\n",
-            "      printf '%s.000000000' \"$1\"\n",
-            "      ;;\n",
-            "  esac\n",
-            "}}\n",
-            "if [ \"{exp_nsecs_zero}\" = '1' ]; then\n",
-            "  raw=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%Ts|%Cs' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
-            "else\n",
-            "  raw=$(find \"$fn\" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null || stat -c '%s|%Y|%Z' -- \"$fn\" 2>/dev/null || printf '')\n",
-            "fi\n",
-            "sz=${{raw%%|*}}\n",
-            "rest=${{raw#*|}}\n",
-            "mt=${{rest%%|*}}\n",
-            "ct=${{rest#*|}}\n",
-            "cur=\"$sz|$(norm_ts \"$mt\")|$(norm_ts \"$ct\")\"\n",
-            "if [ \"$cur\" != \"$exp\" ]; then\n",
-            "  rm -f -- \"$st\" 2>/dev/null || true\n",
-            "  printf 'RESULT=CHANGED\\n'\n",
-            "  exit 0\n",
-            "fi\n",
-            "if mv -f -- \"$st\" \"$fn\" 2>/dev/null; then\n",
-            "  printf 'RESULT=REPLACED\\n'\n",
-            "else\n",
-            "  rm -f -- \"$st\" 2>/dev/null || true\n",
-            "  printf 'RESULT=ERR\\n'\n",
-            "fi\n",
-        ),
-        quoted_staged = shell_quote(staged_path),
-        quoted_final = shell_quote(final_path),
-        quoted_exp = shell_quote(&expected_spec),
-        exp_nsecs_zero = if expected_target.mtime_nsec == 0 && expected_target.ctime_nsec == 0 {
-            "1"
-        } else {
-            "0"
-        },
-    );
-
-    let cap = target_host
-        .exec_script(&script, Duration::from_secs(15), cancel)
-        .await
-        .map_err(|_| {
-            if target_host.is_closed() {
-                SessionStepError::Disconnected
-            } else {
-                SessionStepError::Failed(
-                    Reason::new(
-                        rk::DIRECT_EXEC_FAILED,
-                        format!("在 {target_label} 上更新文件 {final_path} 失败"),
-                    )
-                    .with("host", target_label)
-                    .with("detail", "replace verified staged file failed"),
-                )
-            }
-        })?;
-    if cap.cancelled || cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if cap.timed_out {
-        return Err(step_timeout_or_disconnected(
-            target_host,
-            target_label,
-            "原子替换目标副本",
-            "replacing verified staged target file",
-        ));
-    }
-    if cap.stdout.contains("RESULT=REPLACED") {
-        return Ok(());
-    }
-    if cap.stdout.contains("RESULT=CHANGED") {
-        return Err(SessionStepError::Failed(
-            Reason::new(
-                rk::DIRECT_RECONNECT_TARGET_CHANGED,
-                format!("覆盖前发现目标文件 {dst_rel} 已被外部修改，已停止覆盖"),
-            )
-            .with("detail", dst_rel.to_owned()),
-        ));
-    }
-    Err(SessionStepError::Failed(
-        Reason::new(
-            rk::DIRECT_EXEC_FAILED,
-            format!("在 {target_label} 上更新文件 {final_path} 失败"),
-        )
-        .with("host", target_label)
-        .with("detail", cap.stdout.trim().to_owned()),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -1003,6 +1289,33 @@ mod tests {
     use crate::sftp::direct_copy::ledger::EntryKindTag;
     use crate::sftp::direct_copy::real_sh::{PosixTempDir, RealLocalShHost};
 
+    /// 和产品一样：先读暂存文件的身份，再走真实的落位脚本。
+    async fn land_one(
+        host: &dyn DirectHost,
+        staged: &str,
+        dst: &str,
+        rule: LandRule,
+    ) -> LandOutcome {
+        use crate::sftp::path as remote_path;
+        let cancel = AtomicBool::new(false);
+        let dir = remote_path::parent(staged);
+        let idents = scan_stage_idents(host, "srv-b", &dir, Duration::from_secs(20), &cancel)
+            .await
+            .expect("read staged files");
+        let reqs = [LandRequest {
+            staged_path: staged.to_owned(),
+            final_path: dst.to_owned(),
+            rule,
+            ident: idents[&remote_path::file_name(staged)],
+        }];
+        let mut out = Vec::new();
+        land_staged_files(host, "srv-b", "zt_land", &reqs, &mut out, &cancel)
+            .await
+            .expect("land script");
+        assert_eq!(out.len(), 1);
+        out.remove(0).1
+    }
+
     #[tokio::test]
     async fn h17_real_sh_exclusive_link_rejects_file_dir_and_dir_symlink_without_touching_target() {
         let Some(tmp) = PosixTempDir::try_new() else {
@@ -1010,7 +1323,6 @@ mod tests {
         };
         let host = tmp.host();
         let root = &tmp.posix_path;
-        let cancel = AtomicBool::new(false);
 
         // 1. 目标不存在 -> 正常落位，暂存文件被清掉
         let staged_ok = format!("{root}/stage_ok");
@@ -1020,9 +1332,10 @@ mod tests {
             shell_quote(&staged_ok)
         ));
         assert_eq!(c.exit_code, Some(0));
-        exclusive_link_staged_file(host, "srv-b", &staged_ok, &final_ok, &cancel)
-            .await
-            .expect("link onto fresh target must succeed");
+        assert!(matches!(
+            land_one(host, &staged_ok, &final_ok, LandRule::New).await,
+            LandOutcome::Landed(st) if st.size == 11
+        ));
         let check_ok = host.run_sync(&format!(
             "[ ! -e {st} ] && cat -- {fn_p}",
             st = shell_quote(&staged_ok),
@@ -1040,12 +1353,10 @@ mod tests {
             shell_quote(&final_f)
         ));
         assert_eq!(c.exit_code, Some(0));
-        match exclusive_link_staged_file(host, "srv-b", &staged_f, &final_f, &cancel).await {
-            Err(SessionStepError::Failed(r)) => {
-                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
-            }
-            other => panic!("expected TAKEN on existing file, got {:?}", other.is_ok()),
-        }
+        assert_eq!(
+            land_one(host, &staged_f, &final_f, LandRule::New).await,
+            LandOutcome::Blocked
+        );
         let check_f = host.run_sync(&format!("cat -- {}", shell_quote(&final_f)));
         assert_eq!(check_f.stdout, "user-original");
 
@@ -1058,15 +1369,10 @@ mod tests {
             shell_quote(&final_d)
         ));
         assert_eq!(c.exit_code, Some(0));
-        match exclusive_link_staged_file(host, "srv-b", &staged_d, &final_d, &cancel).await {
-            Err(SessionStepError::Failed(r)) => {
-                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
-            }
-            other => panic!(
-                "expected TAKEN on existing directory, got {:?}",
-                other.is_ok()
-            ),
-        }
+        assert_eq!(
+            land_one(host, &staged_d, &final_d, LandRule::New).await,
+            LandOutcome::Blocked
+        );
         let check_d = host.run_sync(&format!(
             "[ -d {d} ] && ls -A -- {d}",
             d = shell_quote(&final_d)
@@ -1094,15 +1400,10 @@ mod tests {
             "symlink setup failed: {}",
             c.stderr.trim()
         );
-        match exclusive_link_staged_file(host, "srv-b", &staged_s, &final_s, &cancel).await {
-            Err(SessionStepError::Failed(r)) => {
-                assert_eq!(r.key(), rk::DIRECT_EXCLUSIVE_TARGET_TAKEN);
-            }
-            other => panic!(
-                "expected TAKEN on symlink to directory, got {:?}",
-                other.is_ok()
-            ),
-        }
+        assert_eq!(
+            land_one(host, &staged_s, &final_s, LandRule::New).await,
+            LandOutcome::Blocked
+        );
         let check_s = host.run_sync(&format!(
             "[ -L {sym} ] && ls -A -- {sub}",
             sym = shell_quote(&final_s),
@@ -1117,7 +1418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h13_5_real_sh_hard_link_unsupported_keeps_staged_file_and_reports_reason() {
+    async fn h13_5_real_sh_without_hard_links_still_lands_without_overwriting() {
         let Some(tmp) = PosixTempDir::try_new() else {
             return;
         };
@@ -1149,26 +1450,252 @@ mod tests {
         ));
         assert_eq!(c.exit_code, Some(0));
 
+        // 不支持硬链接：先独占占位再换上去，结果一样完整
+        assert!(matches!(
+            land_one(&host, &staged, &final_p, LandRule::New).await,
+            LandOutcome::Landed(st) if st.size == 13
+        ));
+        let check = tmp.host().run_sync(&format!(
+            "[ ! -e {} ] && cat -- {}",
+            shell_quote(&staged),
+            shell_quote(&final_p)
+        ));
+        assert_eq!(check.stdout, "precious-data");
+
+        // 位置已经被占（哪怕是空文件）：不动它
+        let taken = format!("{root}/taken.bin");
+        tmp.host().run_sync(&format!(
+            "printf 'second' > {} && : > {}",
+            shell_quote(&staged),
+            shell_quote(&taken)
+        ));
+        assert_eq!(
+            land_one(&host, &staged, &taken, LandRule::New).await,
+            LandOutcome::Blocked
+        );
+        let check = tmp.host().run_sync(&format!(
+            "[ -f {t} ] && [ ! -s {t} ] && printf empty",
+            t = shell_quote(&taken)
+        ));
+        assert_eq!(check.stdout, "empty");
+    }
+
+    /// 真跑落位脚本：成批新文件、成批覆盖、混有被占和被改的，以及重复执行。
+    #[tokio::test]
+    async fn real_sh_batch_landing_never_touches_foreign_files_and_can_be_repeated() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let q = |p: &str| shell_quote(&format!("{root}/{p}"));
+        let mut names: Vec<String> = [
+            "-rf",
+            "it's $(nope) `x`",
+            "中文 名字",
+            "(a) -o b",
+            "%s|1",
+            "plain",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if cfg!(unix) {
+            names.push("line1\nline2".to_owned());
+            names.push("back\\slash*?".to_owned());
+        } else {
+            // Windows 文件名里不能有 `|`
+            names.retain(|n| !n.contains('|'));
+        }
+        let mut setup = format!("mkdir -p {} {}\n", q("st/new"), q("st/old"));
+        setup.push_str(&format!("mkdir -p {} {}\n", q("dst/new"), q("dst/old")));
+        for n in &names {
+            for side in ["new", "old"] {
+                setup.push_str(&format!(
+                    "printf 'ours' > {}\n",
+                    q(&format!("st/{side}/{n}"))
+                ));
+            }
+            setup.push_str(&format!(
+                "printf 'before' > {}\n",
+                q(&format!("dst/old/{n}"))
+            ));
+        }
+        assert_eq!(host.run_sync(&setup).exit_code, Some(0));
+
         let cancel = AtomicBool::new(false);
-        match exclusive_link_staged_file(&host, "srv-b", &staged, &final_p, &cancel).await {
-            Err(SessionStepError::Failed(r)) => {
-                assert_eq!(r.key(), rk::DIRECT_LINK_UNSUPPORTED);
-                assert!(
-                    r.zh().contains("Operation not permitted"),
-                    "reason: {}",
-                    r.zh()
+        let idle = Duration::from_secs(20);
+        let stage = format!("{root}/st");
+        let idents = scan_stage_idents(host, "srv-b", &stage, idle, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(idents.len(), names.len() * 2);
+        let before = scan_remote_entries_streaming(
+            host,
+            "srv-b",
+            root,
+            &["dst".to_owned()],
+            DirectScanStage::PreparingTarget,
+            idle,
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap();
+        let stamp = |rel: String| {
+            before
+                .iter()
+                .find(|e| e.rel_path == rel)
+                .and_then(|e| e.stamp)
+                .unwrap()
+        };
+        let mut reqs: Vec<LandRequest> = Vec::new();
+        for side in ["new", "old"] {
+            for n in &names {
+                reqs.push(LandRequest {
+                    staged_path: format!("{stage}/{side}/{n}"),
+                    final_path: format!("{root}/dst/{side}/{n}"),
+                    rule: if side == "new" {
+                        LandRule::New
+                    } else {
+                        LandRule::Replace {
+                            expected: stamp(format!("dst/old/{n}")),
+                            mode: Some(0o644),
+                        }
+                    },
+                    ident: idents[&format!("{side}/{n}")],
+                });
+            }
+        }
+        assert_eq!(
+            decode_land_script(&build_land_script("zt", 0, &reqs[..1])),
+            vec![DecodedLandItem {
+                index: 0,
+                staged_path: reqs[0].staged_path.clone(),
+                final_path: reqs[0].final_path.clone(),
+                expected: None,
+                mode: None,
+            }]
+        );
+
+        // 开始放之前：一个新位置被占，一个要覆盖的被改过
+        let last = names.len() - 1;
+        let foreign = host.run_sync(&format!(
+            "printf 'them' > {} && printf 'edited' > {}",
+            q(&format!("dst/new/{}", names[last])),
+            q(&format!("dst/old/{}", names[last])),
+        ));
+        assert_eq!(foreign.exit_code, Some(0));
+        let blocked = [last, names.len() + last];
+
+        // 第二遍等于「放好了但结果没收到」：结论必须一样
+        for round in 0..2 {
+            let mut out = Vec::new();
+            land_staged_files(host, "srv-b", "zt", &reqs, &mut out, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(out.len(), reqs.len());
+            for (idx, outcome) in out {
+                if blocked.contains(&idx) {
+                    assert_eq!(outcome, LandOutcome::Blocked, "round {round} item {idx}");
+                } else {
+                    assert!(
+                        matches!(outcome, LandOutcome::Landed(st) if st.size == 4),
+                        "round {round} item {idx}: {outcome:?}"
+                    );
+                }
+            }
+        }
+        for (side, theirs) in [("new", "them"), ("old", "edited")] {
+            for (i, n) in names.iter().enumerate() {
+                let got = host.run_sync(&format!("cat -- {}", q(&format!("dst/{side}/{n}"))));
+                assert_eq!(
+                    got.stdout,
+                    if i == last { theirs } else { "ours" },
+                    "{side}/{n}"
                 );
             }
-            other => panic!("expected DIRECT_LINK_UNSUPPORTED, got {:?}", other.is_ok()),
         }
 
-        // 暂存文件必须保留在目标上供后续重试，不能被误删！
-        let check_kept = tmp.host().run_sync(&format!(
-            "[ -f {st} ] && cat -- {st}",
-            st = shell_quote(&staged)
+        // 放好以后被别人换成同大小、同修改时间的文件：再问一次也不会认成我们的
+        let swapped = host.run_sync(&format!(
+            "f={}; printf 'EVIL' > \"$f.x\" && touch -r \"$f\" -- \"$f.x\" && mv -f -- \"$f.x\" \"$f\"",
+            q(&format!("dst/new/{}", names[0])),
         ));
-        assert_eq!(check_kept.exit_code, Some(0));
-        assert_eq!(check_kept.stdout, "precious-data");
+        assert_eq!(swapped.exit_code, Some(0), "{}", swapped.stderr);
+        let mut out = Vec::new();
+        land_staged_files(host, "srv-b", "zt", &reqs[..1], &mut out, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out, vec![(0, LandOutcome::Blocked)]);
+    }
+
+    #[tokio::test]
+    async fn real_sh_sub_dirs_get_source_modes_and_existing_ones_are_left_alone() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let cancel = AtomicBool::new(false);
+        let req = |rel: &str, mode: u32| SubDirRequest {
+            dir_path: format!("{root}/{rel}"),
+            mode,
+        };
+        host.run_sync(&format!(
+            "mkdir -- {}",
+            shell_quote(&format!("{root}/have"))
+        ));
+        for preserve in [false, true] {
+            let top = format!("p{}", u8::from(preserve));
+            let reqs = [
+                req("have", 0o700),
+                req(&top, 0o2775),
+                req(&format!("{top}/ro"), 0o555),
+                req(&format!("{top}/ro/in side"), 0o700),
+            ];
+            let mut made = Vec::new();
+            create_sub_dirs(host, "srv-b", &reqs, preserve, &mut made, &cancel)
+                .await
+                .unwrap();
+            // 测试环境的 umask 是 022
+            let expected_modes = if preserve {
+                [Some(0o775), Some(0o555), None]
+            } else {
+                [None, Some(0o555), None]
+            };
+            assert_eq!(made.len(), 3, "已有的目录不能算成自己建的");
+            for ((dir, mode), want) in made.iter().zip(expected_modes) {
+                assert_eq!(*mode, want, "{dir}");
+            }
+            if cfg!(unix) {
+                let modes = host.run_sync(&format!(
+                    "cd -- {} && stat -c %a . ro 'ro/in side'",
+                    shell_quote(&format!("{root}/{top}"))
+                ));
+                assert_eq!(modes.stdout, "755\n755\n700\n");
+            }
+        }
+
+        // 中途冒出来的符号链接：不能当目录用
+        let link = host.run_sync(&format!(
+            "cd -- {} && ln -s have link && [ -L link ]",
+            shell_quote(root)
+        ));
+        assert_eq!(link.exit_code, Some(0));
+        let mut made = Vec::new();
+        let err = create_sub_dirs(
+            host,
+            "srv-b",
+            &[req("link", 0o755)],
+            false,
+            &mut made,
+            &cancel,
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(SessionStepError::Failed(r)) if r.key() == rk::DIRECT_TARGET_SYMLINK_DIR
+        ));
     }
 
     #[tokio::test]

@@ -1577,7 +1577,7 @@ mod u80_live {
     use zeeterm_core::error::{Reason, reason_keys as rk};
     use zeeterm_core::sftp::direct_copy::{
         DirectDirection, DirectEndpointSpec, DirectHost, DirectJobState, EntryKindTag,
-        decode_files_from_write_script,
+        decode_files_from_write_script, decode_land_script,
     };
     use zeeterm_core::sftp::path as remote_path;
     use zeeterm_core::ssh::BoxFuture;
@@ -1898,8 +1898,12 @@ mod u80_live {
                     return Ok(ok_cap("READY=1\n"));
                 }
                 if script.starts_with("# zt-op: prepare-stage-dir\n") {
-                    let st = unquote_after(script, "mkdir -p -- ").unwrap_or_default();
-                    if !st.is_empty() {
+                    if let Some(st) = unquote_after(script, "d=") {
+                        let inside = format!("{}/", remote_path::normalize(&st));
+                        self.fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|k, _| !k.starts_with(&inside));
                         self.put_dir(&st);
                     }
                     return Ok(ok_cap(""));
@@ -1938,31 +1942,39 @@ mod u80_live {
                 if script.starts_with("# zt-op: chmod-top-dirs-batch\n") {
                     return Ok(ok_cap("CHMOD_OK=1\n"));
                 }
-                if script.starts_with("# zt-op: exclusive-link-batch\n") {
+                if script.starts_with("# zt-op: sub-mkdir-batch\n") {
+                    let mut out = String::from("UMASK=0022\n");
+                    for line in script.lines().filter(|l| l.starts_with("sub_dir '")) {
+                        let q = unquote_all_tokens(line);
+                        if let [idx, _, dir] = q.as_slice() {
+                            self.put_dir(dir);
+                            out.push_str(&format!("ITEM={idx}|CREATED|\n"));
+                        }
+                    }
+                    return Ok(ok_cap(out));
+                }
+                if script.starts_with("# zt-op: land-staged-batch\n") {
                     let mut out = String::new();
-                    for line in script.lines() {
-                        let Some(rest) = line.strip_prefix("link_one ") else {
-                            continue;
-                        };
-                        let idx_s = rest.split_whitespace().next().unwrap_or("0");
-                        let quoted = unquote_all_tokens(rest);
-                        if quoted.len() < 2 {
-                            continue;
-                        }
-                        let st = remote_path::normalize(&quoted[0]);
-                        let fn_p = remote_path::normalize(&quoted[1]);
+                    for item in decode_land_script(script) {
+                        let st = remote_path::normalize(&item.staged_path);
+                        let dst = remote_path::normalize(&item.final_path);
                         let mut fs = self.fs.lock().unwrap_or_else(|p| p.into_inner());
-                        let Some(node) = fs.remove(&st) else {
-                            out.push_str(&format!("ITEM={idx_s}|MISSING_STAGE|\n"));
-                            break;
-                        };
-                        if fs.contains_key(&fn_p) {
-                            out.push_str(&format!("ITEM={idx_s}|TAKEN|\n"));
-                            break;
+                        let current = fs.get(&dst).map(|n| (n.size as u64, n.mtime));
+                        if current != item.expected.map(|e| (e.size, e.mtime_sec)) {
+                            out.push_str(&format!("ITEM={}|BLOCKED|\n", item.index));
+                            continue;
                         }
-                        let stamp = format!("{}|{}|{}", node.size, node.mtime, node.ctime);
-                        fs.insert(fn_p, node);
-                        out.push_str(&format!("ITEM={idx_s}|LINKED|{stamp}\n"));
+                        let Some(node) = fs.remove(&st) else {
+                            out.push_str(&format!("ITEM={}|GONE|\n", item.index));
+                            continue;
+                        };
+                        let (size, tick) = (node.size, node.mtime);
+                        fs.insert(dst, node);
+                        // 每次写入的时间都不同，拿它当 inode
+                        out.push_str(&format!(
+                            "ITEM={}|HERE|1|{tick}|{size}|{tick}|{tick}\n",
+                            item.index
+                        ));
                     }
                     return Ok(ok_cap(out));
                 }
@@ -2080,6 +2092,30 @@ mod u80_live {
                     });
                 }
 
+                if script.starts_with("# zt-op: stage-idents\n") {
+                    let stage = format!("{}/", unquote_after(script, "d=").unwrap_or_default());
+                    let mut out = String::new();
+                    for (path, n) in self.fs.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                        if let Some(rel) = path.strip_prefix(&stage)
+                            && n.kind == EntryKindTag::File
+                        {
+                            let (size, tick) = (n.size, n.mtime);
+                            out.push_str(&format!("1\0{tick}\0{size}\0{tick}\0{rel}\0"));
+                        }
+                    }
+                    on_chunk(ExecStreamKind::Stdout, out.as_bytes());
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        stdout_total_bytes: out.len() as u64,
+                        stderr_total_bytes: 0,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                }
+
                 let tag = unquote_after(script, "ZT_TASK=").unwrap_or_default();
                 let Some(peer) = self
                     .peer
@@ -2169,7 +2205,6 @@ mod u80_live {
                     .rsplit_once(':')
                     .map(|(_, p)| p.to_owned())
                     .unwrap_or_default();
-                let ignore_existing = rsync_line.contains("--ignore-existing");
 
                 let mut sent = 0usize;
                 for rel in &rels {
@@ -2185,21 +2220,8 @@ mod u80_live {
                         match n.kind {
                             EntryKindTag::Dir => peer.put_dir(&dp),
                             EntryKindTag::File => {
-                                if ignore_existing
-                                    && peer
-                                        .fs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .contains_key(&dp)
-                                {
-                                    continue;
-                                }
                                 peer.put_file_sized(&dp, n.size);
                                 sent += n.size;
-                                on_chunk(
-                                    ExecStreamKind::Stdout,
-                                    format!("__ZT_OUT={rel}\n").as_bytes(),
-                                );
                             }
                             _ => {}
                         }

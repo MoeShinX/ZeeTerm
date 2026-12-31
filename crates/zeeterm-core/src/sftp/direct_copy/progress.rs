@@ -2,8 +2,8 @@
 
 use crate::error::{reason_keys as rk, Reason};
 
-/// 单行缓冲的最大字节数：容纳全八进制转义（`\#ooo`，每字节 5 字符）的最长 `PATH_MAX` 输出行，同时防止无换行异常占满内存。
-const MAX_LINE_BUFFER_BYTES: usize = 21 * 1024;
+/// 单行缓冲的最大字节数：防止没有换行的异常输出占满内存。
+const MAX_LINE_BUFFER_BYTES: usize = 4 * 1024;
 
 /// 从 `rsync --info=progress2` 解析出的一帧进度。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +30,6 @@ pub struct ProgressFrame {
 pub enum ProgressStreamEvent {
     /// 启动脚本回报的执行机 `rsync` 进程号（`__ZT_PID=<pid>`）。
     RunnerPid(u32),
-    /// `rsync --out-format='__ZT_OUT=%n'` 回报的本次任务实际处理过的相对路径（已解开 `\#ooo` 转义）。
-    TouchedPath(String),
     /// 一帧进度刷新。
     Progress(ProgressFrame),
 }
@@ -86,11 +84,6 @@ impl ProgressStreamParser {
 }
 
 fn parse_single_frame(raw: &[u8]) -> Option<ProgressStreamEvent> {
-    if let Some(rest) = raw.strip_prefix(b"__ZT_OUT=") {
-        let escaped = std::str::from_utf8(rest).ok()?;
-        let unescaped = unescape_rsync_out_format(escaped)?;
-        return Some(ProgressStreamEvent::TouchedPath(unescaped));
-    }
     let line = std::str::from_utf8(raw).ok()?.trim();
     if line.is_empty() {
         return None;
@@ -100,38 +93,6 @@ fn parse_single_frame(raw: &[u8]) -> Option<ProgressStreamEvent> {
         return Some(ProgressStreamEvent::RunnerPid(pid));
     }
     parse_progress2_line(line).map(ProgressStreamEvent::Progress)
-}
-
-/// 还原 `LC_ALL=C rsync --out-format='%n'` 的 `\#ooo` 三位八进制转义（H2 / H3）。
-///
-/// - 保留文件名首尾空格（不在外层 `trim`）；
-/// - rsync 只在 `\#` 后面跟三个数字时才转义反斜杠，所以其他 `\#` 都是文件名里本来就有的，原样保留；
-/// - 遇到越界八进制（> `0o377`）或无法还原为合法 UTF-8 的字节序列时返回 `None`（按「未记录」处理）。
-pub fn unescape_rsync_out_format(escaped: &str) -> Option<String> {
-    let bytes = escaped.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let digits = bytes
-            .get(i + 2..i + 5)
-            .filter(|d| bytes[i..].starts_with(b"\\#") && d.iter().all(u8::is_ascii_digit));
-        if let Some(&[d0, d1, d2]) = digits {
-            if [d0, d1, d2].iter().any(|d| *d > b'7') {
-                return None;
-            }
-            let val: u16 =
-                u16::from(d0 - b'0') * 64 + u16::from(d1 - b'0') * 8 + u16::from(d2 - b'0');
-            let b = u8::try_from(val).ok()?;
-            out.push(b);
-            i += 5;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    let clean = decoded.trim_end_matches('/');
-    (!clean.is_empty()).then(|| clean.to_owned())
 }
 
 /// 解析一行 `LC_ALL=C rsync --info=progress2` 输出，例如：
@@ -505,48 +466,5 @@ mod tests {
 
         let no_exit = classify_rsync_exit(None, "", false).unwrap_err();
         assert_eq!(no_exit.key(), rk::DIRECT_RSYNC_NO_EXIT);
-    }
-
-    #[test]
-    fn out_format_unescapes_octal_utf8_newlines_spaces_and_rejects_malformed() {
-        assert_eq!(
-            unescape_rsync_out_format("dir/plain.txt"),
-            Some("dir/plain.txt".to_owned())
-        );
-        // 首尾空格、换行 \#012、字面反斜杠、\#134#123、UTF-8 中文
-        assert_eq!(
-            unescape_rsync_out_format("  line1\\#012line2\\back\\#134#123.txt "),
-            Some("  line1\nline2\\back\\#123.txt ".to_owned())
-        );
-        assert_eq!(
-            unescape_rsync_out_format("\\#344\\#270\\#255\\#346\\#226\\#207/a.bin"),
-            Some("中文/a.bin".to_owned())
-        );
-        // `\#` 后面不是三个数字：rsync 不转义，就是文件名本身
-        for literal in ["C\\#notes.txt", "a\\#99", "tail\\#"] {
-            assert_eq!(unescape_rsync_out_format(literal), Some(literal.to_owned()));
-        }
-        // 还原不了（越界、非 UTF-8）必须返回 None（按没记录处理）
-        assert_eq!(unescape_rsync_out_format("bad\\#777"), None);
-        assert_eq!(unescape_rsync_out_format("bad\\#377"), None);
-
-        let mut parser = ProgressStreamParser::new();
-        let evs = parser.push_bytes(b"__ZT_OUT= dir/\\#012.txt \n");
-        assert_eq!(
-            evs,
-            vec![ProgressStreamEvent::TouchedPath(" dir/\n.txt ".to_owned())]
-        );
-
-        // 接近 PATH_MAX 的中文路径，每字节转义成 5 个字符，也要整行收下
-        let long = "中".repeat(1360);
-        let mut line = b"__ZT_OUT=".to_vec();
-        for b in long.bytes() {
-            line.extend_from_slice(format!("\\#{b:03o}").as_bytes());
-        }
-        line.push(b'\n');
-        assert_eq!(
-            parser.push_bytes(&line),
-            vec![ProgressStreamEvent::TouchedPath(long)]
-        );
     }
 }

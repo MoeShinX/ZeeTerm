@@ -3,12 +3,12 @@
 //! - [`address`]：地址与登录用户名的白名单校验（拒绝 `-` 开头与危险字符，支持 IPv4 / 域名 / IPv6）；
 //! - [`ssh_config`]：临时 `0600` SSH 配置文件生成与 `ssh -G` 多级跳板机 `ProxyCommand` 检查；
 //! - [`probe`]：P1 方向与地址探测、随机 `0600` 文件 + `boot_id` 双重身份确认、30 秒预算与 10 分钟缓存；
-//! - [`command`]：P2 `rsync` 命令拼装、特殊文件名 `--files-from` + `--from0` 转义与保留权限过滤；
+//! - [`command`]：P2 `rsync` 命令拼装、特殊文件名 `--files-from` + `--from0` 转义；
 //! - [`progress`]：P2 `--info=progress2` 流式进度解析与退出码分类；
 //! - [`journal`]：P2 本机异常退出残留临时目录记录与 7 天超期安全清理；
 //! - [`ledger`]：P2 `(size, mtime, ctime)` 完成记录与重连/重试四分支对账；
 //! - [`conflict`]：P3 顶层同名冲突（文件 3 选 / 目录 4 选）、类型冲突、防复制进自己与流式万级文件扫描解析；
-//! - [`ops`]：P3 流式目录扫描、独占顶层 `mkdir` 与 `ln` 无覆盖落位；
+//! - [`ops`]：P3 流式目录扫描、建目录、暂存文件落位；
 //! - [`session`]：P2/P3 会话执行、符号链接目录拦截、`ZT_TASK` 双端进程取消、粘性取消标记、断线重连与收尾核对。
 
 pub mod address;
@@ -37,9 +37,8 @@ pub use address::{
 };
 pub use command::{
     build_files_from_write_script, build_rsync_command, decode_files_from_write_script,
-    encode_files_from_zero, filter_files_from_entries, temp_dir_for_task, validate_relative_entry,
-    validate_task_tag, PlannedSourceItem, RsyncCommandParams, RsyncPassMode, RsyncPreserveOptions,
-    DEFAULT_RSYNC_IO_TIMEOUT_SECS,
+    encode_files_from_zero, files_from_entries, temp_dir_for_task, validate_relative_entry,
+    validate_task_tag, RsyncCommandParams, RsyncPreserveOptions, DEFAULT_RSYNC_IO_TIMEOUT_SECS,
 };
 pub use conflict::{
     ensure_direct_not_into_self, format_human_bytes, nested_type_conflicts_reason,
@@ -53,16 +52,14 @@ pub use ledger::{
     CompletionLedger, EntryKindTag, ExistingFilePolicy, FileStamp, LedgerRecord, PreTargetRecord,
     RetryReconcilePlan, TargetAnomaly, TargetAnomalyKind,
 };
+pub use ops::{decode_land_script, DecodedLandItem};
 pub use probe::{
     classify_ssh_probe_error, confirm_route_identity, parse_rsync_version, probe_direct_route,
     probe_direct_route_with_budget, resolve_direct_route, DirectConfirmError, DirectDirection,
     DirectEndpointSpec, DirectProbeOutcome, DirectProbeReport, DirectRoute, DirectRouteCache,
     DirectionAttempt, HostPrerequisites, RsyncVersion, DIRECT_CACHE_TTL, DIRECT_PROBE_BUDGET,
 };
-pub use progress::{
-    classify_rsync_exit, unescape_rsync_out_format, ProgressFrame, ProgressStreamEvent,
-    ProgressStreamParser,
-};
+pub use progress::{classify_rsync_exit, ProgressFrame, ProgressStreamEvent, ProgressStreamParser};
 pub use session::{
     stop_task_processes_on_host, DirectCopySession, DirectJobSnapshot, DirectJobState,
     DirectTransferInput, ProcessStopStatus, RemoteTreeEntry, DEFAULT_TERM_GRACE,

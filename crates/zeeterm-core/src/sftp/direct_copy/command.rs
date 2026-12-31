@@ -1,6 +1,6 @@
 //! P2 `rsync` 命令生成、`--files-from` + `--from0` 清单编码及保留权限目录过滤。
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use crate::error::{reason_keys as rk, Reason};
 use crate::sftp::direct_copy::address::validate_username;
@@ -19,24 +19,6 @@ pub const DIRECT_TEMP_DIR_PREFIX: &str = ".zeeterm-direct-tmp-";
 pub struct RsyncPreserveOptions {
     pub preserve_mtime: bool,
     pub preserve_permissions: bool,
-}
-
-/// 单趟 `rsync` 对目标同名文件的策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RsyncPassMode {
-    /// 普通模式（目标本不存在，或按默认行为写入）。
-    Normal,
-    /// 「合并，同名文件跳过」：`--ignore-existing`。
-    IgnoreExisting,
-    /// 「覆盖」或重试时重传源已修改的旧文件：`--ignore-times`（不带 `--ignore-existing`）。
-    IgnoreTimes,
-}
-
-/// 待列入 `--files-from` 的源侧相对条目（相对 `source_root`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedSourceItem {
-    pub rel_path: String,
-    pub is_dir: bool,
 }
 
 fn unsafe_filename(detail_zh: impl Into<String>, detail_en: &str) -> Reason {
@@ -135,44 +117,21 @@ pub fn validate_relative_entry(rel: &str) -> Result<(), Reason> {
     Ok(())
 }
 
-/// 生成实际写入 `--files-from` 的条目列表（P2「命令」与 P0 第 10 项）：
-/// - 已有目标目录（`existing_target_dirs`）**一律不放进列表**（结合 `-d --no-implied-dirs`，
-///   即使开启 `-p` 保留权限，目标端已有目录的 `0750` 权限、所有者和修改时间也绝不会被源目录覆盖）；
-/// - 只保留要传的普通文件，以及目标端尚不存在、需要新建的目录（按父目录在前、子项在后的稳定顺序排列）。
-pub fn filter_files_from_entries(
-    items: &[PlannedSourceItem],
-    existing_target_dirs: &HashSet<String>,
-    _preserve_permissions: bool,
-) -> Vec<String> {
-    let mut dirs: Vec<String> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for item in items {
-        let clean = item.rel_path.trim_end_matches('/').to_owned();
-        if clean.is_empty() {
-            continue;
-        }
-        if item.is_dir {
-            if existing_target_dirs.contains(&clean) {
-                continue;
-            }
-            if seen.insert(clean.clone()) {
-                dirs.push(clean);
-            }
-        } else if seen.insert(clean.clone()) {
-            files.push(clean);
+/// 生成写入 `--files-from` 的条目：先列出这些文件的所有上级目录（父目录在前），再列文件。
+///
+/// 配合 `-d --no-implied-dirs`，目录只会建在暂存目录里，碰不到目标上已有的目录。
+pub fn files_from_entries(files: &[String]) -> Vec<String> {
+    let mut dirs: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for file in files {
+        for (pos, _) in file.match_indices('/') {
+            let dir = &file[..pos];
+            dirs.insert((dir.matches('/').count(), dir));
         }
     }
-
-    // 父目录排在子目录与子文件之前，配合 `-d --no-implied-dirs` 逐级新建目录并应用源目录权限。
-    dirs.sort_by(|a, b| {
-        let depth_a = a.bytes().filter(|&c| c == b'/').count();
-        let depth_b = b.bytes().filter(|&c| c == b'/').count();
-        depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
-    });
-    dirs.extend(files);
-    dirs
+    dirs.into_iter()
+        .map(|(_, dir)| dir.to_owned())
+        .chain(files.iter().cloned())
+        .collect()
 }
 
 /// 将相对路径清单编码为 `--files-from` + `--from0` 使用的 `\0` 分隔字节流。
@@ -281,7 +240,8 @@ pub struct RsyncCommandParams {
     /// 执行机上的 `0600` `--files-from` 清单文件路径。
     pub runner_files_from_path: String,
     pub preserve: RsyncPreserveOptions,
-    pub pass_mode: RsyncPassMode,
+    /// 覆盖已有文件时，拿目标端这个目录下的旧文件做差量的参照（只读，不会写它）。
+    pub delta_basis_root: Option<String>,
     pub io_timeout_secs: u32,
 }
 
@@ -340,7 +300,8 @@ pub fn build_rsync_command(params: &RsyncCommandParams) -> Result<String, Reason
         format!("--timeout={timeout_secs}"),
         "--info=progress2".to_owned(),
         "--outbuf=N".to_owned(),
-        format!("--out-format={}", shell_quote("__ZT_OUT=%n")),
+        // 暂存目录里的目录自己总要能写、能删，源目录是只读的也一样。
+        "--chmod=Du+rwx".to_owned(),
     ];
 
     if params.preserve.preserve_mtime {
@@ -350,10 +311,11 @@ pub fn build_rsync_command(params: &RsyncCommandParams) -> Result<String, Reason
         args.push("-p".to_owned());
         args.push("--chmod=ug-s,-t".to_owned());
     }
-    match params.pass_mode {
-        RsyncPassMode::Normal => {}
-        RsyncPassMode::IgnoreExisting => args.push("--ignore-existing".to_owned()),
-        RsyncPassMode::IgnoreTimes => args.push("--ignore-times".to_owned()),
+    if let Some(basis) = &params.delta_basis_root {
+        validate_absolute_remote_path(basis, "delta basis")?;
+        // `--ignore-times`：大小和时间都一样也照传，不会因为和旧文件相同就不放进暂存目录。
+        args.push("--ignore-times".to_owned());
+        args.push(format!("--compare-dest={}", shell_quote(basis)));
     }
 
     args.push(format!(
@@ -448,7 +410,7 @@ mod tests {
                 preserve_mtime: true,
                 preserve_permissions: true,
             },
-            pass_mode: RsyncPassMode::IgnoreTimes,
+            delta_basis_root: Some("/data/target's dir/$(nope)".to_owned()),
             io_timeout_secs: 30,
         })
         .expect("build rsync command");
@@ -463,11 +425,11 @@ mod tests {
             "--timeout=30",
             "--info=progress2",
             "--outbuf=N",
-            "--out-format='__ZT_OUT=%n'",
+            "--chmod=Du+rwx",
             "-t",
             "-p",
             "--chmod=ug-s,-t",
-            "--ignore-times",
+            "--ignore-times --compare-dest='/data/target'\\''s dir/$(nope)'",
             "--from0",
             "--rsync-path='env ZT_TASK=zt_u80_task01 rsync'",
             "[2001:db8::9]:/data/target'\\''s dir/$(nope)/'",
@@ -498,44 +460,22 @@ mod tests {
     }
 
     #[test]
-    fn preserve_permissions_excludes_existing_target_dirs_and_orders_new_dirs_parent_first() {
-        let items = vec![
-            PlannedSourceItem {
-                rel_path: "existing".to_owned(),
-                is_dir: true,
-            },
-            PlannedSourceItem {
-                rel_path: "existing/new_sub/deep".to_owned(),
-                is_dir: true,
-            },
-            PlannedSourceItem {
-                rel_path: "existing/new_sub".to_owned(),
-                is_dir: true,
-            },
-            PlannedSourceItem {
-                rel_path: "existing/file1.txt".to_owned(),
-                is_dir: false,
-            },
-            PlannedSourceItem {
-                rel_path: "existing/new_sub/deep/file2.txt".to_owned(),
-                is_dir: false,
-            },
-        ];
-        let mut existing = HashSet::new();
-        existing.insert("existing".to_owned());
-
-        let filtered = filter_files_from_entries(&items, &existing, true);
-        assert!(
-            !filtered.contains(&"existing".to_owned()),
-            "已有目录绝不能进入列表（否则 -p 会改掉它的 0750 权限）"
-        );
+    fn files_from_lists_every_parent_directory_before_its_children() {
+        let files = [
+            "existing/file1.txt",
+            "existing/new_sub/deep/file2.txt",
+            "top.txt",
+        ]
+        .map(str::to_owned);
         assert_eq!(
-            filtered,
-            vec![
-                "existing/new_sub".to_owned(),
-                "existing/new_sub/deep".to_owned(),
-                "existing/file1.txt".to_owned(),
-                "existing/new_sub/deep/file2.txt".to_owned(),
+            files_from_entries(&files),
+            [
+                "existing",
+                "existing/new_sub",
+                "existing/new_sub/deep",
+                "existing/file1.txt",
+                "existing/new_sub/deep/file2.txt",
+                "top.txt",
             ]
         );
     }

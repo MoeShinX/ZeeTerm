@@ -961,7 +961,6 @@ pub mod keys {
         DIRECT_VERIFY_COUNT_SIZE_SUMMARY = "direct.verify_count_size_summary";
         DIRECT_UNAUTHORIZED_TARGET = "direct.unauthorized_target";
         DIRECT_NO_LN_T = "direct.no_ln_t";
-        DIRECT_LINK_UNSUPPORTED = "direct.link_unsupported";
         DIRECT_NESTED_TYPE_CONFLICTS = "direct.nested_type_conflicts";
         DIRECT_TEMP_CLEANUP_FAILED = "direct.temp_cleanup_failed";
         DIRECT_RUNNER_PREP_FAILED = "direct.runner_prep_failed";
