@@ -11,9 +11,11 @@ pub const MAX_PROXY_JUMP_HOPS: usize = 10;
 /// 生成写入执行机 `0600` 临时文件的 SSH 配置内容（P1 第 4 条）。
 ///
 /// OpenSSH 配置按「先出现者生效」规则取值：
-/// - 10 项安全参数写在文件最前面，任何跳板机（`ProxyJump` 会把 `-F` 传给每一跳）和用户的
+/// - 10 项安全参数和 2 项保活参数写在文件最前面，任何跳板机（`ProxyJump` 会把 `-F` 传给每一跳）和用户的
 ///   `~/.ssh/config`、`/etc/ssh/ssh_config` 都无法把 `StrictHostKeyChecking` 降成 `accept-new` / `no`，
 ///   也无法打开 `CheckHostIP`、`UpdateHostKeys`、`ForwardAgent`、`PermitLocalCommand` 或连接复用；
+/// - 保活参数让 `ssh` 在链路断开约 45 秒后自己退出。不能只靠 `rsync --timeout`：目标拉源时它只看写得出去
+///   写不出去，断了的链路照样能往本机缓冲里写，会一直等到 TCP 超时；
 /// - 后面依次 `Include ~/.ssh/config` 与 `Include /etc/ssh/ssh_config`，保留用户的别名、`ProxyJump`
 ///   跳板机和 `IdentityFile` 密钥设置。
 pub fn build_temp_ssh_config() -> &'static str {
@@ -28,6 +30,8 @@ pub fn build_temp_ssh_config() -> &'static str {
         "ControlMaster no\n",
         "ControlPath none\n",
         "CheckHostIP no\n",
+        "ServerAliveInterval 15\n",
+        "ServerAliveCountMax 3\n",
         "Include ~/.ssh/config\n",
         "Include /etc/ssh/ssh_config\n",
     )

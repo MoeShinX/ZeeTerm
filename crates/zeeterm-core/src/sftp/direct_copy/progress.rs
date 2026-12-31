@@ -316,6 +316,12 @@ pub fn classify_rsync_exit(
                 .with("detail", detail))
             }
         }
+        // `ssh` 保活没有回应时自己退出，报 `Timeout, server <主机> not responding.`。
+        Some(code @ (12 | 255)) if stderr_tail.contains("not responding") => Err(Reason::new(
+            rk::DIRECT_RSYNC_TIMEOUT,
+            format!("服务器之间的传输链路超时无响应（rsync 退出码 {code}）"),
+        )
+        .with("code", code)),
         Some(12) => {
             let detail = summarize_stderr_lines(stderr_tail, 3);
             Err(Reason::new(
@@ -486,6 +492,12 @@ mod tests {
 
         let timeout_err = classify_rsync_exit(Some(30), "io timeout", false).unwrap_err();
         assert_eq!(timeout_err.key(), rk::DIRECT_RSYNC_TIMEOUT);
+        for code in [12, 255] {
+            let stderr =
+                "Timeout, server 192.0.2.10 not responding.\r\nrsync error: unexplained error";
+            let dead_link = classify_rsync_exit(Some(code), stderr, false).unwrap_err();
+            assert_eq!(dead_link.key(), rk::DIRECT_RSYNC_TIMEOUT);
+        }
 
         let prep_err = classify_rsync_exit(Some(93), "", false).unwrap_err();
         assert_eq!(prep_err.key(), rk::DIRECT_RUNNER_PREP_FAILED);

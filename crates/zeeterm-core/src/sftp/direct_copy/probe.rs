@@ -1903,6 +1903,8 @@ mod tests {
             "ControlMaster no",
             "ControlPath none",
             "CheckHostIP no",
+            "ServerAliveInterval 15",
+            "ServerAliveCountMax 3",
             "Include ~/.ssh/config",
             "Include /etc/ssh/ssh_config",
         ];
