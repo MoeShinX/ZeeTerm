@@ -887,17 +887,17 @@ fn parse_stage_idents(raw: &[u8]) -> Option<HashMap<String, StagedIdent>> {
     }
     let text = std::str::from_utf8(raw.strip_suffix(b"\0")?).ok()?;
     let fields: Vec<&str> = text.split('\0').collect();
-    if !fields.len().is_multiple_of(5) {
+    let (records, []) = fields.as_chunks::<5>() else {
         return None;
-    }
-    for rec in fields.chunks_exact(5) {
+    };
+    for [dev, ino, size, mtime, rel] in records {
         out.insert(
-            rec[4].to_owned(),
+            (*rel).to_owned(),
             StagedIdent {
-                dev: rec[0].parse().ok()?,
-                ino: rec[1].parse().ok()?,
-                size: rec[2].parse().ok()?,
-                mtime: parse_sec_nsec(rec[3])?,
+                dev: dev.parse().ok()?,
+                ino: ino.parse().ok()?,
+                size: size.parse().ok()?,
+                mtime: parse_sec_nsec(mtime)?,
             },
         );
     }
