@@ -1,6 +1,7 @@
 //! 真实 POSIX `sh` 测试辅助器（H6 / H7 / H8 / H17）：
 //! 把生产代码生成的脚本原封不动通过 `script_stdin` 喂给本机真实的 `sh -s`（含真实 `find`、`ln`、`kill`、`printf`）执行。
 //! - Linux 上必须存在 `/bin/sh`，找不到直接测试失败（严禁静默跳过）；
+//! - macOS 上跳过：这些脚本只在 Linux 服务器上运行，要用 GNU `find` / `ln` / `mv` 和 `/proc`；
 //! - Windows 上优先查找 Git for Windows 的 POSIX `sh.exe`（并注入 `/usr/bin:/bin` 与 `MSYS=winsymlinks:sys`），
 //!   仅当机器上完全没有 POSIX `sh` 时才打印明确跳过信息。
 
@@ -16,6 +17,10 @@ use crate::ssh::connection::{script_stdin, ExecCapture, ExecStreamCapture, ExecS
 use crate::ssh::BoxFuture;
 
 pub(crate) fn find_posix_sh() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        println!("SKIP real-sh test on macOS: scripts target Linux servers (GNU tools, /proc)");
+        return None;
+    }
     if cfg!(unix) {
         let p = PathBuf::from("/bin/sh");
         if p.exists() {
