@@ -1966,24 +1966,22 @@ impl SftpDemo {
                 }
             }
             DirectEvent::ReadyToSwitchToRelay { id, warning } => {
-                let Some(ctrl) = self.direct_jobs.remove(&id) else {
+                if !self.start_relay_for_direct_job(id, cx) {
+                    // 直传那边已经停干净了，中转没能开始：这一行留着，可以重试或再点一次。
+                    if let Some(meta) = super::transfer::find_row(&mut self.transfers, id)
+                        .and_then(|row| row.direct.as_mut())
+                    {
+                        meta.switching_to_relay = false;
+                        meta.temp_dir_prepared = warning.is_some();
+                    }
+                    self.sync_install_state();
+                    cx.notify();
                     return;
-                };
-                self.transfers.retain(|r| r.id != id);
-                self.queue_expanded_history.remove(&id);
-                self.sync_install_state();
+                }
                 match warning {
                     Some(w) => self.warn(reason_text(&w)),
                     None => self.say(t(DirectUiMsg::StatusSwitchedToRelay)),
                 }
-                self.start_paste(
-                    ctrl.items,
-                    Side::Remote,
-                    ctrl.target_dir,
-                    ctrl.source_clip,
-                    true,
-                    cx,
-                );
             }
             DirectEvent::SwitchToRelayBlocked { id, snapshot } => {
                 let mut warn_msg = t(DirectUiMsg::StatusBlockedWhileUnknown).to_owned();
@@ -2251,20 +2249,7 @@ impl SftpDemo {
             .and_then(|r| r.direct.as_ref())
             .is_some_and(|m| m.remote_started || m.temp_dir_prepared);
         if !needs_remote_cleanup && !ctrl.has_attempted_transfer {
-            let Some(ctrl) = self.direct_jobs.remove(&id) else {
-                return;
-            };
-            self.transfers.retain(|r| r.id != id);
-            self.queue_expanded_history.remove(&id);
-            self.sync_install_state();
-            self.start_paste(
-                ctrl.items,
-                Side::Remote,
-                ctrl.target_dir,
-                ctrl.source_clip,
-                true,
-                cx,
-            );
+            self.start_relay_for_direct_job(id, cx);
             cx.notify();
             return;
         }
@@ -2317,6 +2302,35 @@ impl SftpDemo {
         cx.notify();
     }
 
+    /// 用本机中转重做一条直传任务。两边必须还是原来的服务器，中转受理了才去掉原来那一行；
+    /// 没受理时已经给出提示，原任务保留。
+    fn start_relay_for_direct_job(&mut self, id: TransferId, cx: &mut Context<Self>) -> bool {
+        let Some(ctrl) = self.direct_jobs.get(&id) else {
+            return false;
+        };
+        if slot_endpoint(&self.direct_endpoint, &ctrl.target_server_key).is_none() {
+            self.warn(t(SftpMsg::NotConnectedYet));
+            return false;
+        }
+        if weak_slot_endpoint(&ctrl.source_slot, &ctrl.source_server_key).is_none() {
+            self.warn(t(DirectUiMsg::MenuReasonSourceDisconnected));
+            return false;
+        }
+        let (items, target_dir, source) = (
+            ctrl.items.clone(),
+            ctrl.target_dir.clone(),
+            ctrl.source_clip.clone(),
+        );
+        if !self.start_paste(items, Side::Remote, target_dir, source, true, cx) {
+            return false;
+        }
+        self.direct_jobs.remove(&id);
+        self.transfers.retain(|r| r.id != id);
+        self.queue_expanded_history.remove(&id);
+        self.sync_install_state();
+        true
+    }
+
     /// 「无法直传」弹窗里用户主动点了「改用本机中转」。
     pub(super) fn confirm_direct_unavailable_relay(
         &mut self,
@@ -2326,16 +2340,30 @@ impl SftpDemo {
         let Some(Dialog::DirectUnavailable(d)) = self.dialog.take() else {
             return;
         };
-        self.focus_pane(Side::Remote, window, cx);
         if d.is_retry_after_attempt && self.direct_jobs.contains_key(&d.job_id) {
+            self.focus_pane(Side::Remote, window, cx);
             self.switch_direct_to_relay(d.job_id, cx);
             return;
         }
+        let started = self.start_paste(
+            d.items.clone(),
+            Side::Remote,
+            d.target_dir.clone(),
+            d.source_clip.clone(),
+            true,
+            cx,
+        );
+        if !started {
+            // 没能开始：弹窗留着，等能开始了再点。
+            self.dialog = Some(Dialog::DirectUnavailable(d));
+            cx.notify();
+            return;
+        }
+        self.focus_pane(Side::Remote, window, cx);
         self.direct_jobs.remove(&d.job_id);
         self.transfers.retain(|r| r.id != d.job_id);
         self.queue_expanded_history.remove(&d.job_id);
         self.sync_install_state();
-        self.start_paste(d.items, Side::Remote, d.target_dir, d.source_clip, true, cx);
         cx.notify();
     }
 

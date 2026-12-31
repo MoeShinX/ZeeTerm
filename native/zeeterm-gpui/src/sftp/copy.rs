@@ -149,6 +149,8 @@ impl SftpDemo {
     }
 
     /// 真正发起一次粘贴（首次、或者 `cp` 失败后点"改为经本机中转重试"都走这里）。
+    ///
+    /// 返回是否已经受理。没受理时只弹了提示，什么都没开始，调用方不能丢掉用来重来的信息。
     pub(super) fn start_paste(
         &mut self,
         items: Vec<ClipItem>,
@@ -157,10 +159,11 @@ impl SftpDemo {
         source: ClipSource,
         force_relay: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.busy.is_some() {
             // 提示条只有一条：服务器上正在压缩 / 解压 / 复制时不再开始，免得盖掉它的取消按钮。
-            return self.warn(t(SftpMsg::OpsServerBusy));
+            self.warn(t(SftpMsg::OpsServerBusy));
+            return false;
         }
         let (Some(browse), Some(factory), Some(engine), Some(endpoints), Some(resolver)) = (
             self.channel.clone(),
@@ -169,13 +172,15 @@ impl SftpDemo {
             self.endpoints.clone(),
             self.resolver.clone(),
         ) else {
-            return self.warn(t(SftpMsg::NotConnectedYet));
+            self.warn(t(SftpMsg::NotConnectedYet));
+            return false;
         };
         let Ok(runtime) = runtime() else {
-            return self.warn(t(SftpMsg::OpsNoRuntime));
+            self.warn(t(SftpMsg::OpsNoRuntime));
+            return false;
         };
         let Some((op, cancel)) = self.begin_busy(BusyKind::Paste) else {
-            return;
+            return false;
         };
         if let Some(busy) = self.busy.as_mut() {
             busy.local = side == Side::Local;
@@ -228,6 +233,7 @@ impl SftpDemo {
             });
         });
         cx.notify();
+        true
     }
 
     /// 粘贴做完了：排进引擎的任务建成队列里的行，结果写进状态栏，`cp` 失败的给"改为经本机中转重试"。
@@ -327,14 +333,17 @@ impl SftpDemo {
         let Some(retry) = self.paste_retry.take() else {
             return;
         };
-        self.start_paste(
-            retry.items,
+        let started = self.start_paste(
+            retry.items.clone(),
             retry.side,
-            retry.target_dir,
-            retry.source,
+            retry.target_dir.clone(),
+            retry.source.clone(),
             true,
             cx,
         );
+        if !started {
+            self.paste_retry = Some(retry);
+        }
     }
 
     pub(super) fn dismiss_paste_retry(&mut self, cx: &mut Context<Self>) {

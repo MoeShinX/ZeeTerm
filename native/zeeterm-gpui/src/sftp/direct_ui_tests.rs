@@ -2833,3 +2833,76 @@ fn ui_overwrite_is_ignored_on_a_renamed_destination_prompt(cx: &mut TestAppConte
     );
     assert_eq!(h.host_left.rsync_runs.load(Ordering::SeqCst), 0);
 }
+
+#[::gpui::test]
+fn review3_l6_relay_refused_when_busy_keeps_retryable_job(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-l6-l"),
+        InProcServer::start("u80-l6-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "l6.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("l6.bin");
+    h.wait("direct failed", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    let id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            v.switch_direct_to_relay(id, cx);
+            assert!(
+                v.begin_busy(super::archive_ui::BusyKind::Compress)
+                    .is_some()
+            );
+        });
+    });
+    h.wait("relay attempt finished or blocked", |r, _| {
+        !r.transfers
+            .iter()
+            .any(|row| row.id == id && row.direct.as_ref().is_some_and(|m| m.switching_to_relay))
+    });
+    let (job, rows) = h.read(|r, _| (r.direct_jobs.contains_key(&id), r.transfers.len()));
+    let copied = s_right.root.exists("l6.bin");
+    assert!(job && rows == 1 && !copied);
+    // 忙完以后再点一次就能中转过去
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            v.busy = None;
+            v.switch_direct_to_relay(id, cx);
+        });
+    });
+    h.wait("relay copied the file", |r, _| {
+        !r.direct_jobs.contains_key(&id) && s_right.root.exists("l6.bin")
+    });
+}
+
+/// 等清理的时候目标断开了：中转没能开始，原来那一行也要留着。
+#[::gpui::test]
+fn l6_relay_keeps_the_job_when_the_target_disconnects_meanwhile(cx: &mut TestAppContext) {
+    let (s_left, s_right) = (
+        InProcServer::start("u80-l6d-l"),
+        InProcServer::start("u80-l6d-r"),
+    );
+    let mut h = open_with_file(cx, &s_left, &s_right, "l6d.bin");
+    *h.host_left.mode.lock().unwrap() = UiFakeMode::FailMidTransfer;
+    h.click_direct_to_right("l6d.bin");
+    h.wait("direct failed", |r, _| {
+        matches!(review_state(r), Some(DirectJobState::NeedsAttention(_)))
+    });
+    let id = h.read(|r, _| r.transfers[0].id);
+    let right = h.right.clone();
+    h.cx.update(|_, cx| {
+        right.update(cx, |v, cx| {
+            v.switch_direct_to_relay(id, cx);
+            *v.direct_endpoint.lock().unwrap() = None;
+        });
+    });
+    h.wait("relay refused", |r, _| {
+        r.transfers
+            .iter()
+            .any(|row| row.id == id && row.direct.as_ref().is_some_and(|m| !m.switching_to_relay))
+    });
+    assert!(h.read(|r, _| r.direct_jobs.contains_key(&id)));
+    assert!(!s_right.root.exists("l6d.bin"));
+}
