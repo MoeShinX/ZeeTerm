@@ -1319,6 +1319,12 @@ async fn run_exec(
     })
 }
 
+/// 脚本已经退出、通道却没关时，最后一次收到数据之后再等多久。
+///
+/// 脚本启动的程序可能比脚本活得久，并且占着输出不放：链路断了以后 rsync 超时退出，
+/// 跳板机那一级的 `ssh -W` 还在等 TCP 超时。一直等通道关闭，任务会停在「传输中」十几分钟以上。
+const STREAM_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
 /// 流式执行：每收到一块数据立即回调 `on_chunk`，内存里只保留最后 `tail_cap` 字节。
 async fn run_exec_streaming(
     mut channel: Channel<client::Msg>,
@@ -1342,10 +1348,18 @@ async fn run_exec_streaming(
     let mut stdout_total = 0u64;
     let mut stderr_total = 0u64;
     let mut exit_code = None;
+    let mut exited_at: Option<Instant> = None;
+    let mut lingering = false;
     let mut cancelled = false;
     let timed_out = loop {
         if stopped.is_some_and(|stopped| stopped()) {
             cancelled = true;
+            break false;
+        }
+        let grace_left = exited_at
+            .map(|at| STREAM_EXIT_DRAIN_GRACE.saturating_sub(at.max(last_activity).elapsed()));
+        if grace_left.is_some_and(|left| left.is_zero()) {
+            lingering = true;
             break false;
         }
         let slice = match idle_timeout {
@@ -1368,8 +1382,11 @@ async fn run_exec_streaming(
                 }
             }
         };
+        let slice = grace_left.map_or(slice, |left| slice.min(left));
         match timeout(slice, channel.wait()).await {
-            Err(_) if stopped.is_some() || idle_timeout.is_none() => continue,
+            Err(_) if stopped.is_some() || idle_timeout.is_none() || exited_at.is_some() => {
+                continue
+            }
             Err(_) => break true,
             Ok(Some(event)) => match event {
                 russh::ChannelMsg::Data { ref data } => {
@@ -1390,7 +1407,9 @@ async fn run_exec_streaming(
                 }
                 russh::ChannelMsg::ExitStatus { exit_status } => {
                     exit_code = Some(exit_status);
+                    exited_at = Some(Instant::now());
                 }
+                russh::ChannelMsg::ExitSignal { .. } => exited_at = Some(Instant::now()),
                 russh::ChannelMsg::Eof => {}
                 russh::ChannelMsg::Close => break false,
                 _ => {}
@@ -1398,7 +1417,7 @@ async fn run_exec_streaming(
             Ok(None) => break false,
         }
     };
-    if timed_out || cancelled {
+    if timed_out || cancelled || lingering {
         let _ = channel.close().await;
     }
 
