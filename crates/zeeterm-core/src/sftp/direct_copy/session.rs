@@ -506,7 +506,7 @@ struct StageLimits {
 }
 
 const STAGE_LIMITS: StageLimits = StageLimits {
-    files: 5_000,
+    files: 20_000,
     bytes: 2 * 1024 * 1024 * 1024,
 };
 
