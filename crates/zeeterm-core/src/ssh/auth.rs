@@ -3,17 +3,16 @@
 //! 只试服务器声明支持的方法（russh 认证失败时会带回剩余可用方法），每一步的网络
 //! 往返都有超时；等用户输入的时间不算在超时里（提问走 [`Interactor`]）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{
-    decode_secret_key, load_secret_key, Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg,
-};
+use russh::keys::{decode_secret_key, Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use russh::{MethodKind, MethodSet};
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::error::{reason_keys as rk, AuthCauses, Reason, ZeetermError};
 use crate::model::AuthMethod;
@@ -583,28 +582,25 @@ fn hash_for_key(
     }
 }
 
-/// 第一次读私钥失败，是不是只因为「钥匙加了密、而没存口令」。
+/// 不带口令读不出来的私钥，是不是因为它加了密（接下来该问口令）。
 ///
-/// 只有这种情况，接下来问口令才是「本来就缺这项」；存了口令还打不开、文件读不到、
-/// 内容坏了，都是凭据本身有问题。OpenSSH 格式没口令时报 `KeyIsEncrypted`；PKCS#8 / PEM / PPK
-/// 加密的钥匙没口令时报的是普通解析错误，只能看文本头认出来。
-fn only_the_passphrase_is_missing(
-    source: &KeySource,
-    saved: Option<&str>,
-    first_error: &russh::keys::Error,
-) -> bool {
-    if saved.is_some() {
-        return false;
+/// `bare_error` 是不带口令去读得到的错误。OpenSSH 格式和 RSA 的传统 PEM 报 `KeyIsEncrypted`；
+/// PKCS#8 / PPK 报的是普通解析错误，只能看文本头认出来。文件头说加了密、但 base64 已经坏了的，
+/// 给什么口令都读不出，不算。
+fn needs_passphrase(text: &str, bare_error: &russh::keys::Error) -> bool {
+    match bare_error {
+        russh::keys::Error::KeyIsEncrypted => true,
+        russh::keys::Error::Decode(_) => false,
+        _ => key_text_is_encrypted(text),
     }
-    if matches!(first_error, russh::keys::Error::KeyIsEncrypted) {
-        return true;
-    }
-    match source {
-        KeySource::File { path, .. } => std::fs::read_to_string(path)
-            .map(|text| key_text_is_encrypted(&text))
-            .unwrap_or(false),
-        KeySource::Inline { pem, .. } => key_text_is_encrypted(pem),
-    }
+}
+
+/// 加了密的传统 PEM 里，russh 只解得开 RSA + AES-128-CBC 这一种（`ssh-keygen -m PEM` 写出来的就是它）；
+/// 别的给对了口令也打不开。
+fn legacy_encryption_unsupported(text: &str) -> bool {
+    text.contains("Proc-Type: 4,ENCRYPTED")
+        && !(text.contains(concat!("-----BEGIN RSA ", "PRIVATE KEY-----"))
+            && text.contains("DEK-Info: AES-128-CBC,"))
 }
 
 /// 私钥文本自己声明了加密：PKCS#8 `ENCRYPTED PRIVATE KEY`、传统 PEM 的 `Proc-Type: 4,ENCRYPTED`、
@@ -619,69 +615,135 @@ pub(crate) fn key_text_is_encrypted(text: &str) -> bool {
         })
 }
 
-/// 读私钥；口令不够（或者不对）就问用户。
+/// 私钥文件读不出来：带上路径说清是哪种情况，用户才知道该去重新选文件还是去接网络。
+fn key_file_error(path: &Path, err: &std::io::Error) -> ZeetermError {
+    let shown = path.display();
+    // ERROR_BAD_NETPATH / ERROR_BAD_NET_NAME：标准库也归成 `NotFound`，其实是共享连不上，文件未必没了。
+    let share_unreachable = cfg!(windows) && matches!(err.raw_os_error(), Some(53 | 67));
+    let (key, zh) = match err.kind() {
+        std::io::ErrorKind::NotFound if !share_unreachable => (
+            rk::KEY_FILE_NOT_FOUND,
+            format!(
+                "在这台电脑上找不到私钥文件 {shown}，它可能被移走了，或者所在的磁盘没有连上。请在凭据里重新选择密钥文件（{err}）"
+            ),
+        ),
+        std::io::ErrorKind::PermissionDenied => (
+            rk::KEY_FILE_DENIED,
+            format!(
+                "没有权限读取私钥文件 {shown}。请检查文件权限，或在凭据里重新选择密钥文件（{err}）"
+            ),
+        ),
+        _ => (
+            rk::KEY_FILE_UNREADABLE,
+            format!(
+                "读不了私钥文件 {shown}。请检查它所在的位置（例如网络共享）现在能不能访问，或在凭据里重新选择密钥文件（{err}）"
+            ),
+        ),
+    };
+    ZeetermError::KeyLoad(Reason::new(key, zh).with("path", shown).with("cause", err))
+}
+
+/// 私钥内容认不出来（不是私钥、坏了、不支持的格式）。
+fn key_format_error(source: &KeySource, cause: &dyn std::fmt::Display) -> ZeetermError {
+    let reason = match source {
+        KeySource::File { path, .. } => Reason::new(
+            rk::KEY_FILE_FORMAT_BAD,
+            format!(
+                "{} 不是能识别的私钥文件，可能选错了文件（比如选成了 .pub 公钥）或者内容已经损坏。请在凭据里重新选择密钥文件（{cause}）",
+                path.display()
+            ),
+        )
+        .with("path", path.display()),
+        KeySource::Inline { .. } => Reason::new(
+            rk::KEY_VAULT_FORMAT_BAD,
+            format!("凭据里保存的私钥内容无法识别，可能不完整或者已经损坏。请重新导入私钥（{cause}）"),
+        ),
+    };
+    ZeetermError::KeyLoad(reason.with("cause", cause))
+}
+
+/// 读出私钥的文本。网络路径连不上时系统要等很久才报错，所以放到阻塞线程里读，不占住连接用的线程。
+async fn key_text(source: &KeySource) -> Result<Zeroizing<String>, ZeetermError> {
+    let path = match source {
+        KeySource::Inline { pem, .. } => return Ok(Zeroizing::new(pem.clone())),
+        KeySource::File { path, .. } => path,
+    };
+    let target = path.clone();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(target))
+        .await
+        .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+        .map_err(|err| key_file_error(path, &err))?;
+    String::from_utf8(bytes)
+        .map(Zeroizing::new)
+        .map_err(|err| key_format_error(source, &err.utf8_error()))
+}
+
+/// 读私钥。只有确认私钥加了密，而口令没存或者存的不对，才问用户；文件读不到、内容认不出来直接报错，
+/// 不然用户会被要求输入一个根本不存在的口令。
 async fn load_key(
     source: &KeySource,
     target: &str,
     interactor: &Arc<dyn Interactor>,
     outcome: &mut AuthOutcome,
 ) -> Result<PrivateKey, ZeetermError> {
-    type Loader = Box<dyn Fn(Option<&str>) -> Result<PrivateKey, russh::keys::Error> + Send>;
+    let text = key_text(source).await?;
+    let (KeySource::File { passphrase, .. } | KeySource::Inline { passphrase, .. }) = source;
 
-    let (load, passphrase): (Loader, Option<String>) = match source {
-        KeySource::File { path, passphrase } => {
-            let path = path.clone();
-            (
-                Box::new(move |pass| load_secret_key(&path, pass)),
-                passphrase.clone(),
-            )
-        }
-        KeySource::Inline { pem, passphrase } => {
-            let pem = pem.clone();
-            (
-                Box::new(move |pass| decode_secret_key(&pem, pass)),
-                passphrase.clone(),
-            )
-        }
-    };
-
-    match load(passphrase.as_deref()) {
+    // 先不带口令读：没加密的私钥到这里就成了，哪怕凭据里多填了口令（PKCS#8 带着口令去读反而会失败）。
+    let bare_error = match decode_secret_key(&text, None) {
         Ok(key) => {
             info!(algorithm = %key.algorithm(), "私钥已读入");
-            Ok(key)
+            return Ok(key);
         }
-        Err(first_error) => {
-            // 保险库里的口令没有或者不对：问用户，答完再试一次
-            debug!(error = %first_error, "私钥第一次读取失败，问用户要口令");
-            if !only_the_passphrase_is_missing(source, passphrase.as_deref(), &first_error) {
-                // 存的口令不对、文件读不到、钥匙坏了：这不是「没填口令」，问口令只是兜底重试。
+        Err(err) => err,
+    };
+    if legacy_encryption_unsupported(&text) {
+        return Err(ZeetermError::KeyLoad(Reason::new(
+            rk::KEY_ENCRYPTION_UNSUPPORTED,
+            "这把私钥用的旧式 PEM 加密方式不受支持，输入口令也打不开。请先用 ssh-keygen -p -f <私钥文件> 把它转成 OpenSSH 格式，再重新选择或导入",
+        )));
+    }
+    if !needs_passphrase(&text, &bare_error) {
+        return Err(key_format_error(source, &bare_error));
+    }
+
+    if let Some(saved) = passphrase.as_deref().filter(|saved| !saved.is_empty()) {
+        match decode_secret_key(&text, Some(saved)) {
+            Ok(key) => {
+                info!(algorithm = %key.algorithm(), "私钥已读入");
+                return Ok(key);
+            }
+            Err(err) => {
+                debug!(error = %err, "存的口令打不开私钥，问用户");
+                // 存的口令不对：这不是「没填口令」，问口令只是兜底重试。
                 interactor.credential_rejected();
             }
-            let answers = interactor
-                .prompt(PromptRequest::single(
-                    PromptKind::Passphrase,
-                    target,
-                    "请输入私钥口令",
-                    true,
-                ))
-                .await
-                .ok_or(ZeetermError::Cancelled)?;
-            let secret = first_answer(&answers);
-            let key = load(Some(&secret)).map_err(|err| {
-                ZeetermError::KeyLoad(
-                    Reason::new(
-                        rk::KEY_PASSPHRASE_STILL_WRONG,
-                        format!("用这个口令还是打不开私钥：{err}"),
-                    )
-                    .with("cause", &err),
-                )
-            })?;
-            // 私钥能读出来说明口令是对的，认证失败也值得记下来
-            set_remembered(outcome, PromptKind::Passphrase, &answers);
-            info!(algorithm = %key.algorithm(), "私钥已读入");
-            Ok(key)
         }
     }
+
+    let answers = interactor
+        .prompt(PromptRequest::single(
+            PromptKind::Passphrase,
+            target,
+            "请输入私钥口令",
+            true,
+        ))
+        .await
+        .ok_or(ZeetermError::Cancelled)?;
+    let secret = first_answer(&answers);
+    let key = decode_secret_key(&text, Some(&secret)).map_err(|err| {
+        ZeetermError::KeyLoad(
+            Reason::new(
+                rk::KEY_PASSPHRASE_STILL_WRONG,
+                format!("用这个口令还是打不开私钥：{err}"),
+            )
+            .with("cause", &err),
+        )
+    })?;
+    // 私钥能读出来说明口令是对的，认证失败也值得记下来
+    set_remembered(outcome, PromptKind::Passphrase, &answers);
+    info!(algorithm = %key.algorithm(), "私钥已读入");
+    Ok(key)
 }
 
 /// 用户勾了"保存"就记下来，等认证成功之后由调用方落库。
@@ -919,12 +981,15 @@ mod tests {
         prompts: Mutex<Vec<PromptRequest>>,
         /// 回答时有没有勾「保存」（默认勾，和以前的测试一致）
         remember: bool,
+        /// [`Interactor::credential_rejected`] 被叫了几次
+        rejections: AtomicUsize,
     }
 
     impl MockInteractor {
         fn new(host_key_answer: HostKeyDecision, answers: Vec<Option<&str>>) -> Self {
             Self {
                 remember: true,
+                rejections: AtomicUsize::new(0),
                 host_key_answer,
                 host_key_asks: AtomicUsize::new(0),
                 answers: Mutex::new(
@@ -973,6 +1038,10 @@ mod tests {
                     Some(None) | None => None,
                 }
             })
+        }
+
+        fn credential_rejected(&self) {
+            self.rejections.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1123,6 +1192,294 @@ mod tests {
             !format!("{:?}", prompts[0]).contains(&path),
             "提问里不能带本机的私钥路径"
         );
+    }
+
+    #[tokio::test]
+    async fn review4_missing_key_file_does_not_need_a_passphrase() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("not-present");
+        let (result, mock, rejected) = load_from_file(&path, None, vec![None]).await;
+        assert!(mock.asked_kinds().is_empty(), "文件不存在不该问口令");
+        assert_eq!(rejected, 0);
+        let reason = key_load_reason(result);
+        assert_eq!(reason.key(), rk::KEY_FILE_NOT_FOUND, "{reason}");
+        assert!(
+            reason.zh().contains(&path.display().to_string()),
+            "要带上路径：{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn review4_invalid_unencrypted_text_does_not_need_a_passphrase() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("invalid");
+        std::fs::write(&path, "not a private key").unwrap();
+        // 存没存口令都一样：内容不是私钥，就不该提口令。
+        for saved in [None, Some("saved")] {
+            let (result, mock, _) = load_from_file(&path, saved, vec![None]).await;
+            assert!(mock.asked_kinds().is_empty(), "内容坏了不该问口令");
+            let reason = key_load_reason(result);
+            assert_eq!(reason.key(), rk::KEY_FILE_FORMAT_BAD, "{reason}");
+            assert!(
+                reason.zh().contains(&path.display().to_string()),
+                "要带上路径：{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_text_is_a_format_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("binary");
+        std::fs::write(&path, [0x30, 0x82, 0xff, 0xfe, 0x00]).unwrap();
+        let (result, mock, _) = load_from_file(&path, None, vec![None]).await;
+        assert!(mock.asked_kinds().is_empty());
+        assert_eq!(key_load_reason(result).key(), rk::KEY_FILE_FORMAT_BAD);
+    }
+
+    #[tokio::test]
+    async fn a_bad_inline_key_is_a_format_error_without_a_prompt() {
+        let source = KeySource::Inline {
+            pem: "not a private key".to_owned(),
+            passphrase: None,
+        };
+        let (result, mock, _, _) = load_from(source, vec![None]).await;
+        assert!(mock.asked_kinds().is_empty());
+        assert_eq!(key_load_reason(result).key(), rk::KEY_VAULT_FORMAT_BAD);
+    }
+
+    #[test]
+    fn file_errors_are_told_apart() {
+        use std::io::{Error, ErrorKind};
+        let path = std::path::Path::new("/keys/id_ed25519");
+        let key_of = |err: Error| key_load_reason(Err(key_file_error(path, &err)));
+        let missing = key_of(Error::from(ErrorKind::NotFound));
+        assert_eq!(missing.key(), rk::KEY_FILE_NOT_FOUND);
+        let denied = key_of(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(denied.key(), rk::KEY_FILE_DENIED);
+        let other = key_of(Error::other("device gone"));
+        assert_eq!(other.key(), rk::KEY_FILE_UNREADABLE);
+        assert!(other.zh().contains("device gone"), "{other}");
+        for reason in [missing, denied, other] {
+            assert!(reason.zh().contains("/keys/id_ed25519"), "{reason}");
+        }
+    }
+
+    /// 标准库把「找不到网络路径 / 网络名」也归成 `NotFound`：那是共享连不上，不是文件没了。
+    #[cfg(windows)]
+    #[test]
+    fn an_unreachable_share_is_not_reported_as_a_missing_file() {
+        let path = std::path::Path::new(r"\\nas\keys\id_ed25519");
+        for code in [53, 67] {
+            let err = std::io::Error::from_raw_os_error(code);
+            let reason = key_load_reason(Err(key_file_error(path, &err)));
+            assert_eq!(reason.key(), rk::KEY_FILE_UNREADABLE, "{code}: {reason}");
+        }
+    }
+
+    /// 四种加密格式各一份，口令都是 [`RIGHT`]。传统 PEM 和 PPK 没有现成的导出函数，用的是专为测试生成、
+    /// 没在任何地方用过的钥匙；私钥头拆开写，免得被公开前的隐私扫描当成真的私钥。
+    fn encrypted_keys() -> Vec<(&'static str, String)> {
+        use russh::keys::ssh_key::LineEnding;
+        let key = crate::ssh::fake_server::ed25519_key();
+        let openssh = key
+            .encrypt(&mut rand::rng(), RIGHT)
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let mut pkcs8 = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, RIGHT.as_bytes(), 100, &mut pkcs8).unwrap();
+        vec![
+            ("OpenSSH", openssh),
+            ("PKCS#8", String::from_utf8(pkcs8).unwrap()),
+            ("传统 PEM", LEGACY_PEM.to_owned()),
+            ("PPK", PPK.to_owned()),
+        ]
+    }
+
+    const RIGHT: &str = "right-passphrase";
+
+    const LEGACY_PEM: &str = concat!(
+        "-----BEGIN RSA ",
+        "PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,14C7A02D0F34D17A53F5D0B784975FDE
+
+ULHdTOvAbrBNL/Y+2nXRkZJVZ8EfmAfOo1QTqDvJkLiqzyTpF26vz4pkVEntxdlP
+2fS8xS+3CrlYBnqFp+/IX+OWrO9cXyHeES1q6CC3p4YABZlNiErcnzEWFxGX6Iy8
+hZSaGwI4yVCUS3HlRd6PF52nfUO2o3Vb03xQM0gRkW0szvY/8JByI/caks126O5d
+UQwB937i3XQCVmNH3mgyjOjAgtzLfcRlj8VNILI6zA2nUy4V22ty5bsKX254+9lV
+XJ+e8v84YStNrN5K8wuxtUasRou6NRBN4vyErGHL7VVo+iCmS2eVuEradohwRenW
+Wl8lfuqqCdOFAIQ1/flTwLkWX8ZHacyFveV2GeTg6S5h9oCkrY8r72OGdiuzBQqv
+fc91zth2iRPBdDlEAhqOUmiPJ1otltdA9zsjktPfMacpeRcw8d+ukXiunlxZ8QWK
+g4zxJ2aPJZxo9NtKNryDbWP8813JUZn6do9MiTbnnPo9L8+6z4CMm6EXA6IsWI9T
+ZKyE3f7gD9fcCy9Z97xkTsgAszZyO1m8JkO8V+hMqvXxVF9D2izIkwzqxoBJYIgm
+eSRsvklwmtfUhOrL9QqrBt5WU8H70FkB1Ftg7LPW6hx9y20a/mW6+6iG0TmWyxh8
+6ctIzwf21byJjzy0KJ2LEnxfYprcLhNdAFfH/Dp9c/a354cMLcMt3e8bZ+y44qfF
+s3pBtFYTqmp6iDr2BtOzgnyFhMWJfWsGTnyPHeYdXQwtQzy9t5AczujhK3+RVgwJ
+YL1s7B1KzXEhIaGNlMky5LeVrkUBSV5Co9es1SF+/jU=
+-----END RSA ",
+        "PRIVATE KEY-----
+"
+    );
+
+    const PPK: &str = "\
+PuTTY-User-Key-File-3: ssh-ed25519
+Encryption: aes256-cbc
+Comment: test
+Public-Lines: 2
+AAAAC3NzaC1lZDI1NTE5AAAAIFW+CZhnYfBmy2FGbUIk6I6mXQO5LgRc9quOwLQo
+tPfH
+Key-Derivation: Argon2id
+Argon2-Memory: 64
+Argon2-Passes: 3
+Argon2-Parallelism: 1
+Argon2-Salt: 45394fcb33f5ed69842dc998fdcb2361
+Private-Lines: 1
++4kR00eAdFdaDiOs6oC97X1Ca1E8FGmYJ1YajRJADSVBORi4dX3UT66oH/pbrOUJ
+Private-MAC: 80336d568c4abd08faea601f9921ac6f68c58db0e23184dd640166b9424f16af
+";
+
+    #[tokio::test]
+    async fn every_encrypted_format_asks_when_no_passphrase_is_saved() {
+        for (format, pem) in encrypted_keys() {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: None,
+            };
+            let (result, mock, rejected, outcome) = load_from(source, vec![Some(RIGHT)]).await;
+            assert!(result.is_ok(), "{format}: {result:?}");
+            assert_eq!(mock.asked_kinds(), vec![PromptKind::Passphrase], "{format}");
+            assert_eq!(rejected, 0, "{format}：只是缺口令，不算凭据被拒");
+            assert_eq!(
+                outcome.remembered.map(|saved| saved.secret).as_deref(),
+                Some(RIGHT),
+                "{format}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_encrypted_format_asks_again_when_the_saved_passphrase_is_wrong() {
+        for (format, pem) in encrypted_keys() {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: Some("outdated".to_owned()),
+            };
+            let (result, mock, rejected, _) = load_from(source, vec![Some(RIGHT)]).await;
+            assert!(result.is_ok(), "{format}: {result:?}");
+            assert_eq!(mock.asked_kinds(), vec![PromptKind::Passphrase], "{format}");
+            assert_eq!(rejected, 1, "{format}：存的口令不对要报一次");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_encrypted_format_opens_silently_with_the_right_saved_passphrase() {
+        for (format, pem) in encrypted_keys() {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: Some(RIGHT.to_owned()),
+            };
+            let (result, mock, rejected, _) = load_from(source, Vec::new()).await;
+            assert!(result.is_ok(), "{format}: {result:?}");
+            assert!(mock.asked_kinds().is_empty(), "{format}");
+            assert_eq!(rejected, 0, "{format}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_encrypted_format_reports_a_wrong_answer_as_a_wrong_passphrase() {
+        for (format, pem) in encrypted_keys() {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: None,
+            };
+            let (result, _, _, outcome) = load_from(source, vec![Some("typo")]).await;
+            let reason = key_load_reason(result);
+            assert_eq!(reason.key(), rk::KEY_PASSPHRASE_STILL_WRONG, "{format}");
+            assert!(outcome.remembered.is_none(), "{format}：错的口令不能记下");
+        }
+    }
+
+    /// 凭据里多填了口令、钥匙其实没加密：PKCS#8 带着口令去读会报错，以前就会来问一个不存在的口令。
+    #[tokio::test]
+    async fn a_needless_saved_passphrase_does_not_block_an_unencrypted_key() {
+        use russh::keys::ssh_key::LineEnding;
+        let key = crate::ssh::fake_server::ed25519_key();
+        let mut pkcs8 = Vec::new();
+        russh::keys::encode_pkcs8_pem(&key, &mut pkcs8).unwrap();
+        for pem in [
+            String::from_utf8(pkcs8).unwrap(),
+            key.to_openssh(LineEnding::LF).unwrap().to_string(),
+        ] {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: Some("needless".to_owned()),
+            };
+            let (result, mock, rejected, _) = load_from(source, vec![None]).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(mock.asked_kinds().is_empty());
+            assert_eq!(rejected, 0);
+        }
+    }
+
+    /// 传统 PEM 只支持 RSA + AES-128-CBC：别的加密方式给对了口令也打不开，问了只会让人一直试。
+    #[tokio::test]
+    async fn an_unsupported_legacy_encryption_is_explained_instead_of_asking() {
+        for pem in [
+            LEGACY_PEM.replace("AES-128-CBC", "AES-256-CBC"),
+            LEGACY_PEM.replace("RSA PRIVATE", "EC PRIVATE"),
+        ] {
+            let source = KeySource::Inline {
+                pem,
+                passphrase: None,
+            };
+            let (result, mock, _, _) = load_from(source, vec![None]).await;
+            assert!(mock.asked_kinds().is_empty());
+            assert_eq!(
+                key_load_reason(result).key(),
+                rk::KEY_ENCRYPTION_UNSUPPORTED
+            );
+        }
+    }
+
+    /// 读一把钥匙，返回结果、提问记录、`credential_rejected` 的次数和要保存的口令。
+    async fn load_from(
+        source: KeySource,
+        answers: Vec<Option<&str>>,
+    ) -> (
+        Result<PrivateKey, ZeetermError>,
+        Arc<MockInteractor>,
+        usize,
+        AuthOutcome,
+    ) {
+        let mock = Arc::new(MockInteractor::new(HostKeyDecision::TrustOnce, answers));
+        let client = Arc::clone(&mock) as Arc<dyn Interactor>;
+        let mut outcome = AuthOutcome::default();
+        let result = load_key(&source, "ops@web-1:22", &client, &mut outcome).await;
+        let rejected = mock.rejections.load(Ordering::Relaxed);
+        (result, mock, rejected, outcome)
+    }
+
+    async fn load_from_file(
+        path: &std::path::Path,
+        saved: Option<&str>,
+        answers: Vec<Option<&str>>,
+    ) -> (Result<PrivateKey, ZeetermError>, Arc<MockInteractor>, usize) {
+        let source = KeySource::File {
+            path: path.to_path_buf(),
+            passphrase: saved.map(str::to_owned),
+        };
+        let (result, mock, rejected, _) = load_from(source, answers).await;
+        (result, mock, rejected)
+    }
+
+    fn key_load_reason(result: Result<PrivateKey, ZeetermError>) -> Reason {
+        match result {
+            Err(ZeetermError::KeyLoad(reason)) => reason,
+            other => panic!("应该是读私钥失败，实际 {other:?}"),
+        }
     }
 
     #[test]

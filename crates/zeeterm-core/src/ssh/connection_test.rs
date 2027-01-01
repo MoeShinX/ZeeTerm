@@ -2463,6 +2463,54 @@ mod untrusted_host_tests {
         assert!(!outcome.reason.contains("交互验证"), "{}", outcome.reason);
     }
 
+    /// 服务器收公钥、但私钥文件不在：目标和跳板机都要直说是哪个文件读不到，不能说成「要输口令」或密码错。
+    #[tokio::test]
+    async fn a_missing_key_file_is_named_for_the_target_and_for_a_jump_host() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let known = known_path(&dir);
+        let missing = dir.path().join("no-such-key");
+        let servers = [
+            fake_server::spawn_with(
+                vec![fake_server::ed25519_key()],
+                AuthMode::PublickeyRejectedPasswordAllowed,
+            )
+            .await,
+            fake_server::spawn(vec![fake_server::ed25519_key()]).await,
+        ];
+        for server in &servers {
+            trust(server, &known);
+        }
+        let with_key = |label: &str| {
+            hop_with(
+                label,
+                &servers[0],
+                &known,
+                AuthConfig::key(crate::ssh::auth::KeySource::File {
+                    path: missing.clone(),
+                    passphrase: None,
+                }),
+            )
+        };
+        for hops in [
+            vec![with_key("目标 lab-1")],
+            vec![
+                with_key("跳板机 jump-1"),
+                hop("目标 lab-1", &servers[1], &known),
+            ],
+        ] {
+            let outcome = test_ssh(SshTestPlan { hops }).await;
+            assert_eq!(outcome.kind, TestResultKind::Failed, "{}", outcome.reason);
+            assert_eq!(outcome.authentication, CheckState::Failed);
+            assert!(
+                outcome.reason.contains(&missing.display().to_string()),
+                "要说清是哪个文件：{}",
+                outcome.reason
+            );
+            assert!(!outcome.reason.contains("口令"), "{}", outcome.reason);
+        }
+        assert_eq!(servers[0].counters.passwords(), 0, "没去试密码");
+    }
+
     #[tokio::test]
     async fn an_encrypted_key_without_a_saved_passphrase_is_still_partial_interactive() {
         use russh::keys::ssh_key::LineEnding;

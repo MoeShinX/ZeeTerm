@@ -913,6 +913,12 @@ pub mod keys {
         AGENT_INVALID_MODEL_ID = "agent.invalid_model_id";
         AGENT_SCOPE_REVOKED = "agent.scope_revoked";
         AGENT_BINARY_NOT_FOUND = "agent.binary_not_found";
+        KEY_FILE_NOT_FOUND = "ssh.key_file_not_found";
+        KEY_FILE_DENIED = "ssh.key_file_denied";
+        KEY_FILE_UNREADABLE = "ssh.key_file_unreadable";
+        KEY_FILE_FORMAT_BAD = "ssh.key_file_format_bad";
+        KEY_VAULT_FORMAT_BAD = "ssh.key_vault_format_bad";
+        KEY_ENCRYPTION_UNSUPPORTED = "ssh.key_encryption_unsupported";
         // @generated-keys-end
     }
 }
