@@ -1253,6 +1253,10 @@ impl DirectCopySession {
     /// 检测阶段（会话尚在 `Queued` / `Probing`）断线时也统一转入 `StatusUnknown`，保证重连后自动重检并续传。
     pub fn mark_disconnected(&mut self) {
         self.channel_cancel.store(true, Ordering::SeqCst);
+        self.drop_to_unknown_if_live();
+    }
+
+    fn drop_to_unknown_if_live(&mut self) {
         if matches!(
             self.state,
             DirectJobState::Queued
@@ -1370,6 +1374,10 @@ impl DirectCopySession {
         on_state_change: Option<&(dyn Fn(DirectJobSnapshot) + Send + Sync)>,
         on_progress: &(dyn Fn(ProgressFrame) + Send + Sync),
     ) -> DirectJobState {
+        // 断线通知要等旧任务放开会话才记得上，可能比重连还晚到。既然已经重连，还停在「传输中」
+        // 之类的都是断线前的状态；不能原样返回，否则界面会一直显示传输中。
+        // 通道开关不动：界面刚换了新的一把，取消要靠它。
+        self.drop_to_unknown_if_live();
         if !matches!(self.state, DirectJobState::StatusUnknown) {
             return self.state.clone();
         }
@@ -8114,6 +8122,20 @@ mod tests {
         assert!(!s.cancel_requested());
         assert_eq!(review_reconnect(&mut s, &a, &b).await, DirectJobState::Done);
         assert!(!s.cancel_requested());
+    }
+
+    /// 重连比「断线」的记录先到：会话还停在传输中，也要照常恢复，不能原样返回。
+    #[tokio::test]
+    async fn reconnect_resumes_even_before_the_disconnect_was_recorded() {
+        let (a, b) = review_pair();
+        a.put_file("/srv/src/dir/1.txt", b"one", 0o644, 10, 10);
+        let mut s = review_session("zt_late", &["dir"], RsyncPreserveOptions::default());
+        run_then_drop(&mut s, &a, &b, &[], true, false).await;
+        s.state = DirectJobState::Transferring;
+        let _ = s.prepare_fresh_channel_cancel();
+        let handle = s.channel_cancel_handle();
+        assert_eq!(review_reconnect(&mut s, &a, &b).await, DirectJobState::Done);
+        assert!(Arc::ptr_eq(&handle, &s.channel_cancel_handle()));
     }
 
     /// H2：断线前已经传好一个文件，重连后应当续传，不能停在「目标有变化」。
