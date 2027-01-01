@@ -33,7 +33,7 @@ use crate::sftp::direct_copy::ops::{
     land_staged_files, read_land_receipts, reset_stage_dir, resolve_remote_realpath_and_boot_id,
     resolve_remote_realpaths_and_boot_id_batch, scan_remote_entries_streaming, scan_stage_idents,
     step_timeout_or_disconnected, ExclusiveMkdirRequest, LandOutcome, LandRequest, LandRule,
-    StagedIdent, SubDirRequest, DEFAULT_SCAN_IDLE_TIMEOUT,
+    StagedIdent, SubDirRequest, DEFAULT_SCAN_IDLE_TIMEOUT, LAND_BATCH,
 };
 use crate::sftp::direct_copy::probe::{
     resolve_direct_route, DirectDirection, DirectEndpointSpec, DirectProbeOutcome,
@@ -1304,6 +1304,8 @@ impl DirectCopySession {
         self.state = DirectJobState::Cancelling;
         if self.stop_both_hosts(source_host, target_host).await {
             self.settle_pending_stage(target_host).await;
+            // 只显示确认放好的数量（进度里报过的可能还没落位）。
+            self.done_files = self.done_files.min(self.ledger.len() as u64);
             let _ = self.clean_target_temp_dir(target_host).await;
             self.release_locks_after_confirmed_stop();
             self.state = DirectJobState::Cancelled;
@@ -3353,20 +3355,23 @@ impl DirectCopySession {
 
     /// 把 `pending_stage` 里已经有身份的暂存文件放到最终位置，放好一个记一个。
     /// 出错时没有结论的仍留在 `pending_stage` 里，由 [`Self::settle_pending_stage`] 接着处理。
+    ///
+    /// 用户点取消时界面会直接丢掉正在跑的这个 future，所以等脚本返回的时候 `pending_stage`
+    /// 必须原样留着：丢掉以后 `settle_pending_stage` 才能按回执把放好的都认出来。
     async fn land_pending(
         &mut self,
         target_host: &dyn DirectHost,
         target_label: &str,
         cancel: &AtomicBool,
     ) -> Result<LandSummary, SessionStepError> {
-        let Some(mut pending) = self.pending_stage.take() else {
+        let Some(pending) = self.pending_stage.as_mut() else {
             return Ok(LandSummary::default());
         };
         let idents = pending.idents.get_or_insert_default();
         // 不在暂存目录里的就是没传到，留给收尾核对报出来。
-        let mut open = std::mem::take(&mut pending.items);
-        open.retain(|_, i| idents.contains_key(&i.src_rel));
-        let requests: Vec<LandRequest> = open
+        pending.items.retain(|_, i| idents.contains_key(&i.src_rel));
+        let requests: Vec<LandRequest> = pending
+            .items
             .iter()
             .filter_map(|(&key, i)| {
                 Some(LandRequest {
@@ -3378,22 +3383,26 @@ impl DirectCopySession {
                 })
             })
             .collect();
+        let receipts_path = pending.receipts_path.clone();
         let mut outcomes: Vec<(usize, LandOutcome)> = Vec::with_capacity(requests.len());
         let landed = land_staged_files(
             target_host,
             target_label,
             &self.task_tag,
-            &pending.receipts_path,
+            &receipts_path,
             &requests,
             &mut outcomes,
             cancel,
         )
         .await;
 
+        let Some(mut pending) = self.pending_stage.take() else {
+            return Ok(LandSummary::default());
+        };
         let mut summary = LandSummary::default();
         let mut failed: Option<SessionStepError> = None;
         for (key, outcome) in outcomes {
-            let Some(item) = open.remove(&key) else {
+            let Some(item) = pending.items.remove(&key) else {
                 continue;
             };
             match outcome {
@@ -3418,7 +3427,6 @@ impl DirectCopySession {
             }
         }
         if let Err(err) = landed {
-            pending.items = open;
             self.pending_stage = Some(pending);
             return Err(err);
         }
@@ -3442,12 +3450,21 @@ impl DirectCopySession {
 
     /// 确认两端进程都停了以后，处理上一趟没有结论的文件：放好了但没收到结果的，按目标上的回执记上
     /// 放好当时的版本；完整收下还没放的放到最终位置。没有回执、暂存文件又不在了的不认，
-    /// 碰到别人的文件也不动，都留给之后的对账去问。
+    /// 碰到别人的文件也不动，都留给之后的对账去问。用户取消后最多再放一批。
     async fn settle_pending_stage(&mut self, target_host: &dyn DirectHost) {
         if target_host.is_closed() {
             return;
         }
-        let Some(mut pending) = self.pending_stage.take() else {
+        // 和落位一样，每次等远端返回时 `pending_stage` 都留在原处：中途被丢掉下次还能接着来。
+        let Some((stage_dir, receipts_path, landing_started)) =
+            self.pending_stage.as_ref().map(|p| {
+                (
+                    p.stage_dir.clone(),
+                    p.receipts_path.clone(),
+                    p.idents.is_some(),
+                )
+            })
+        else {
             return;
         };
         let never_cancel = AtomicBool::new(false);
@@ -3456,17 +3473,32 @@ impl DirectCopySession {
         } else {
             self.attempt_target_label.clone()
         };
-        if pending.idents.is_none() {
-            match scan_stage_idents(
+        if landing_started {
+            let receipts = read_land_receipts(
                 target_host,
                 &label,
-                &pending.stage_dir,
+                &receipts_path,
                 self.scan_idle_timeout,
                 &never_cancel,
             )
-            .await
-            {
-                Ok(idents) => {
+            .await;
+            match receipts {
+                Ok(receipts) => self.apply_land_receipts(receipts),
+                Err(_) if target_host.is_closed() => return,
+                // 连着却读不出来：当作没有回执，已经放好的会去问用户。
+                Err(_) => {}
+            }
+        } else {
+            let scanned = scan_stage_idents(
+                target_host,
+                &label,
+                &stage_dir,
+                self.scan_idle_timeout,
+                &never_cancel,
+            )
+            .await;
+            match (scanned, self.pending_stage.as_mut()) {
+                (Ok(idents), Some(pending)) => {
                     // rsync 没有正常结束：大小和开始前的源对不上的，内容不能要。
                     pending.items.retain(|_, i| {
                         idents
@@ -3475,53 +3507,27 @@ impl DirectCopySession {
                     });
                     pending.idents = Some(idents);
                 }
-                Err(_) => {
+                _ => {
                     // 又断线了就留到下次重连；连着却读不出来就当没传过。
-                    if target_host.is_closed() {
-                        self.pending_stage = Some(pending);
+                    if !target_host.is_closed() {
+                        self.pending_stage = None;
                     }
                     return;
                 }
-            }
-        } else {
-            let receipts = read_land_receipts(
-                target_host,
-                &label,
-                &pending.receipts_path,
-                self.scan_idle_timeout,
-                &never_cancel,
-            )
-            .await;
-            match receipts {
-                Ok(receipts) => {
-                    for (key, (landed, stamp)) in receipts {
-                        let ours = pending.items.get(&key).is_some_and(|i| {
-                            pending
-                                .idents
-                                .as_ref()
-                                .and_then(|ids| ids.get(&i.src_rel))
-                                .is_some_and(|staged| is_same_file(staged, &landed))
-                        });
-                        if !ours {
-                            continue;
-                        }
-                        if let Some(item) = pending.items.remove(&key) {
-                            self.record_landed(item, stamp);
-                        }
-                    }
-                }
-                Err(_) if target_host.is_closed() => {
-                    self.pending_stage = Some(pending);
-                    return;
-                }
-                // 连着却读不出来：当作没有回执，已经放好的会去问用户。
-                Err(_) => {}
             }
         }
+        // 用户点了取消：已经收下的只剩一批以内就放完（大文件不用重传），再多就不放了，
+        // 不能让人取消以后还看着文件一直往目标上冒。
+        let left = self.pending_stage.as_ref().map_or(0, |p| p.items.len());
+        if self.cancel_requested && left > LAND_BATCH {
+            self.pending_stage = None;
+            return;
+        }
         // 断线期间目标目录可能被换成了符号链接，放之前要重新查。
-        let mut dirs: Vec<String> = pending
-            .items
-            .values()
+        let mut dirs: Vec<String> = self
+            .pending_stage
+            .iter()
+            .flat_map(|p| p.items.values())
             .map(|i| remote_path::parent(&i.dst_rel))
             .filter(|d| d != ".")
             .collect();
@@ -3536,13 +3542,34 @@ impl DirectCopySession {
         )
         .await
         .is_ok();
-        self.pending_stage = Some(pending);
         if dirs_ok {
             let _ = self.land_pending(target_host, &label, &never_cancel).await;
         }
         if !target_host.is_closed() {
             self.pending_stage = None;
         }
+    }
+
+    /// 有回执、而且放好当时确实是暂存的那一份：按回执里的版本记上。
+    fn apply_land_receipts(&mut self, receipts: HashMap<usize, (StagedIdent, FileStamp)>) {
+        let Some(mut pending) = self.pending_stage.take() else {
+            return;
+        };
+        let idents = pending.idents.get_or_insert_default();
+        for (key, (landed, stamp)) in receipts {
+            let ours = pending.items.get(&key).is_some_and(|i| {
+                idents
+                    .get(&i.src_rel)
+                    .is_some_and(|staged| is_same_file(staged, &landed))
+            });
+            if !ours {
+                continue;
+            }
+            if let Some(item) = pending.items.remove(&key) {
+                self.record_landed(item, stamp);
+            }
+        }
+        self.pending_stage = Some(pending);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4219,6 +4246,8 @@ mod tests {
         staged_before_hang: Mutex<Vec<String>>,
         /// 落位脚本在目标端跑完了，但结果没有传回来（连接正好断开）。
         lose_land_result: AtomicBool,
+        /// 落位脚本在目标端跑完了，但一直等不到返回（用户这时点了取消，界面会丢掉整个任务）。
+        hang_after_land: AtomicBool,
         /// 落位后连回执都没写下来（目标服务器正好重启、磁盘写满）。
         lose_land_receipts: AtomicBool,
         /// 最终目录所在的设备号；暂存目录固定是 1，不同就是跨文件系统。
@@ -4258,6 +4287,7 @@ mod tests {
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 staged_before_hang: Mutex::new(Vec::new()),
                 lose_land_result: AtomicBool::new(false),
+                hang_after_land: AtomicBool::new(false),
                 lose_land_receipts: AtomicBool::new(false),
                 landing_device: AtomicU64::new(1),
                 race_mkdir_target: Mutex::new(None),
@@ -4707,6 +4737,9 @@ mod tests {
                     for item in decode_land_script(script) {
                         let status = self.fake_land(&item);
                         out.push_str(&format!("ITEM={}|{status}\n", item.index));
+                    }
+                    if self.hang_after_land.swap(false, Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
                     }
                     if self.lose_land_result.swap(false, Ordering::SeqCst) {
                         self.disconnect();
@@ -7269,6 +7302,47 @@ mod tests {
                 b"MINE"
             };
             assert_eq!(b.node("/data/dst/dir/x").unwrap().bytes, want, "{case}");
+        }
+    }
+
+    /// 正在落位时点取消，界面直接丢掉任务：放好的都认得出来，重试不多问。
+    /// 剩下的在一批以内就放完，再多就不放，重试时只传这些。
+    #[tokio::test]
+    async fn cancelling_while_files_are_landing_keeps_track_of_them() {
+        for (total, landed) in [(5, 5), (250, 250), (450, 200)] {
+            let (a, b) = review_pair();
+            for i in 0..total {
+                a.put_file(&format!("/srv/src/dir/{i}"), b"MINE", 0o644, 10, 10);
+            }
+            b.put_dir("/data/dst/dir", 0o755, "owner", 5);
+            let mut s = review_session("zt_drop", &["dir"], RsyncPreserveOptions::default());
+            s.set_top_decision(
+                "dir",
+                DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+            );
+            b.hang_after_land.store(true, Ordering::SeqCst);
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(800),
+                run_watching(&mut s, &a, &b, &|_| {}),
+            )
+            .await;
+            assert!(dropped.is_err(), "应该停在落位那一步");
+            assert!(!b.hang_after_land.load(Ordering::SeqCst), "还没放就超时了");
+            assert_eq!(
+                s.cancel(a.as_ref(), b.as_ref()).await,
+                DirectJobState::Cancelled
+            );
+            assert_eq!(s.ledger().len(), landed, "共 {total} 个");
+            assert_eq!(s.snapshot().done_files, landed as u64, "共 {total} 个");
+            let on_target = (0..total)
+                .filter(|i| b.node(&format!("/data/dst/dir/{i}")).is_some())
+                .count();
+            assert_eq!(on_target, landed, "共 {total} 个");
+            a.rsync_invocations.lock().unwrap().clear();
+            assert_eq!(review_retry(&mut s, &a, &b).await, DirectJobState::Done);
+            let reruns = a.rsync_invocations.lock().unwrap().len();
+            assert_eq!(reruns, usize::from(landed < total), "共 {total} 个");
+            assert_eq!(s.ledger().len(), total);
         }
     }
 

@@ -1002,7 +1002,8 @@ pub(crate) enum LandOutcome {
     Failed(String),
 }
 
-const LAND_BATCH: usize = 200;
+/// 一段落位脚本最多放多少个。
+pub(crate) const LAND_BATCH: usize = 200;
 
 /// 把暂存文件放到最终位置。每批最多 200 个，同一目录的一次放完；`outcomes` 里按 `key` 先到先记，
 /// 中途断线或取消时，已经收到结果的仍然有效。
