@@ -1469,6 +1469,38 @@ mod tests {
         }
     }
 
+    /// 私钥读不到 / 认不出来、凭据解不开：英文界面是完整的英文句子，路径和系统错误原样在。
+    #[test]
+    fn key_file_and_undecryptable_credential_errors_read_as_english() {
+        use zeeterm_core::error::{Reason, reason_keys as rk};
+
+        let path = r"\\nas\keys\id_ed25519";
+        let cause = "系统原文 (os error 53)";
+        for key in [
+            rk::KEY_FILE_NOT_FOUND,
+            rk::KEY_FILE_DENIED,
+            rk::KEY_FILE_UNREADABLE,
+            rk::KEY_FILE_FORMAT_BAD,
+        ] {
+            let err = ZeetermError::KeyLoad(
+                Reason::new(key, "中文原文")
+                    .with("path", path)
+                    .with("cause", cause),
+            );
+            let text = error_text_in(Lang::En, &err);
+            assert!(text.contains(path) && text.contains(cause), "{key}: {text}");
+            assert!(english_apart_from(&text, &[path, cause]), "{key}: {text}");
+        }
+
+        let code = "密钥不适于在指定状态使用。 (0x8009000B)";
+        let err = ZeetermError::Secret(
+            Reason::new(rk::DPAPI_UNPROTECT_FAILED, "中文原文").with("cause", code),
+        );
+        let text = error_text_in(Lang::En, &err);
+        assert!(text.contains("Offline Backup File") && text.contains(code));
+        assert!(english_apart_from(&text, &[code]), "{text}");
+    }
+
     fn database_with_key_file(path: &str) -> (zeeterm_core::store::Database, i64) {
         let db = zeeterm_core::store::Database::open_in_memory().expect("内存库");
         let identity = db

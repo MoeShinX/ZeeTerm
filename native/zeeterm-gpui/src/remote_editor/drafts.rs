@@ -115,7 +115,27 @@ impl DraftCipher for Dpapi {
     }
 
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
-        secrets::unprotect(sealed).map_err(|err| crate::error_text::error_text(&err))
+        secrets::unprotect(sealed).map_err(|err| open_failure(&err))
+    }
+}
+
+/// 草稿解不开时只留系统给的原因：[`DraftsMsg::LockedPrefix`] 已经说了可能换过电脑或用户，
+/// 核心库那句「重新填写凭据」说的是密码，对草稿不适用。
+fn open_failure(err: &zeeterm_core::error::ZeetermError) -> String {
+    use zeeterm_core::error::{ErrorWithCode as _, reason_keys};
+
+    let params = err.params();
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    match param("cause") {
+        Some(cause) if param("reason") == Some(reason_keys::DPAPI_UNPROTECT_FAILED) => {
+            cause.to_owned()
+        }
+        _ => crate::error_text::error_text(err),
     }
 }
 

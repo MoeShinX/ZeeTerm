@@ -164,7 +164,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "An SSH host's user name cannot be empty; fill in the user name first"
         }
         "store.dpapi_protect_failed" => "CryptProtectData failed: {cause}",
-        "store.dpapi_unprotect_failed" => "CryptUnprotectData failed: {cause}",
+        "store.dpapi_unprotect_failed" => {
+            "This Windows environment cannot read the saved credentials; the computer or the Windows user may have changed. Export an \"Offline Backup File\" on the original computer and import it here, or enter the credentials again. What was saved has not been changed. Details: CryptUnprotectData failed: {cause}"
+        }
         "store.vault_unavailable" => {
             "The system keyring (or the local key file) cannot be used right now, so saved passwords cannot be encrypted or decrypted: {cause}"
         }
