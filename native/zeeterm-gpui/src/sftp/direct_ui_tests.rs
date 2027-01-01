@@ -987,6 +987,18 @@ impl DirectHost for UiFakeDirectHost {
                 });
             }
 
+            if script.starts_with("# zt-op: land-receipts\n") {
+                return Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    stdout_total_bytes: 0,
+                    stderr_total_bytes: 0,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: 1,
+                });
+            }
             if script.starts_with("# zt-op: stage-idents\n") {
                 let stage = format!("{}/", unquote_var(script, "d=").unwrap());
                 let mut out = String::new();

@@ -3,10 +3,10 @@
 //! - P3：顶层同名冲突（文件 3 种 / 目录 4 种选择）、类型冲突拦截、防复制进自身、万级文件流式扫描与收尾数量/大小核对。
 //!
 //! 所有文件都先由 rsync 收进目标端本任务私有的暂存目录，再逐个放到最终位置：新文件绝不覆盖，
-//! 覆盖前核对目标仍是用户同意覆盖的那一版。目标上的文件只有和暂存文件是同一份（inode、大小、
-//! 修改时间都一致）才算本任务写的，rsync 的输出、文件大小都不能单独当证据。
+//! 覆盖前核对目标仍是用户同意覆盖的那一版。只有落位当场记下的那一版才算本任务写的；结果没传回来
+//! 就看目标上的回执，没有回执就当成别人的。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -29,8 +29,8 @@ use crate::sftp::direct_copy::ledger::{
     CompletionLedger, EntryKindTag, ExistingFilePolicy, FileStamp, PreTargetRecord,
 };
 use crate::sftp::direct_copy::ops::{
-    chmod_top_dirs_batch, create_sub_dirs, exclusive_mkdir_top_dirs_batch, land_staged_files,
-    reset_stage_dir, resolve_remote_realpath_and_boot_id,
+    chmod_top_dirs_batch, create_sub_dirs, exclusive_mkdir_top_dirs_batch, is_same_file,
+    land_staged_files, read_land_receipts, reset_stage_dir, resolve_remote_realpath_and_boot_id,
     resolve_remote_realpaths_and_boot_id_batch, scan_remote_entries_streaming, scan_stage_idents,
     step_timeout_or_disconnected, ExclusiveMkdirRequest, LandOutcome, LandRequest, LandRule,
     StagedIdent, SubDirRequest, DEFAULT_SCAN_IDLE_TIMEOUT,
@@ -486,7 +486,10 @@ struct StageItem {
 #[derive(Debug)]
 struct PendingStage {
     stage_dir: String,
-    items: Vec<StageItem>,
+    /// 目标上记着「哪些已经放好、放好时是哪一版」的文件，见 [`read_land_receipts`]。
+    receipts_path: String,
+    /// 序号在这一趟里固定不变，和回执里的对应。
+    items: BTreeMap<usize, StageItem>,
     /// rsync 正常结束后读到的暂存文件身份。还没读到就断了的为 `None`，此时没有任何文件落过位。
     idents: Option<HashMap<String, StagedIdent>>,
 }
@@ -3300,14 +3303,23 @@ impl DirectCopySession {
         }
         let cancel = Arc::clone(&self.channel_cancel);
         let stage_dir = remote_path::join(&self.temp_dir, "__stage__");
-        reset_stage_dir(target_host, &target_spec.label, &stage_dir, cancel.as_ref()).await?;
+        let receipts_path = remote_path::join(&self.temp_dir, "__landed__");
+        reset_stage_dir(
+            target_host,
+            &target_spec.label,
+            &stage_dir,
+            &receipts_path,
+            cancel.as_ref(),
+        )
+        .await?;
 
         let files: Vec<String> = items.iter().map(|i| i.src_rel.clone()).collect();
         let list = files_from_entries(&files);
         let overwriting = items.iter().any(|i| i.rule != LandRule::New);
         self.pending_stage = Some(PendingStage {
             stage_dir: stage_dir.clone(),
-            items,
+            receipts_path,
+            items: items.into_iter().enumerate().collect(),
             idents: None,
         });
         self.run_single_rsync_pass(
@@ -3352,12 +3364,13 @@ impl DirectCopySession {
         };
         let idents = pending.idents.get_or_insert_default();
         // 不在暂存目录里的就是没传到，留给收尾核对报出来。
-        let mut items: Vec<StageItem> = std::mem::take(&mut pending.items);
-        items.retain(|i| idents.contains_key(&i.src_rel));
-        let requests: Vec<LandRequest> = items
+        let mut open = std::mem::take(&mut pending.items);
+        open.retain(|_, i| idents.contains_key(&i.src_rel));
+        let requests: Vec<LandRequest> = open
             .iter()
-            .filter_map(|i| {
+            .filter_map(|(&key, i)| {
                 Some(LandRequest {
+                    key,
                     staged_path: remote_path::join(&pending.stage_dir, &i.src_rel),
                     final_path: remote_path::join(&self.input.target_root, &i.dst_rel),
                     rule: i.rule,
@@ -3370,30 +3383,21 @@ impl DirectCopySession {
             target_host,
             target_label,
             &self.task_tag,
+            &pending.receipts_path,
             &requests,
             &mut outcomes,
             cancel,
         )
         .await;
 
-        let mut open: Vec<Option<StageItem>> = items.into_iter().map(Some).collect();
         let mut summary = LandSummary::default();
         let mut failed: Option<SessionStepError> = None;
-        for (idx, outcome) in outcomes {
-            let Some(item) = open.get_mut(idx).and_then(Option::take) else {
+        for (key, outcome) in outcomes {
+            let Some(item) = open.remove(&key) else {
                 continue;
             };
             match outcome {
-                LandOutcome::Landed(stamp) => {
-                    self.verify_unchanged_before_overwrite.remove(&item.dst_rel);
-                    if stamp.size == item.source.size {
-                        self.ledger
-                            .record_completed(item.dst_rel, item.source, stamp);
-                    } else {
-                        // 传的时候源在变：放上去的是我们的，但内容不能算完成。
-                        self.ledger.record_own_version(item.dst_rel, stamp);
-                    }
-                }
+                LandOutcome::Landed(stamp) => self.record_landed(item, stamp),
                 LandOutcome::Blocked if item.skip_if_taken && item.rule == LandRule::New => {
                     summary.skipped.push(item);
                 }
@@ -3414,7 +3418,7 @@ impl DirectCopySession {
             }
         }
         if let Err(err) = landed {
-            pending.items = open.into_iter().flatten().collect();
+            pending.items = open;
             self.pending_stage = Some(pending);
             return Err(err);
         }
@@ -3424,8 +3428,21 @@ impl DirectCopySession {
         }
     }
 
-    /// 确认两端进程都停了以后，处理上一趟没有结论的文件：已经完整收下的放到最终位置，
-    /// 放好了但没收到结果的认出来记上。碰到别人的文件不动，留给之后的对账去问。
+    /// 记下刚放好的一个文件。`stamp` 是放好当时的快照，之后目标只要变过就对不上。
+    fn record_landed(&mut self, item: StageItem, stamp: FileStamp) {
+        self.verify_unchanged_before_overwrite.remove(&item.dst_rel);
+        if stamp.size == item.source.size {
+            self.ledger
+                .record_completed(item.dst_rel, item.source, stamp);
+        } else {
+            // 传的时候源在变：放上去的是我们的，但内容不能算完成。
+            self.ledger.record_own_version(item.dst_rel, stamp);
+        }
+    }
+
+    /// 确认两端进程都停了以后，处理上一趟没有结论的文件：放好了但没收到结果的，按目标上的回执记上
+    /// 放好当时的版本；完整收下还没放的放到最终位置。没有回执、暂存文件又不在了的不认，
+    /// 碰到别人的文件也不动，都留给之后的对账去问。
     async fn settle_pending_stage(&mut self, target_host: &dyn DirectHost) {
         if target_host.is_closed() {
             return;
@@ -3451,7 +3468,7 @@ impl DirectCopySession {
             {
                 Ok(idents) => {
                     // rsync 没有正常结束：大小和开始前的源对不上的，内容不能要。
-                    pending.items.retain(|i| {
+                    pending.items.retain(|_, i| {
                         idents
                             .get(&i.src_rel)
                             .is_some_and(|id| id.size == i.source.size)
@@ -3466,11 +3483,45 @@ impl DirectCopySession {
                     return;
                 }
             }
+        } else {
+            let receipts = read_land_receipts(
+                target_host,
+                &label,
+                &pending.receipts_path,
+                self.scan_idle_timeout,
+                &never_cancel,
+            )
+            .await;
+            match receipts {
+                Ok(receipts) => {
+                    for (key, (landed, stamp)) in receipts {
+                        let ours = pending.items.get(&key).is_some_and(|i| {
+                            pending
+                                .idents
+                                .as_ref()
+                                .and_then(|ids| ids.get(&i.src_rel))
+                                .is_some_and(|staged| is_same_file(staged, &landed))
+                        });
+                        if !ours {
+                            continue;
+                        }
+                        if let Some(item) = pending.items.remove(&key) {
+                            self.record_landed(item, stamp);
+                        }
+                    }
+                }
+                Err(_) if target_host.is_closed() => {
+                    self.pending_stage = Some(pending);
+                    return;
+                }
+                // 连着却读不出来：当作没有回执，已经放好的会去问用户。
+                Err(_) => {}
+            }
         }
         // 断线期间目标目录可能被换成了符号链接，放之前要重新查。
         let mut dirs: Vec<String> = pending
             .items
-            .iter()
+            .values()
             .map(|i| remote_path::parent(&i.dst_rel))
             .filter(|d| d != ".")
             .collect();
@@ -4168,6 +4219,10 @@ mod tests {
         staged_before_hang: Mutex<Vec<String>>,
         /// 落位脚本在目标端跑完了，但结果没有传回来（连接正好断开）。
         lose_land_result: AtomicBool,
+        /// 落位后连回执都没写下来（目标服务器正好重启、磁盘写满）。
+        lose_land_receipts: AtomicBool,
+        /// 最终目录所在的设备号；暂存目录固定是 1，不同就是跨文件系统。
+        landing_device: AtomicU64,
         /// 在 `exclusive-mkdir` 执行前一刻注入抢先创建的第三方目录。
         race_mkdir_target: Mutex<Option<String>>,
         /// 模拟指定 `# zt-op: <name>` 命令在线超时（`timed_out = true` 而连接不断）。
@@ -4203,6 +4258,8 @@ mod tests {
                 rsync_behavior: Mutex::new(RsyncBehavior::Normal),
                 staged_before_hang: Mutex::new(Vec::new()),
                 lose_land_result: AtomicBool::new(false),
+                lose_land_receipts: AtomicBool::new(false),
+                landing_device: AtomicU64::new(1),
                 race_mkdir_target: Mutex::new(None),
                 timeout_op_marker: Mutex::new(None),
                 fail_remove_temp_dir: AtomicBool::new(false),
@@ -4264,35 +4321,50 @@ mod tests {
                 .cloned()
         }
 
-        /// 和真实脚本一样：新文件不覆盖，覆盖前核对那一版，放好后报出现在的身份。
+        /// 和真实脚本一样：新文件不覆盖，覆盖前核对那一版，放好后写回执、报出现在的身份；
+        /// 暂存文件已经不在的不认。
         fn fake_land(&self, item: &DecodedLandItem) -> String {
             let st = remote_path::normalize(&item.staged_path);
             let dst = remote_path::normalize(&item.final_path);
             let mut fs = self.fs.lock().unwrap();
-            if let Some(mut staged) = fs.get(&st).cloned() {
-                let current = fs.get(&dst);
-                let allowed = match item.expected {
-                    None => current.is_none(),
-                    Some(exp) => current
-                        .is_some_and(|n| n.kind == EntryKindTag::File && fake_stamp(n) == exp),
-                };
-                if !allowed {
-                    return "BLOCKED|".to_owned();
+            let Some(mut staged) = fs.get(&st).cloned() else {
+                return "GONE|".to_owned();
+            };
+            let current = fs.get(&dst);
+            let allowed = match item.expected {
+                None => current.is_none(),
+                Some(exp) => {
+                    current.is_some_and(|n| n.kind == EntryKindTag::File && fake_stamp(n) == exp)
                 }
-                if let Some(mode) = item.mode {
-                    staged.mode = mode;
-                }
-                staged.ctime = self.write_clock.fetch_add(1, Ordering::SeqCst);
-                fs.remove(&st);
-                fs.insert(dst.clone(), staged);
+            };
+            if !allowed {
+                return "BLOCKED|".to_owned();
             }
-            match fs.get(&dst) {
-                Some(n) if n.kind == EntryKindTag::File => {
-                    format!("HERE|1|{}|{}|{}|{}", n.ino, n.bytes.len(), n.mtime, n.ctime)
-                }
-                Some(_) => "BLOCKED|".to_owned(),
-                None => "GONE|".to_owned(),
+            if let Some(mode) = item.mode {
+                staged.mode = mode;
             }
+            staged.ctime = self.write_clock.fetch_add(1, Ordering::SeqCst);
+            let dev = self.landing_device.load(Ordering::SeqCst);
+            if dev != 1 {
+                staged.ino = next_ino();
+            }
+            let here = format!(
+                "HERE|{dev}|{}|{}|{}|{}",
+                staged.ino,
+                staged.bytes.len(),
+                staged.mtime,
+                staged.ctime
+            );
+            fs.remove(&st);
+            fs.insert(dst, staged);
+            if !self.lose_land_receipts.load(Ordering::SeqCst) {
+                let (temp, _) = st.split_once("/__stage__/").unwrap();
+                fs.entry(format!("{temp}/__landed__"))
+                    .or_insert_with(|| FakeNode::file(b"", 0o600, 100, 100))
+                    .bytes
+                    .extend_from_slice(format!("ITEM={}|{here}\n", item.index).as_bytes());
+            }
+            here
         }
 
         fn spawn_fake_proc(&self, tag: &str) -> u32 {
@@ -4602,10 +4674,11 @@ mod tests {
 
                 if script.starts_with("# zt-op: prepare-stage-dir\n") {
                     let stage = remote_path::normalize(&extract_quoted_var(script, "d=").unwrap());
+                    let receipts = stage.replace("__stage__", "__landed__");
                     self.fs
                         .lock()
                         .unwrap()
-                        .retain(|k, _| !rel_belongs_to_top(k, &stage));
+                        .retain(|k, _| *k != receipts && !rel_belongs_to_top(k, &stage));
                     self.put_dir(&stage, 0o700, "ops:ops", 100);
                     return Ok(ok_cap(""));
                 }
@@ -4895,6 +4968,22 @@ mod tests {
                         timed_out: false,
                         cancelled: false,
                         duration_ms: 2,
+                    });
+                }
+
+                if script.starts_with("# zt-op: land-receipts\n") {
+                    let path = extract_quoted_var(script, "r=").unwrap();
+                    let bytes = self.node(&path).map(|n| n.bytes).unwrap_or_default();
+                    on_chunk(ExecStreamKind::Stdout, &bytes);
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        stdout_total_bytes: bytes.len() as u64,
+                        stderr_total_bytes: 0,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
                     });
                 }
 
@@ -7112,6 +7201,110 @@ mod tests {
                     assert_eq!(st, DirectJobState::Done, "{case}");
                     assert_eq!(a.rsync_invocations.lock().unwrap().len(), runs, "{case}");
                 }
+            }
+        }
+    }
+
+    /// 第四轮 M1、M2：放好了但结果没收到，断线期间别人又改了目标（大小和修改时间都一样）。
+    /// 不管有没有跨文件系统、是换了新文件还是原地改写、源有没有更新、回执在不在，
+    /// 都要停下来问，别人的内容一个字节都不能动。
+    #[tokio::test]
+    async fn review4_target_edited_after_a_lost_landing_result_is_never_ours() {
+        for bits in 0..32u32 {
+            let on = |n: u32| bits & (1 << n) != 0;
+            let (cross_device, in_place, source_updated) = (on(0), on(1), on(2));
+            let (no_receipts, overwrite) = (on(3), on(4));
+            let case = format!(
+                "跨设备={cross_device} 原地改写={in_place} 源更新={source_updated} 没有回执={no_receipts} 覆盖={overwrite}"
+            );
+            let (a, b) = review_pair();
+            a.put_file("/srv/src/dir/x", b"MINE", 0o644, 10, 10);
+            b.put_dir("/data/dst/dir", 0o755, "owner", 5);
+            if overwrite {
+                b.put_file("/data/dst/dir/x", b"old", 0o644, 5, 5);
+            }
+            b.landing_device
+                .store(if cross_device { 2 } else { 1 }, Ordering::SeqCst);
+            b.lose_land_receipts.store(no_receipts, Ordering::SeqCst);
+            let mut s = review_session(
+                "zt_m",
+                &["dir"],
+                RsyncPreserveOptions {
+                    preserve_mtime: true,
+                    preserve_permissions: false,
+                },
+            );
+            let merge = DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite);
+            s.set_top_decision("dir", merge.clone());
+            b.lose_land_result.store(true, Ordering::SeqCst);
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert_eq!(st, DirectJobState::StatusUnknown, "{case}");
+            assert_eq!(b.node("/data/dst/dir/x").unwrap().bytes, b"MINE", "{case}");
+            if in_place {
+                let mut fs = b.fs.lock().unwrap();
+                let node = fs.get_mut("/data/dst/dir/x").unwrap();
+                node.bytes = b"THEM".to_vec();
+                node.ctime = 9_000;
+            } else {
+                b.put_file("/data/dst/dir/x", b"THEM", 0o644, 10, 9_000);
+            }
+            if source_updated {
+                a.put_file("/srv/src/dir/x", b"new-source", 0o644, 800, 800);
+            }
+            let st = review_reconnect(&mut s, &a, &b).await;
+            assert_eq!(
+                attention_key(&st),
+                rk::DIRECT_RECONNECT_TARGET_CHANGED,
+                "{case}"
+            );
+            assert_eq!(b.node("/data/dst/dir/x").unwrap().bytes, b"THEM", "{case}");
+
+            // 用户看到提示后选覆盖，才能换上去
+            s.set_top_decision("dir", merge);
+            let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+            assert_eq!(st, DirectJobState::Done, "{case}");
+            let want: &[u8] = if source_updated {
+                b"new-source"
+            } else {
+                b"MINE"
+            };
+            assert_eq!(b.node("/data/dst/dir/x").unwrap().bytes, want, "{case}");
+        }
+    }
+
+    /// 没人动过目标：有回执就直接接着传完（跨文件系统也一样），连回执都没有就问，不猜。
+    #[tokio::test]
+    async fn lost_landing_result_resumes_silently_only_with_a_receipt() {
+        for cross_device in [false, true] {
+            for no_receipts in [false, true] {
+                let case = format!("跨设备={cross_device} 没有回执={no_receipts}");
+                let (a, b) = review_pair();
+                a.put_file("/srv/src/dir/x", b"MINE", 0o644, 10, 10);
+                b.put_dir("/data/dst/dir", 0o755, "owner", 5);
+                b.landing_device
+                    .store(if cross_device { 2 } else { 1 }, Ordering::SeqCst);
+                b.lose_land_receipts.store(no_receipts, Ordering::SeqCst);
+                let mut s = review_session("zt_r", &["dir"], RsyncPreserveOptions::default());
+                s.set_top_decision(
+                    "dir",
+                    DirectTopConflictDecision::Dir(DirectDirConflictChoice::MergeOverwrite),
+                );
+                b.lose_land_result.store(true, Ordering::SeqCst);
+                let st = run_watching(&mut s, &a, &b, &|_| {}).await;
+                assert_eq!(st, DirectJobState::StatusUnknown, "{case}");
+                let runs = a.rsync_invocations.lock().unwrap().len();
+                let st = review_reconnect(&mut s, &a, &b).await;
+                if no_receipts {
+                    assert_eq!(
+                        attention_key(&st),
+                        rk::DIRECT_RECONNECT_TARGET_CHANGED,
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(st, DirectJobState::Done, "{case}");
+                }
+                assert_eq!(a.rsync_invocations.lock().unwrap().len(), runs, "{case}");
+                assert_eq!(b.node("/data/dst/dir/x").unwrap().bytes, b"MINE", "{case}");
             }
         }
     }

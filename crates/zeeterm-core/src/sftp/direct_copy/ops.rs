@@ -766,11 +766,12 @@ fn parse_item_line(line: &str) -> Option<(usize, &str, &str)> {
     Some((idx.parse().ok()?, status, payload))
 }
 
-/// 清空并重建本任务的暂存目录：里面只会有这一趟 rsync 完整收下的文件。
+/// 清空并重建本任务的暂存目录：里面只会有这一趟 rsync 完整收下的文件。上一趟的落位回执一起删掉。
 pub(crate) async fn reset_stage_dir(
     target_host: &dyn DirectHost,
     target_label: &str,
     stage_dir: &str,
+    receipts_path: &str,
     cancel: &AtomicBool,
 ) -> Result<(), SessionStepError> {
     const STEP_ZH: &str = "准备暂存目录";
@@ -780,11 +781,12 @@ pub(crate) async fn reset_stage_dir(
             "LC_ALL=C\n",
             "export LC_ALL\n",
             "d={}\n",
-            "rm -rf -- \"$d\" || exit 2\n",
+            "rm -rf -- \"$d\" {} || exit 2\n",
             "mkdir -- \"$d\" || exit 3\n",
             "chmod 700 -- \"$d\" || exit 4\n",
         ),
         shell_quote(stage_dir),
+        shell_quote(receipts_path),
     );
     let cap = run_target_step(
         target_host,
@@ -802,8 +804,10 @@ pub(crate) async fn reset_stage_dir(
     Ok(())
 }
 
-/// 一个暂存文件的身份。落位（硬链接或改名）不会改变它，所以目标上的文件身份和它一致，
-/// 就能证明那一份是本任务放上去的，而且之后没人动过内容。
+/// 一个暂存文件的身份。落位（硬链接或改名）不会改变它，所以刚放完时用它确认放上去的就是这一份。
+///
+/// 只能在落位的当场用：隔了一段时间，别人可能原地改写过又把修改时间改回去，跨文件系统时
+/// 更是只有大小和修改时间可比。断线后要看落位当时写下的回执（[`read_land_receipts`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StagedIdent {
     pub dev: u64,
@@ -821,12 +825,6 @@ pub(crate) async fn scan_stage_idents(
     cancel: &AtomicBool,
 ) -> Result<HashMap<String, StagedIdent>, SessionStepError> {
     const STEP_ZH: &str = "读取暂存文件";
-    if cancel.load(Ordering::SeqCst) {
-        return Err(SessionStepError::Cancelled);
-    }
-    if target_host.is_closed() {
-        return Err(SessionStepError::Disconnected);
-    }
     let script = format!(
         concat!(
             "# zt-op: stage-idents\n",
@@ -838,10 +836,80 @@ pub(crate) async fn scan_stage_idents(
         ),
         shell_quote(stage_dir),
     );
+    let raw = read_target_output(
+        target_host,
+        target_label,
+        &script,
+        idle_timeout,
+        cancel,
+        STEP_ZH,
+        "reading staged files",
+    )
+    .await?;
+    parse_stage_idents(&raw)
+        .ok_or_else(|| step_failed(target_label, STEP_ZH, "unreadable staged file list"))
+}
+
+/// 读出落位时写下的回执：`序号 -> 刚放好时目标文件的身份和快照`。没有回执文件就是空的。
+///
+/// 调用前必须已确认落位脚本不在跑了。写了一半的行直接丢掉，当作没有回执。
+pub(crate) async fn read_land_receipts(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    receipts_path: &str,
+    idle_timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, (StagedIdent, FileStamp)>, SessionStepError> {
+    let script = format!(
+        concat!(
+            "# zt-op: land-receipts\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "r={}\n",
+            "[ -f \"$r\" ] || exit 0\n",
+            "cat -- \"$r\"\n",
+        ),
+        shell_quote(receipts_path),
+    );
+    let raw = read_target_output(
+        target_host,
+        target_label,
+        &script,
+        idle_timeout,
+        cancel,
+        "读取落位记录",
+        "reading landing receipts",
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&raw)
+        .split_inclusive('\n')
+        .filter_map(|line| {
+            let (idx, status, payload) = parse_item_line(line.strip_suffix('\n')?)?;
+            (status == "HERE").then_some((idx, parse_landed_ident(payload)?))
+        })
+        .collect())
+}
+
+/// 在目标服务器上跑一段只读脚本，把 stdout 整个收回来（清单可能有几 MB，不受一次性命令的上限）。
+async fn read_target_output(
+    target_host: &dyn DirectHost,
+    target_label: &str,
+    script: &str,
+    idle_timeout: Duration,
+    cancel: &AtomicBool,
+    step_zh: &str,
+    step_en: &'static str,
+) -> Result<Vec<u8>, SessionStepError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SessionStepError::Cancelled);
+    }
+    if target_host.is_closed() {
+        return Err(SessionStepError::Disconnected);
+    }
     let raw: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     let cap = target_host
         .exec_script_streaming(
-            &script,
+            script,
             Some(idle_timeout),
             DIRECT_STREAM_TAIL_BYTES,
             cancel,
@@ -858,7 +926,7 @@ pub(crate) async fn scan_stage_idents(
             if target_host.is_closed() {
                 SessionStepError::Disconnected
             } else {
-                step_failed(target_label, STEP_ZH, &err.to_string())
+                step_failed(target_label, step_zh, &err.to_string())
             }
         })?;
     if cap.cancelled || cancel.load(Ordering::SeqCst) {
@@ -868,16 +936,14 @@ pub(crate) async fn scan_stage_idents(
         return Err(step_timeout_or_disconnected(
             target_host,
             target_label,
-            STEP_ZH,
-            "reading staged files",
+            step_zh,
+            step_en,
         ));
     }
     if cap.exit_code != Some(0) {
-        return Err(step_failed(target_label, STEP_ZH, cap.stderr_tail.trim()));
+        return Err(step_failed(target_label, step_zh, cap.stderr_tail.trim()));
     }
-    let raw = raw.into_inner().unwrap_or_else(|p| p.into_inner());
-    parse_stage_idents(&raw)
-        .ok_or_else(|| step_failed(target_label, STEP_ZH, "unreadable staged file list"))
+    Ok(raw.into_inner().unwrap_or_else(|p| p.into_inner()))
 }
 
 fn parse_stage_idents(raw: &[u8]) -> Option<HashMap<String, StagedIdent>> {
@@ -918,6 +984,8 @@ pub(crate) enum LandRule {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LandRequest {
+    /// 这一趟里固定不变的序号，结果和回执都用它对应回文件。
+    pub key: usize,
     pub staged_path: String,
     pub final_path: String,
     pub rule: LandRule,
@@ -930,30 +998,33 @@ pub(crate) enum LandOutcome {
     Landed(FileStamp),
     /// 目标上有别人的东西（`New`），或已不是用户同意覆盖的那一版（`Replace`）。没有动它。
     Blocked,
-    /// 没放上去，附原因。
+    /// 没放上去，或者没法证明目标上的就是我们放的，附原因。
     Failed(String),
 }
 
 const LAND_BATCH: usize = 200;
 
-/// 把暂存文件放到最终位置。每批最多 200 个，同一目录的一次放完；`outcomes` 里先到先记，
+/// 把暂存文件放到最终位置。每批最多 200 个，同一目录的一次放完；`outcomes` 里按 `key` 先到先记，
 /// 中途断线或取消时，已经收到结果的仍然有效。
 ///
 /// - 新文件用硬链接落位，目标上已有任何东西都会失败，不会覆盖。目标文件系统不支持硬链接，
 ///   或子目录在另一个文件系统上时，先独占建一个空文件占住名字，再换成暂存文件。
 /// - 覆盖前在同一段脚本里核对目标的大小、修改时间、ctime。
-/// - 可以重复执行：上次放好了、结果没收到的，会认出目标就是暂存的那一份。
+/// - 放好一个就把它当时的身份和快照写进 `receipts_path`（任务私有目录里），再往回报。
+///   脚本不理会断线和 TERM，会把手上这一批做完：结果没传回来时，重连后看回执就知道放了哪些。
+/// - 只有这段脚本自己放上去的才报成功。暂存文件已经不在、或早就链接在目标上的，说明是之前放的，
+///   现在这一份有没有被人动过已经证明不了，一律不认。
 pub(crate) async fn land_staged_files(
     target_host: &dyn DirectHost,
     target_label: &str,
     task_tag: &str,
+    receipts_path: &str,
     requests: &[LandRequest],
     outcomes: &mut Vec<(usize, LandOutcome)>,
     cancel: &AtomicBool,
 ) -> Result<(), SessionStepError> {
-    for (chunk_idx, chunk) in requests.chunks(LAND_BATCH).enumerate() {
-        let base = chunk_idx * LAND_BATCH;
-        let script = build_land_script(task_tag, base, chunk);
+    for chunk in requests.chunks(LAND_BATCH) {
+        let script = build_land_script(task_tag, receipts_path, chunk);
         // 正常是瞬间完成；跨文件系统时要整个拷过去，按 5 MB/s 留足时间。
         let bytes: u64 = chunk.iter().map(|r| r.ident.size).sum();
         let wait = Duration::from_secs(60 + bytes / (5 * 1024 * 1024));
@@ -967,20 +1038,14 @@ pub(crate) async fn land_staged_files(
             "landing staged files",
         )
         .await?;
-        let mut seen = vec![false; chunk.len()];
+        let mut open: HashMap<usize, &LandRequest> = chunk.iter().map(|r| (r.key, r)).collect();
         for line in cap.stdout.lines() {
-            let Some((idx, status, payload)) = parse_item_line(line) else {
+            let Some((key, status, payload)) = parse_item_line(line) else {
                 continue;
             };
-            let Some((req, slot)) = idx
-                .checked_sub(base)
-                .and_then(|i| Some((chunk.get(i)?, seen.get_mut(i)?)))
-            else {
+            let Some(req) = open.remove(&key) else {
                 continue;
             };
-            if std::mem::replace(slot, true) {
-                continue;
-            }
             let outcome = match status {
                 "HERE" => match parse_landed_ident(payload) {
                     Some((ident, stamp)) if is_same_file(&req.ident, &ident) => {
@@ -992,21 +1057,21 @@ pub(crate) async fn land_staged_files(
                 "GONE" => LandOutcome::Failed("staged file is missing".to_owned()),
                 _ => LandOutcome::Failed(payload.trim().to_owned()),
             };
-            outcomes.push((idx, outcome));
+            outcomes.push((key, outcome));
         }
-        if let Some(missing) = seen.iter().position(|s| !s) {
+        if let Some(missing) = chunk.iter().find(|r| open.contains_key(&r.key)) {
             return Err(step_failed(
                 target_label,
                 "落盘文件",
-                &format!("{} {}", chunk[missing].final_path, cap.stderr.trim()),
+                &format!("{} {}", missing.final_path, cap.stderr.trim()),
             ));
         }
     }
     Ok(())
 }
 
-/// 目标上的文件是不是暂存的那一份。跨文件系统落位会换 inode，只能比大小和修改时间。
-fn is_same_file(staged: &StagedIdent, landed: &StagedIdent) -> bool {
+/// 刚放完时，目标上的文件是不是暂存的那一份。跨文件系统落位会换 inode，只能比大小和修改时间。
+pub(crate) fn is_same_file(staged: &StagedIdent, landed: &StagedIdent) -> bool {
     if staged.dev == landed.dev {
         return staged == landed;
     }
@@ -1038,24 +1103,33 @@ fn find_stamp_spec(st: FileStamp) -> String {
     )
 }
 
-const LAND_SCRIPT_HEAD: &str = r#"export LC_ALL ZT_TASK
+/// `fresh` 非空：这几个文件开始时都还只在暂存目录里，所以之后看到它们已经在目标上，
+/// 就是这段脚本刚放的。
+const LAND_SCRIPT_HEAD: &str = r#"trap '' HUP INT PIPE TERM
+fresh=
 say() { printf 'ITEM=%s|%s|%s\n' "$1" "$2" "$3"; }
+here() { { printf '%s\n' "$1" >> "$R"; } 2>/dev/null; printf '%s\n' "$1"; }
 fail() { say "$1" ERR "$(printf '%s' "$2" | tr '\r\n' '  ')"; }
 settled() {
   id=$(find "$2" -maxdepth 0 -type f -printf '%D|%i|%s|%T@|%C@' 2>/dev/null)
-  if [ -n "$id" ]; then say "$1" HERE "$id"
+  if [ -n "$id" ]; then here "ITEM=$1|HERE|$id"
   elif [ -e "$2" ] || [ -L "$2" ]; then say "$1" BLOCKED ''
   else say "$1" GONE ''; fi
 }
+gone() { if [ -n "$fresh" ]; then settled "$1" "$2"; else say "$1" GONE ''; fi; }
 report() {
   k=$1; d=$2; shift 2
   ids=$(cd -- "$d" && find "$@" -maxdepth 0 -type f -printf '%D|%i|%s|%T@|%C@\n' 2>/dev/null)
   [ -n "$ids" ] && [ "$(printf '%s\n' "$ids" | wc -l)" -eq "$#" ] || return 1
-  printf '%s\n' "$ids" | while IFS= read -r l; do say "$k" HERE "$l"; k=$((k + 1)); done
+  here "$(printf '%s\n' "$ids" | while IFS= read -r l; do say "$k" HERE "$l"; k=$((k + 1)); done)"
+}
+all_staged() {
+  d=$1; shift
+  for n in "$@"; do if [ ! -f "$d/$n" ] || [ -L "$d/$n" ]; then return 1; fi; done
 }
 new_one() {
-  if [ ! -f "$2" ] || [ -L "$2" ]; then settled "$1" "$3"; return; fi
-  if [ ! -L "$3" ] && [ "$2" -ef "$3" ]; then rm -f -- "$2"; settled "$1" "$3"; return; fi
+  if [ ! -f "$2" ] || [ -L "$2" ]; then gone "$1" "$3"; return; fi
+  if [ ! -L "$3" ] && [ "$2" -ef "$3" ]; then rm -f -- "$2"; gone "$1" "$3"; return; fi
   if err=$(ln -T -- "$2" "$3" 2>&1); then rm -f -- "$2"; settled "$1" "$3"; return; fi
   if [ -e "$3" ] || [ -L "$3" ]; then say "$1" BLOCKED ''; return; fi
   if (set -C; : > "$3") 2>/dev/null; then
@@ -1065,7 +1139,7 @@ new_one() {
   fail "$1" "$err"
 }
 rep_one() {
-  if [ ! -f "$4" ] || [ -L "$4" ]; then settled "$1" "$5"; return; fi
+  if [ ! -f "$4" ] || [ -L "$4" ]; then gone "$1" "$5"; return; fi
   cur=$(find "$5" -maxdepth 0 -type f -printf '%s|%T@|%C@' 2>/dev/null)
   if [ "$cur" != "$3" ]; then say "$1" BLOCKED ''; return; fi
   if [ -n "$2" ]; then chmod "$2" -- "$4" 2>/dev/null; fi
@@ -1073,26 +1147,33 @@ rep_one() {
 }
 land_new() {
   i=$1; S=$2; D=$3; shift 3
-  (cd -- "$S" && ln -t "$D" -- "$@") >/dev/null 2>&1
-  ok=1
-  for n in "$@"; do
-    if [ -L "$D/$n" ] || ! [ "$S/$n" -ef "$D/$n" ]; then ok=0; break; fi
-  done
-  if [ "$ok" = 1 ]; then
-    (cd -- "$S" && rm -f -- "$@") 2>/dev/null
-    if report "$i" "$D" "$@"; then return; fi
+  fresh=
+  if all_staged "$S" "$@" &&
+    [ -z "$(cd -- "$S" && find "$@" -maxdepth 0 -links +1 2>/dev/null)" ]; then fresh=1; fi
+  if [ -n "$fresh" ]; then
+    (cd -- "$S" && ln -t "$D" -- "$@") >/dev/null 2>&1
+    ok=1
+    for n in "$@"; do
+      if [ -L "$D/$n" ] || ! [ "$S/$n" -ef "$D/$n" ]; then ok=0; break; fi
+    done
+    if [ "$ok" = 1 ]; then
+      (cd -- "$S" && rm -f -- "$@") 2>/dev/null
+      if report "$i" "$D" "$@"; then return; fi
+    fi
   fi
   for n in "$@"; do new_one "$i" "$S/$n" "$D/$n"; i=$((i + 1)); done
 }
 land_rep() {
   i=$1; m=$2; e=$3; S=$4; D=$5; shift 5
+  fresh=
+  if all_staged "$S" "$@"; then fresh=1; fi
   cur=$(cd -- "$D" && find "$@" -maxdepth 0 -type f -printf '%s|%T@|%C@ ' 2>/dev/null)
-  if [ "$cur" = "$e" ]; then
+  if [ -n "$fresh" ] && [ "$cur" = "$e" ]; then
     (cd -- "$S" && { [ -z "$m" ] || chmod "$m" -- "$@"; } && mv -f -t "$D" -- "$@") >/dev/null 2>&1
+    ok=1
+    for n in "$@"; do if [ -e "$S/$n" ]; then ok=0; break; fi; done
+    if [ "$ok" = 1 ] && report "$i" "$D" "$@"; then return; fi
   fi
-  ok=1
-  for n in "$@"; do if [ -e "$S/$n" ]; then ok=0; break; fi; done
-  if [ "$ok" = 1 ] && report "$i" "$D" "$@"; then return; fi
   for n in "$@"; do
     rep_one "$i" "$m" "${e%% *}" "$S/$n" "$D/$n"
     e=${e#* }; i=$((i + 1))
@@ -1100,18 +1181,17 @@ land_rep() {
 }
 "#;
 
-fn build_land_script(task_tag: &str, base: usize, chunk: &[LandRequest]) -> String {
+/// 真正干活的是里层的 `sh`：它的环境里从一开始就有 `ZT_TASK`，断线或取消后「停进程」那一步
+/// 才找得到它，会等它把这一批做完，不会和接着的补放同时动目标。
+fn build_land_script(task_tag: &str, receipts_path: &str, chunk: &[LandRequest]) -> String {
     use crate::sftp::path as remote_path;
 
-    let mut script = format!(
-        "# zt-op: land-staged-batch\nLC_ALL=C\nZT_TASK={}\n{LAND_SCRIPT_HEAD}",
-        shell_quote(task_tag)
-    );
+    let mut script = format!("R={}\n{LAND_SCRIPT_HEAD}", shell_quote(receipts_path));
     let mode_text = |rule: &LandRule| match rule {
         LandRule::Replace { mode: Some(m), .. } => format!("{:o}", m & 0o777),
         _ => String::new(),
     };
-    // 相邻、同目录、不改名、同一种规则的放在一行里一起做。
+    // 序号相连、同目录、不改名、同一种规则的放在一行里一起做。
     let group_key = |r: &LandRequest| {
         (
             remote_path::parent(&r.staged_path),
@@ -1129,12 +1209,16 @@ fn build_land_script(task_tag: &str, base: usize, chunk: &[LandRequest]) -> Stri
         let key = group_key(first);
         let mut end = start + 1;
         if keeps_name(first) {
-            while end < chunk.len() && keeps_name(&chunk[end]) && group_key(&chunk[end]) == key {
+            while end < chunk.len()
+                && keeps_name(&chunk[end])
+                && chunk[end].key == chunk[end - 1].key + 1
+                && group_key(&chunk[end]) == key
+            {
                 end += 1;
             }
         }
         let group = &chunk[start..end];
-        let idx = base + start;
+        let idx = first.key;
         let (stage_dir, final_dir, is_new, mode) = &key;
         let mut expected = String::new();
         for r in group {
@@ -1150,6 +1234,7 @@ fn build_land_script(task_tag: &str, base: usize, chunk: &[LandRequest]) -> Stri
                 shell_quote(&first.staged_path),
                 shell_quote(&first.final_path),
             );
+            script.push_str("fresh=\n");
             if *is_new {
                 script.push_str(&format!("new_one '{idx}' {st} {dst}\n"));
             } else {
@@ -1175,7 +1260,18 @@ fn build_land_script(task_tag: &str, base: usize, chunk: &[LandRequest]) -> Stri
         }
         start = end;
     }
-    script
+    let body = String::from_utf8_lossy(&crate::ssh::connection::script_stdin(&script)).into_owned();
+    format!(
+        concat!(
+            "# zt-op: land-staged-batch\n",
+            "LC_ALL=C\n",
+            "export LC_ALL\n",
+            "zt_land={}\n",
+            "printf '%s' \"$zt_land\" | ZT_TASK={} sh -s\n",
+        ),
+        shell_quote(&body),
+        shell_quote(task_tag),
+    )
 }
 
 /// 落位脚本里的一项（供纯内存假执行器还原 [`land_staged_files`] 要做的事）。
@@ -1215,8 +1311,12 @@ pub fn decode_land_script(script: &str) -> Vec<DecodedLandItem> {
         }
         out
     }
+    let body = script
+        .split_once("\nzt_land=")
+        .and_then(|(_, rest)| quoted(rest).into_iter().next())
+        .unwrap_or_default();
     let mut items = Vec::new();
-    for line in script.lines() {
+    for line in body.lines() {
         let Some((op, args)) = line.split_once(' ') else {
             continue;
         };
@@ -1303,15 +1403,19 @@ mod tests {
             .await
             .expect("read staged files");
         let reqs = [LandRequest {
+            key: 0,
             staged_path: staged.to_owned(),
             final_path: dst.to_owned(),
             rule,
             ident: idents[&remote_path::file_name(staged)],
         }];
         let mut out = Vec::new();
-        land_staged_files(host, "srv-b", "zt_land", &reqs, &mut out, &cancel)
-            .await
-            .expect("land script");
+        let receipts = format!("{dir}/.receipts");
+        land_staged_files(
+            host, "srv-b", "zt_land", &receipts, &reqs, &mut out, &cancel,
+        )
+        .await
+        .expect("land script");
         assert_eq!(out.len(), 1);
         out.remove(0).1
     }
@@ -1552,6 +1656,7 @@ mod tests {
         for side in ["new", "old"] {
             for n in &names {
                 reqs.push(LandRequest {
+                    key: 7 + reqs.len(),
                     staged_path: format!("{stage}/{side}/{n}"),
                     final_path: format!("{root}/dst/{side}/{n}"),
                     rule: if side == "new" {
@@ -1567,9 +1672,9 @@ mod tests {
             }
         }
         assert_eq!(
-            decode_land_script(&build_land_script("zt", 0, &reqs[..1])),
+            decode_land_script(&build_land_script("zt", "/r", &reqs[..1])),
             vec![DecodedLandItem {
-                index: 0,
+                index: 7,
                 staged_path: reqs[0].staged_path.clone(),
                 final_path: reqs[0].final_path.clone(),
                 expected: None,
@@ -1585,26 +1690,52 @@ mod tests {
             q(&format!("dst/old/{}", names[last])),
         ));
         assert_eq!(foreign.exit_code, Some(0));
-        let blocked = [last, names.len() + last];
+        let blocked = [7 + last, 7 + names.len() + last];
 
-        // 第二遍等于「放好了但结果没收到」：结论必须一样
-        for round in 0..2 {
-            let mut out = Vec::new();
-            land_staged_files(host, "srv-b", "zt", &reqs, &mut out, &cancel)
-                .await
-                .unwrap();
-            assert_eq!(out.len(), reqs.len());
-            for (idx, outcome) in out {
-                if blocked.contains(&idx) {
-                    assert_eq!(outcome, LandOutcome::Blocked, "round {round} item {idx}");
-                } else {
-                    assert!(
-                        matches!(outcome, LandOutcome::Landed(st) if st.size == 4),
-                        "round {round} item {idx}: {outcome:?}"
-                    );
+        let receipts = format!("{root}/receipts");
+        let mut first = HashMap::new();
+        let mut out = Vec::new();
+        land_staged_files(host, "srv-b", "zt", &receipts, &reqs, &mut out, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), reqs.len());
+        for (key, outcome) in out {
+            match outcome {
+                LandOutcome::Landed(st) if !blocked.contains(&key) && st.size == 4 => {
+                    first.insert(key, st);
                 }
+                LandOutcome::Blocked if blocked.contains(&key) => {}
+                other => panic!("item {key}: {other:?}"),
             }
         }
+        // 放好的每一个都留下了回执，快照和报回来的一样；没放的没有回执
+        let read = || read_land_receipts(host, "srv-b", &receipts, idle, &cancel);
+        let saved = read().await.unwrap();
+        assert_eq!(saved.len(), first.len());
+        for req in &reqs {
+            if let Some((ident, stamp)) = saved.get(&req.key) {
+                assert!(is_same_file(&req.ident, ident));
+                assert_eq!(first.get(&req.key), Some(stamp));
+            }
+        }
+
+        // 再跑一遍：暂存文件已经不在了，这次不是它放的，一个都不认，也不补写回执
+        let mut out = Vec::new();
+        land_staged_files(host, "srv-b", "zt", &receipts, &reqs, &mut out, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), reqs.len());
+        for (key, outcome) in out {
+            if blocked.contains(&key) {
+                assert_eq!(outcome, LandOutcome::Blocked, "item {key}");
+            } else {
+                assert!(
+                    matches!(outcome, LandOutcome::Failed(_)),
+                    "item {key}: {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(read().await.unwrap(), saved);
         for (side, theirs) in [("new", "them"), ("old", "edited")] {
             for (i, n) in names.iter().enumerate() {
                 let got = host.run_sync(&format!("cat -- {}", q(&format!("dst/{side}/{n}"))));
@@ -1616,17 +1747,122 @@ mod tests {
             }
         }
 
-        // 放好以后被别人换成同大小、同修改时间的文件：再问一次也不会认成我们的
-        let swapped = host.run_sync(&format!(
-            "f={}; printf 'EVIL' > \"$f.x\" && touch -r \"$f\" -- \"$f.x\" && mv -f -- \"$f.x\" \"$f\"",
-            q(&format!("dst/new/{}", names[0])),
+        // 写了一半的回执不算数
+        let torn = host.run_sync(&format!(
+            "printf 'ITEM=900|HERE|1|2|4|10.0|1' >> {}",
+            shell_quote(&receipts)
         ));
-        assert_eq!(swapped.exit_code, Some(0), "{}", swapped.stderr);
-        let mut out = Vec::new();
-        land_staged_files(host, "srv-b", "zt", &reqs[..1], &mut out, &cancel)
+        assert_eq!(torn.exit_code, Some(0));
+        assert_eq!(read().await.unwrap(), saved);
+    }
+
+    /// 上次链接到一半就没了（暂存文件还在，和目标是同一个文件）：说不清之后有没有人改过，不认，
+    /// 也不动目标；同一批里还没放的照常放。
+    #[tokio::test]
+    async fn real_sh_half_linked_file_is_not_claimed() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let setup = host.run_sync(&format!(
+            "cd -- {} && mkdir st dst && printf ours > st/a && printf ours > st/b && ln st/a dst/a",
+            shell_quote(root)
+        ));
+        assert_eq!(setup.exit_code, Some(0), "{}", setup.stderr);
+        let cancel = AtomicBool::new(false);
+        let idle = Duration::from_secs(20);
+        let stage = format!("{root}/st");
+        let idents = scan_stage_idents(host, "srv-b", &stage, idle, &cancel)
             .await
             .unwrap();
-        assert_eq!(out, vec![(0, LandOutcome::Blocked)]);
+        let reqs: Vec<LandRequest> = ["a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(key, n)| LandRequest {
+                key,
+                staged_path: format!("{stage}/{n}"),
+                final_path: format!("{root}/dst/{n}"),
+                rule: LandRule::New,
+                ident: idents[*n],
+            })
+            .collect();
+        let receipts = format!("{root}/receipts");
+        let mut out = Vec::new();
+        land_staged_files(host, "srv-b", "zt", &receipts, &reqs, &mut out, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(out[0], (0, LandOutcome::Failed(_))), "{out:?}");
+        assert!(matches!(out[1], (1, LandOutcome::Landed(_))), "{out:?}");
+        let left = host.run_sync(&format!(
+            "cd -- {} && cat dst/a dst/b && ls -A st",
+            shell_quote(root)
+        ));
+        assert_eq!(left.stdout, "oursours");
+    }
+
+    /// 落位脚本收到 TERM 不会停在半路：手上这一批做完、回执写完才退出；
+    /// 而且「停进程」按任务标识找得到它。
+    #[test]
+    fn real_sh_landing_finishes_its_batch_after_term() {
+        let Some(tmp) = PosixTempDir::try_new() else {
+            return;
+        };
+        if !cfg!(target_os = "linux") {
+            return; // 要 /proc/<pid>/environ
+        }
+        let host = tmp.host();
+        let root = &tmp.posix_path;
+        let count = 60;
+        let setup = host.run_sync(&format!(
+            "cd -- {} && mkdir st dst && i=0 && while [ $i -lt {count} ]; do printf x > st/$i.s; i=$((i+1)); done",
+            shell_quote(root)
+        ));
+        assert_eq!(setup.exit_code, Some(0), "{}", setup.stderr);
+        // 每个都改名，一个一个放，留出发信号的时间
+        let reqs: Vec<LandRequest> = (0..count)
+            .map(|key| LandRequest {
+                key,
+                staged_path: format!("{root}/st/{key}.s"),
+                final_path: format!("{root}/dst/{key}"),
+                rule: LandRule::New,
+                ident: StagedIdent {
+                    dev: 0,
+                    ino: 0,
+                    size: 1,
+                    mtime: (0, 0),
+                },
+            })
+            .collect();
+        let script = build_land_script("zt_term_probe", &format!("{root}/receipts"), &reqs);
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| host.run_sync(&script));
+            let hit = host.run_sync(&format!(
+                concat!(
+                    "cd -- {} && n=0
+",
+                    "while [ ! -e dst/1 ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done
+",
+                    "p=$(grep -l -z -Fx ZT_TASK=zt_term_probe /proc/[0-9]*/environ 2>/dev/null)
+",
+                    "[ -n \"$p\" ] || exit 1
+",
+                    "for e in $p; do q=${{e#/proc/}}; kill -TERM \"${{q%/environ}}\" 2>/dev/null; done
+",
+                    "printf HIT
+",
+                ),
+                shell_quote(root)
+            ));
+            assert_eq!(hit.stdout, "HIT", "{}", hit.stderr);
+            run.join().unwrap();
+        });
+        let left = host.run_sync(&format!(
+            "cd -- {} && ls dst | wc -l && wc -l < receipts && ls st | wc -l",
+            shell_quote(root)
+        ));
+        let counts: Vec<&str> = left.stdout.split_whitespace().collect();
+        assert_eq!(counts, ["60", "60", "0"]);
     }
 
     #[tokio::test]
