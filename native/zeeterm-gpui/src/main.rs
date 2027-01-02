@@ -70,6 +70,7 @@ mod links;
 mod live_support;
 mod main_window;
 mod menu_kit;
+mod network_dir;
 mod os_icons;
 mod panic_log;
 mod portable;

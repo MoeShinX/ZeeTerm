@@ -411,6 +411,8 @@ pub struct MainWindow {
     /// 启动时的崩溃记录扫过没有（只扫一次），以及扫出来还没弹出的提示（等别的对话框关掉、解锁之后再弹）。
     crash_scanned: bool,
     crash_pending: Option<crate::crash_report::Pending>,
+    /// 启动时看过数据目录在不在网络共享上没有（只看一次）。
+    network_dir_checked: bool,
     // ---- 右侧面板、对话框、主机页的界面状态 ----
     pub(super) panels: PanelState,
     /// 右侧面板的宽度（拖动、双击恢复、记在设置表里）。
@@ -734,6 +736,7 @@ impl MainWindow {
             tokenway_seen: 0,
             recovery_scanned: false,
             crash_scanned: false,
+            network_dir_checked: false,
             crash_pending: None,
             panels: PanelState::default(),
             aside_width,
@@ -875,6 +878,7 @@ impl MainWindow {
         if self.tick_count >= 2 && app_lock_ui::startup_scans_allowed() {
             self.scan_crash_once(window, cx);
             self.show_crash_prompt_if_ready(cx);
+            self.check_network_dir_once(window, cx);
         }
         self.record_net_history();
         if changed {
@@ -1420,6 +1424,31 @@ impl MainWindow {
         }
         #[cfg(not(all(test, debug_assertions)))]
         window.push_notification(message.to_owned(), cx);
+    }
+
+    /// 数据目录在网络共享上时提醒一次（见 `network_dir`）。文字较长，不自动收起，等用户自己关。
+    fn check_network_dir_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network_dir_checked {
+            return;
+        }
+        self.network_dir_checked = true;
+        let dir = crate::settings::data_dir();
+        let Ok(rx) = bridge::on_blocking(move || crate::network_dir::take_notice(&dir)) else {
+            return;
+        };
+        self.await_result(rx, window, cx, |_, needed, window, cx| {
+            if needed {
+                use crate::network_dir::NetworkDirMsg;
+                use gpui_kit::component::notification::Notification;
+
+                window.push_notification(
+                    Notification::warning(crate::i18n::t(NetworkDirMsg::Body))
+                        .title(crate::i18n::t(NetworkDirMsg::Title))
+                        .autohide(false),
+                    cx,
+                );
+            }
+        });
     }
 
     /// 终端工作区的状态提示：错误用错误样式，普通状态用普通通知。

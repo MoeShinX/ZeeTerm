@@ -164,7 +164,9 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "An SSH host's user name cannot be empty; fill in the user name first"
         }
         "store.dpapi_protect_failed" => "CryptProtectData failed: {cause}",
-        "store.dpapi_unprotect_failed" => "CryptUnprotectData failed: {cause}",
+        "store.dpapi_unprotect_failed" => {
+            "This Windows environment cannot read the saved credentials; the computer or the Windows user may have changed. Export an \"Offline Backup File\" on the original computer and import it here, or enter the credentials again. What was saved has not been changed. Details: CryptUnprotectData failed: {cause}"
+        }
         "store.vault_unavailable" => {
             "The system keyring (or the local key file) cannot be used right now, so saved passwords cannot be encrypted or decrypted: {cause}"
         }
@@ -214,6 +216,24 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
         }
         "ssh.key_passphrase_still_wrong" => {
             "Still cannot open the private key with this passphrase: {cause}"
+        }
+        "ssh.key_file_not_found" => {
+            "The private key file {path} was not found on this computer. It may have been moved, or its drive may not be connected. Select the key file again in the credential ({cause})"
+        }
+        "ssh.key_file_denied" => {
+            "No permission to read the private key file {path}. Check the file permissions, or select the key file again in the credential ({cause})"
+        }
+        "ssh.key_file_unreadable" => {
+            "Cannot read the private key file {path}. Check that its location (for example a network share) can be reached right now, or select the key file again in the credential ({cause})"
+        }
+        "ssh.key_file_format_bad" => {
+            "{path} is not a recognized private key file. The wrong file may be selected (for example the .pub public key), or the file is damaged. Select the key file again in the credential ({cause})"
+        }
+        "ssh.key_vault_format_bad" => {
+            "The private key saved in the credential cannot be recognized; it may be incomplete or damaged. Import the private key again ({cause})"
+        }
+        "ssh.key_encryption_unsupported" => {
+            "This private key uses an old PEM encryption method that is not supported, so a passphrase cannot open it. Convert it to the OpenSSH format with ssh-keygen -p -f <key file>, then select or import it again"
         }
         "ssh.agent_unreachable" => {
             "Could not connect to the OpenSSH agent named pipe or to Pageant"

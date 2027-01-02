@@ -85,18 +85,24 @@ pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, ZeetermError> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|err| {
-            ZeetermError::Secret(
-                Reason::new(
-                    rk::DPAPI_UNPROTECT_FAILED,
-                    format!("CryptUnprotectData 失败：{err}"),
-                )
-                .with("cause", &err),
-            )
-        })?;
+        .map_err(|err| unprotect_failed(&err))?;
     }
 
     Ok(unsafe { take_blob(output) })
+}
+
+/// 解不开多半是换了电脑或 Windows 用户，不是登录密码错：说清原因和出路，系统错误码留在末尾备查。
+#[cfg(windows)]
+fn unprotect_failed(err: &windows::core::Error) -> ZeetermError {
+    ZeetermError::Secret(
+        Reason::new(
+            rk::DPAPI_UNPROTECT_FAILED,
+            format!(
+                "当前 Windows 环境读不出已保存的凭据，可能换过电脑或 Windows 用户。可以回到原来的电脑导出「离线备份文件」再到这里导入，或者在这里重新填写凭据；原来保存的内容没有改动。详情：CryptUnprotectData 失败：{err}"
+            ),
+        )
+        .with("cause", err),
+    )
 }
 
 /// 把 DPAPI 分配的输出 blob 拷成 `Vec`，然后释放。
@@ -199,6 +205,21 @@ mod tests {
             *byte ^= 0xff;
         }
         assert!(unprotect(&blob).is_err(), "改过的密文不该解得开");
+    }
+
+    /// 换了电脑 / Windows 用户时系统给的就是这个码（NTE_BAD_KEY_STATE）。
+    #[test]
+    fn an_undecryptable_secret_explains_the_cause_and_the_way_out() {
+        let bad_key_state = windows::core::HRESULT(0x8009_000B_u32 as i32);
+        let err = unprotect_failed(&windows::core::Error::from_hresult(bad_key_state));
+        let ZeetermError::Secret(reason) = err else {
+            panic!("应该是敏感信息错误，不能算成认证失败");
+        };
+        assert_eq!(reason.key(), rk::DPAPI_UNPROTECT_FAILED);
+        let text = reason.zh();
+        for needle in ["换过电脑", "离线备份文件", "重新填写", "0x8009000B"] {
+            assert!(text.contains(needle), "缺「{needle}」：{text}");
+        }
     }
 
     #[test]
