@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use zeeterm_core::error::{Reason, reason_keys};
+use zeeterm_core::sftp::direct_copy::DirectJobState;
 use zeeterm_core::sftp::transfer::TransferState;
 
 use super::props::size_long;
@@ -99,6 +100,10 @@ pub(super) struct RowFacts<'a> {
     pub(super) skipped_notes: usize,
     /// 传输时服务器没有给源大小（引擎写了 `XFER_NOTE_SIZE_UNVERIFIED`）：对账不写「字节数与源一致」。
     pub(super) size_unverified: bool,
+    /// 直传行专属状态（U80：按直传状态表归组与计数，`None` 表示普通 SFTP / 本机中转任务）。
+    pub(super) direct: Option<super::direct_ui::DirectRowFacts>,
+    /// 直传收尾核对通过时的数量与总大小摘要（严格只写核对过数量和大小，不写内容已校验）。
+    pub(super) direct_verified_summary: Option<&'a str>,
 }
 
 /// 按 `Reason::key()` 数出规划/遍历阶段的跳过说明条数（只计 3 个 `XFER_NOTE_SKIPPED_*`，
@@ -141,6 +146,24 @@ pub(super) enum QueueGroup {
 
 /// 这一行归到哪一组。
 pub(super) fn row_group(row: &RowFacts<'_>) -> QueueGroup {
+    if let Some(d) = &row.direct {
+        if d.process_stop_unconfirmed {
+            return QueueGroup::Attention;
+        }
+        return match &d.state {
+            DirectJobState::NeedsAttention(_) => QueueGroup::Attention,
+            DirectJobState::Probing
+            | DirectJobState::Preparing
+            | DirectJobState::Transferring
+            | DirectJobState::Verifying
+            | DirectJobState::Cancelling => QueueGroup::Active,
+            DirectJobState::StatusUnknown => QueueGroup::PausedOrReconnect,
+            DirectJobState::Queued => QueueGroup::Queued,
+            DirectJobState::Done | DirectJobState::Cancelled | DirectJobState::Skipped => {
+                QueueGroup::History
+            }
+        };
+    }
     match row.state {
         TransferState::Failed(_) | TransferState::WaitingConflict => QueueGroup::Attention,
         TransferState::Done if reconcile_is_mismatch(row) => QueueGroup::Attention,
@@ -190,7 +213,11 @@ pub(super) fn group_rows(rows: &[RowFacts<'_>], expand_history: bool) -> Grouped
             QueueGroup::Queued => queued.push(index),
             QueueGroup::History => {
                 history_count += 1;
-                if matches!(row.state, TransferState::Done) {
+                let is_done = match &row.direct {
+                    Some(d) => d.state == DirectJobState::Done,
+                    None => matches!(row.state, TransferState::Done),
+                };
+                if is_done {
                     let is_newer = match latest_done {
                         None => true,
                         Some(prev) => rows[index]
@@ -328,6 +355,39 @@ impl QueueCounts {
         };
 
         for row in rows {
+            if let Some(d) = &row.direct {
+                if d.state == DirectJobState::Transferring {
+                    counts.running_speed_bps =
+                        counts.running_speed_bps.saturating_add(row.speed_bps);
+                }
+                match &d.state {
+                    DirectJobState::Probing
+                    | DirectJobState::Preparing
+                    | DirectJobState::Transferring
+                    | DirectJobState::Verifying
+                    | DirectJobState::Cancelling => counts.active += 1,
+                    DirectJobState::NeedsAttention(_) => {
+                        if d.needs_answer {
+                            counts.needs_answer += 1;
+                        } else {
+                            counts.failed += 1;
+                        }
+                    }
+                    DirectJobState::Queued | DirectJobState::StatusUnknown => counts.waiting += 1,
+                    DirectJobState::Done => {
+                        counts.done += 1;
+                        counts.done_bytes_total = counts
+                            .done_bytes_total
+                            .saturating_add(row.done_bytes.max(row.total_bytes));
+                        if row_skipped_count(row) > 0 {
+                            counts.done_with_skipped_notes += 1;
+                        }
+                    }
+                    DirectJobState::Cancelled => counts.cancelled += 1,
+                    DirectJobState::Skipped => counts.skipped += 1,
+                }
+                continue;
+            }
             if matches!(row.state, TransferState::Running) {
                 counts.running_speed_bps = counts.running_speed_bps.saturating_add(row.speed_bps);
             }
@@ -547,6 +607,37 @@ pub(super) fn eta_text(seconds: Option<u64>) -> String {
 /// 传完之后的对账一句话：几个文件、多少字节、和源是否一致（有跳过文件时分别写明传了多少、跳过几个）、
 /// 用时和平均速度。只在“已完成”的行上给；扣掉跳过字节后仍对不上要明说。
 pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -> Option<String> {
+    if let Some(d) = &row.direct {
+        if d.state != DirectJobState::Done {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(summary) = row.direct_verified_summary {
+            parts.push(summary.to_owned());
+        }
+        if let Some(elapsed) = elapsed {
+            let seconds = elapsed.as_secs_f64();
+            if seconds < 1.0 {
+                parts.push(t(super::SftpMsg::QueueTimeUnderOneSecond).to_owned());
+            } else if row.done_bytes > 0 {
+                parts.push(format!(
+                    "{}{}{}{}",
+                    t(super::SftpMsg::QueueTimePrefix),
+                    seconds.round() as u64,
+                    t(super::SftpMsg::QueueTimeAvgMiddle),
+                    speed_text((row.done_bytes as f64 / seconds) as u64)
+                ));
+            } else {
+                parts.push(format!(
+                    "{}{}{}",
+                    t(super::SftpMsg::QueueTimePrefix),
+                    seconds.round() as u64,
+                    t(super::SftpMsg::QueueTimeSuffix)
+                ));
+            }
+        }
+        return (!parts.is_empty()).then(|| parts.join(t(super::SftpMsg::QueuePartSeparator)));
+    }
     if !matches!(row.state, TransferState::Done) {
         return None;
     }
@@ -648,6 +739,12 @@ pub(super) fn reconcile_summary(row: &RowFacts<'_>, elapsed: Option<Duration>) -
 /// 对账有没有出问题（界面用警示色画）。有跳过的文件时按 `done_bytes + skipped_bytes == total_bytes` 核对；
 /// 扣掉跳过字节后仍对不上照样算异常。
 pub(super) fn reconcile_is_mismatch(row: &RowFacts<'_>) -> bool {
+    if let Some(d) = &row.direct {
+        return matches!(
+            &d.state,
+            DirectJobState::NeedsAttention(r) if r.key() == reason_keys::DIRECT_VERIFY_MISMATCH
+        );
+    }
     matches!(row.state, TransferState::Done)
         && ((row.total_files > 1 && row.done_files != row.total_files)
             || (row.total_bytes > 0
@@ -681,6 +778,8 @@ mod tests {
             finished: None,
             skipped_notes: 0,
             size_unverified: false,
+            direct: None,
+            direct_verified_summary: None,
         }
     }
 

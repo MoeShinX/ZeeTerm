@@ -760,6 +760,16 @@ impl SftpDemo {
             cx.notify();
             return true;
         }
+        // 直传粘贴：焦点在 SFTP 文件栏时的 Ctrl+Shift+V（macOS Cmd+Shift+V）；终端窗格有独立焦点不受影响。
+        if (m.control || m.platform) && !m.alt && m.shift && key == "v" {
+            if side == Side::Remote {
+                self.direct_paste_here(cx);
+            } else {
+                self.warn(t(super::direct_ui::DirectUiMsg::MenuReasonRemoteOnly));
+            }
+            cx.notify();
+            return true;
+        }
         if m.alt && !m.control && key == "enter" {
             // Alt+Enter = 属性，不是“回车打开”。
             let selected = self.pane(side).selected();

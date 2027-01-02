@@ -1055,6 +1055,136 @@ pub(crate) fn english(key: &str) -> Option<&'static str> {
             "tool authorization for the previous session was revoked; please send again"
         }
         "agent.binary_not_found" => "could not find {agent}",
+        "direct.not_linux" => {
+            "{host} is not running Linux (found {os}); direct server-to-server transfer is not supported"
+        }
+        "direct.no_ssh" => "The ssh client is not installed on {host}",
+        "direct.no_rsync" => "rsync is not installed on {host}",
+        "direct.rsync_too_old" => {
+            "rsync on {host} is too old (found {version}, requires 3.1 or newer)"
+        }
+        "direct.no_boot_id" => {
+            "Cannot read the boot ID (/proc/sys/kernel/random/boot_id) on {host} to verify server identity"
+        }
+        "direct.unsafe_endpoint" => {
+            "The address or user name for {host} contains unsafe characters ({detail}) and was refused"
+        }
+        "direct.proxy_command" => {
+            "The SSH configuration on {runner} uses ProxyCommand for {target}, which prevents enforcing host-key safety options across hops (use ProxyJump instead)"
+        }
+        "direct.ssh_config_error" => {
+            "Failed to inspect the SSH configuration (ssh -G) on {runner}: {detail}"
+        }
+        "direct.host_key_unconfirmed" => {
+            "{runner} has not confirmed the host key fingerprint of {target}; run `ssh {ssh_hint}` once manually in {runner}'s terminal to confirm it first"
+        }
+        "direct.host_key_changed" => {
+            "The host key fingerprint recorded on {runner} for {target} has changed (or is revoked); connection refused"
+        }
+        "direct.auth_failed" => {
+            "{runner} cannot sign in to {target} without a password (configure passwordless SSH key login between the two servers first)"
+        }
+        "direct.dns_failed" => "{runner} cannot resolve host name {target}",
+        "direct.connection_refused" => {
+            "Connection from {runner} to {target} was refused (port closed or blocked by firewall)"
+        }
+        "direct.connect_timeout" => {
+            "Connection from {runner} to {target} timed out (network unreachable or blocked by firewall)"
+        }
+        "direct.network_unreachable" => "{runner} cannot reach {target}: {detail}",
+        "direct.identity_mismatch" => {
+            "{target} reached from {runner} is not the same machine as the target server (verification token or boot_id mismatch)"
+        }
+        "direct.probe_timeout" => {
+            "Direct transfer check reached the 30-second time limit and stopped"
+        }
+        "direct.not_checked" => "Not checked (30-second check time limit reached)",
+        "direct.exec_failed" => "Failed to run check command on {host}: {detail}",
+        "direct.unsafe_filename" => {
+            "A file name or path contains content that cannot be handled safely ({detail}); transfer refused"
+        }
+        "direct.target_symlink_dir" => {
+            "The target path contains a symbolic-link directory ({path}); direct transfer was refused to avoid modifying or replacing your symlink"
+        }
+        "direct.rsync_disk_full" => "Not enough disk space on the target server: {detail}",
+        "direct.rsync_permission_denied" => "Permission denied on the server: {detail}",
+        "direct.rsync_partial_failure" => {
+            "Some files failed to transfer (rsync exit code 23): {detail}"
+        }
+        "direct.rsync_source_vanished" => {
+            "Source files vanished during transfer (rsync exit code 24): {detail}"
+        }
+        "direct.rsync_timeout" => {
+            "The transfer link between the two servers timed out (rsync exit code {code})"
+        }
+        "direct.rsync_ssh_failed" => {
+            "The SSH / rsync data stream between the servers broke (exit code 12): {detail}"
+        }
+        "direct.rsync_failed" => "rsync transfer failed (exit code {code}): {detail}",
+        "direct.rsync_no_exit" => {
+            "The rsync channel closed without returning an exit code; transfer incomplete"
+        }
+        "direct.status_unknown" => "Status unknown, waiting to reconnect",
+        "direct.process_stop_unconfirmed" => {
+            "Still cannot confirm after reconnecting whether the old transfer process on {host} has exited"
+        }
+        "direct.reconnect_target_changed" => {
+            "Target files changed before resuming ({detail}); please choose how to proceed"
+        }
+        "direct.reconnect_source_type_changed" => {
+            "Source entry {path} no longer exists or changed its type; transfer stopped"
+        }
+        "direct.note_skipped_symlink" => "Skipped symbolic link: {path}",
+        "direct.note_skipped_special" => "Skipped special file: {path}",
+        "direct.note_source_updated" => {
+            "Source file changed before retry and was re-transferred with new content: {path}"
+        }
+        "direct.temp_dir_leftover" => {
+            "Not connected to {host}; temporary directory remains at {path}"
+        }
+        "direct.type_conflict" => {
+            "Type conflict: source {source} is a {src_kind_en}, while target {target} already exists as a {dst_kind_en}; target was left untouched"
+        }
+        "direct.exclusive_target_taken" => {
+            "Target {target} was created by another operation right before landing; transfer stopped so you can choose how to handle the conflict"
+        }
+        "direct.verify_mismatch" => {
+            "Post-transfer file count or total size verification failed: {detail}"
+        }
+        "direct.note_source_changed_mid_transfer" => {
+            "Source file changed while the transfer was running: {path}"
+        }
+        "direct.note_source_gone_at_verify" => {
+            "Source file no longer exists; checked against its size before the transfer: {path}"
+        }
+        "direct.note_source_not_file_at_verify" => {
+            "Source path is no longer a regular file; checked against its size before the transfer: {path}"
+        }
+        "direct.rename_duplicate" => {
+            "Two items would get the same name ({detail}); pick another name for the renamed one"
+        }
+        "direct.transfer_channel_failed" => {
+            "Failed to run the transfer command on {host}: {detail}"
+        }
+        "direct.verify_count_size_summary" => {
+            "Verified file count ({files}) and total size ({size})"
+        }
+        "direct.unauthorized_target" => {
+            "Refusing to start rsync: target path {path} is outside the user-confirmed destination scope"
+        }
+        "direct.no_ln_t" => {
+            "The ln command on {host} does not support -T (--no-target-directory), so safe atomic file landing is unavailable"
+        }
+        "direct.nested_type_conflicts" => {
+            "Type conflict on {count} path(s) ({paths}); target was left untouched"
+        }
+        "direct.temp_cleanup_failed" => {
+            "Failed to automatically remove temporary directory {path} on {host}; please check it manually"
+        }
+        "direct.runner_prep_failed" => {
+            "Failed to {step_en} on the runner server (its home directory may be out of disk space or not writable)"
+        }
+        "direct.step_timeout" => "Timed out waiting for a response from {host} while {step_en}",
         _ => return None,
     })
 }
@@ -1301,6 +1431,225 @@ mod opencode_v2_tests {
             assert!(
                 !text.contains('{') && !text.contains('}'),
                 "{key} 英文里残留占位符：{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_copy_p1_reason_keys_have_complete_english_translations() {
+        let cases: &[(&str, &[(&'static str, &str)])] = &[
+            (
+                reason_keys::DIRECT_NOT_LINUX,
+                &[("host", "srv-a"), ("os", "FreeBSD")],
+            ),
+            (reason_keys::DIRECT_NO_SSH, &[("host", "srv-a")]),
+            (reason_keys::DIRECT_NO_RSYNC, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_RSYNC_TOO_OLD,
+                &[("host", "srv-a"), ("version", "3.0.9")],
+            ),
+            (reason_keys::DIRECT_NO_BOOT_ID, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_UNSAFE_ENDPOINT,
+                &[("host", "srv-b"), ("detail", "leading '-'")],
+            ),
+            (
+                reason_keys::DIRECT_PROXY_COMMAND,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_SSH_CONFIG_ERROR,
+                &[("runner", "srv-a"), ("detail", "bad config option")],
+            ),
+            (
+                reason_keys::DIRECT_HOST_KEY_UNCONFIRMED,
+                &[
+                    ("runner", "srv-a"),
+                    ("target", "198.51.100.2:22"),
+                    ("ssh_hint", "ops@198.51.100.2"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_HOST_KEY_CHANGED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_AUTH_FAILED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_DNS_FAILED,
+                &[("runner", "srv-a"), ("target", "bad.internal:22")],
+            ),
+            (
+                reason_keys::DIRECT_CONNECTION_REFUSED,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_CONNECT_TIMEOUT,
+                &[("runner", "srv-a"), ("target", "198.51.100.2:22")],
+            ),
+            (
+                reason_keys::DIRECT_NETWORK_UNREACHABLE,
+                &[
+                    ("runner", "srv-a"),
+                    ("target", "198.51.100.2:22"),
+                    ("detail", "No route to host"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_IDENTITY_MISMATCH,
+                &[("runner", "srv-a"), ("target", "10.0.0.2:22")],
+            ),
+            (reason_keys::DIRECT_PROBE_TIMEOUT, &[]),
+            (reason_keys::DIRECT_NOT_CHECKED, &[]),
+            (
+                reason_keys::DIRECT_EXEC_FAILED,
+                &[("host", "srv-a"), ("detail", "channel closed")],
+            ),
+            (
+                reason_keys::DIRECT_UNSAFE_FILENAME,
+                &[("detail", "contains NUL")],
+            ),
+            (
+                reason_keys::DIRECT_TARGET_SYMLINK_DIR,
+                &[("path", "/srv/link_dir")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_DISK_FULL,
+                &[("detail", "No space left on device")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_PERMISSION_DENIED,
+                &[("detail", "Permission denied (13)")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_PARTIAL_FAILURE,
+                &[("detail", "secret.bin: Permission denied")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_SOURCE_VANISHED,
+                &[("detail", "file has vanished: /srv/tmp.log")],
+            ),
+            (reason_keys::DIRECT_RSYNC_TIMEOUT, &[("code", "30")]),
+            (
+                reason_keys::DIRECT_RSYNC_SSH_FAILED,
+                &[("detail", "Broken pipe")],
+            ),
+            (
+                reason_keys::DIRECT_RSYNC_FAILED,
+                &[("code", "1"), ("detail", "syntax error")],
+            ),
+            (reason_keys::DIRECT_RSYNC_NO_EXIT, &[]),
+            (reason_keys::DIRECT_STATUS_UNKNOWN, &[]),
+            (
+                reason_keys::DIRECT_PROCESS_STOP_UNCONFIRMED,
+                &[("host", "srv-b")],
+            ),
+            (
+                reason_keys::DIRECT_RECONNECT_TARGET_CHANGED,
+                &[("detail", "a.txt modified")],
+            ),
+            (
+                reason_keys::DIRECT_RECONNECT_SOURCE_TYPE_CHANGED,
+                &[("path", "/srv/a.txt")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SKIPPED_SYMLINK,
+                &[("path", "/srv/link")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SKIPPED_SPECIAL,
+                &[("path", "/srv/fifo")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_UPDATED,
+                &[("path", "a.txt")],
+            ),
+            (
+                reason_keys::DIRECT_TEMP_DIR_LEFTOVER,
+                &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
+            ),
+            (
+                reason_keys::DIRECT_TYPE_CONFLICT,
+                &[
+                    ("source", "/srv/app"),
+                    ("target", "/data/app"),
+                    ("src_kind_en", "file"),
+                    ("dst_kind_en", "directory"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_EXCLUSIVE_TARGET_TAKEN,
+                &[("target", "/data/app_copy")],
+            ),
+            (
+                reason_keys::DIRECT_VERIFY_MISMATCH,
+                &[("detail", "a.bin size mismatch")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_CHANGED_MID_TRANSFER,
+                &[("path", "a.bin")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_GONE_AT_VERIFY,
+                &[("path", "a.bin")],
+            ),
+            (
+                reason_keys::DIRECT_NOTE_SOURCE_NOT_FILE_AT_VERIFY,
+                &[("path", "a.bin")],
+            ),
+            (reason_keys::DIRECT_RENAME_DUPLICATE, &[("detail", "a.txt")]),
+            (
+                reason_keys::DIRECT_TRANSFER_CHANNEL_FAILED,
+                &[("host", "srv-a"), ("detail", "channel closed")],
+            ),
+            (
+                reason_keys::DIRECT_VERIFY_COUNT_SIZE_SUMMARY,
+                &[("files", "10500"), ("size", "46.0 MB")],
+            ),
+            (
+                reason_keys::DIRECT_UNAUTHORIZED_TARGET,
+                &[("path", "/data/dst/a.txt")],
+            ),
+            (reason_keys::DIRECT_NO_LN_T, &[("host", "srv-b")]),
+            (
+                reason_keys::DIRECT_NESTED_TYPE_CONFLICTS,
+                &[
+                    ("count", "2"),
+                    ("paths", "/data/dst/dir/a, /data/dst/dir/b"),
+                ],
+            ),
+            (
+                reason_keys::DIRECT_TEMP_CLEANUP_FAILED,
+                &[("host", "srv-b"), ("path", "/data/.zeeterm-direct-tmp-1")],
+            ),
+            (
+                reason_keys::DIRECT_RUNNER_PREP_FAILED,
+                &[("code", "93"), ("step_en", "write the transfer file list")],
+            ),
+            (
+                reason_keys::DIRECT_STEP_TIMEOUT,
+                &[("host", "srv-a"), ("step_en", "scanning the file list")],
+            ),
+        ];
+
+        for (key, raw_params) in cases {
+            let params: Vec<(&'static str, String)> = raw_params
+                .iter()
+                .map(|(k, v)| (*k, (*v).to_owned()))
+                .collect();
+            let text = sentence(key, &params).unwrap_or_else(|| panic!("缺少英文模板：{key}"));
+            assert!(!text.is_empty(), "{key} 英文为空");
+            assert!(
+                !text.contains('{') && !text.contains('}'),
+                "{key} 英文里残留占位符：{text}"
+            );
+            assert!(
+                !text
+                    .chars()
+                    .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
+                "{key} 英文里包含中文：{text}"
             );
         }
     }

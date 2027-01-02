@@ -64,6 +64,7 @@ mod chmod;
 mod clip;
 mod copy;
 mod dialogs;
+mod direct_ui;
 mod drag;
 mod dup;
 mod engine;
@@ -1943,6 +1944,8 @@ enum SftpEvent {
         ask: dialogs::ExtractAsk,
         result: Result<Option<ExtractOutcome>, String>,
     },
+    /// U80 服务器间直传的探测、流式进度与状态事件。
+    Direct(direct_ui::DirectEvent),
 }
 
 /// 自动化用的测试钩子：只在 Ready 之后执行一次。
@@ -2016,6 +2019,8 @@ struct TransferRow {
     size_unverified: bool,
     /// 已点击取消、正在等引擎报终态：期间禁用暂停 / 继续 / 取消按钮，重试后恢复。
     cancelling: bool,
+    /// U80 直传任务专属状态与详情（`None` 表示普通 SFTP / 本机中转任务）。
+    pub(super) direct: Option<direct_ui::DirectRowMeta>,
     started: Instant,
     /// 第一次进入终态的时间（用来算用时和平均速度）。
     finished: Option<Instant>,
@@ -2055,8 +2060,20 @@ impl TransferRow {
             skipped_notes: 0,
             size_unverified: false,
             cancelling: false,
+            direct: None,
             started: Instant::now(),
             finished: None,
+        }
+    }
+
+    pub(super) fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    pub(super) fn is_unfinished_row(&self) -> bool {
+        match &self.direct {
+            Some(meta) => meta.state.is_unfinished(),
+            None => !self.state.is_terminal(),
         }
     }
 
@@ -2105,6 +2122,15 @@ impl TransferRow {
             finished: self.finished,
             skipped_notes: self.skipped_notes,
             size_unverified: self.size_unverified,
+            direct: self.direct.as_ref().map(|m| direct_ui::DirectRowFacts {
+                state: m.state.clone(),
+                needs_answer: m.is_needs_answer(),
+                process_stop_unconfirmed: m.is_process_unconfirmed(),
+            }),
+            direct_verified_summary: self
+                .direct
+                .as_ref()
+                .and_then(|m| m.verified_summary.as_deref()),
         }
     }
 
@@ -2262,6 +2288,12 @@ pub struct SftpDemo {
     probe_gate: SeqGate,
     /// 冲突面板里「重命名」用的名字。
     conflict_name_input: Entity<InputState>,
+    /// 直传顶层冲突面板里「改名」用的新名字输入框。
+    direct_conflict_name_input: Entity<InputState>,
+    /// 本视图当前的直传连接端点槽位（U80：连上后填入，断线时清为 `None`）。
+    direct_endpoint: direct_ui::DirectEndpointSlot,
+    /// 本视图发起或作为目标持有的直传会话控制表（按统一队列 `TransferId` 索引）。
+    direct_jobs: std::collections::HashMap<TransferId, direct_ui::DirectJobControl>,
     /// 连上之后才有：传输引擎和浏览通道分开，互不拖累。
     engine: Option<Arc<TransferEngine>>,
     /// 引擎的代号：每建 / 停一次加一。旧引擎的事件转发任务发现代号变了就退出，旧任务号的事件
@@ -2365,6 +2397,8 @@ impl SftpDemo {
         let local_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(SftpMsg::FilterPlaceholder)));
         let conflict_name_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t(SftpMsg::ConflictNamePlaceholder)));
+        let direct_conflict_name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t(SftpMsg::ConflictNamePlaceholder)));
         let remote = Pane::new(show_hidden, remote_filter, cx.focus_handle());
         let mut local = Pane::new(show_hidden, local_filter, cx.focus_handle());
@@ -2478,6 +2512,9 @@ impl SftpDemo {
             local_auto: auto_refresh::AutoRefresh::default(),
             probe_gate: SeqGate::default(),
             conflict_name_input,
+            direct_conflict_name_input,
+            direct_endpoint: Arc::new(std::sync::Mutex::new(None)),
+            direct_jobs: std::collections::HashMap::new(),
             engine: None,
             engine_gen: Arc::new(AtomicU64::new(0)),
             last_auto_reconnect: None,
@@ -2524,6 +2561,8 @@ impl SftpDemo {
             this.status = format!("{} · {message}", this.status);
         }
         this._tick = this.spawn_tick(window, cx);
+        let my_weak = cx.entity().downgrade();
+        direct_ui::register_live_sftp_demo(my_weak, cx);
         if let Some(dir) = fixture_dir {
             let rows = fixture::entries(&dir);
             this.set_remote_listing(dir, rows, NavMode::Visit, None);
@@ -2558,6 +2597,7 @@ impl SftpDemo {
             &self.remote.filter_input,
             &self.local.filter_input,
             &self.conflict_name_input,
+            &self.direct_conflict_name_input,
         ] {
             subscriptions.push(cx.observe(input, |_this, _input, cx| cx.notify()));
         }
@@ -2622,6 +2662,8 @@ impl SftpDemo {
         }
         self.conflict_name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t(SftpMsg::ConflictNamePlaceholder)));
+        self.direct_conflict_name_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t(SftpMsg::ConflictNamePlaceholder)));
         self.prefill_conflict_name(window, cx);
         // 换了窗口，旧窗口里的同名询问没了：停在询问上的移动不会再有人回答，放弃它。
         if matches!(self.dialog, Some(Dialog::MoveConflict(_))) {
@@ -2683,6 +2725,7 @@ impl SftpDemo {
             cancel.store(true, Ordering::SeqCst);
         }
         self.cancel_property_calcs();
+        self.stop_all_direct_jobs_on_close();
         self.close_prompt = false;
         self.dialog = None;
         self.moving = None;
@@ -2735,7 +2778,7 @@ impl SftpDemo {
     fn unfinished_work(&self) -> usize {
         self.transfers
             .iter()
-            .filter(|row| !row.state.is_terminal())
+            .filter(|row| row.is_unfinished_row())
             .count()
             + usize::from(self.deleting.is_some())
             // 粘贴不算：关窗口会叫停服务器端复制，但它不像压缩 / 解压那样要先问（同 0.2.14）。
@@ -2823,6 +2866,7 @@ impl SftpDemo {
                 self.remote_auto.in_flight = false;
                 self.set_remote_listing(cwd, entries, NavMode::Visit, None);
                 self.start_engine();
+                self.refresh_direct_endpoint_on_ready(cx);
                 self.probe_interactive_shell_bg();
                 self.arm_pause_hook();
                 self.run_hooks(cx);
@@ -3033,6 +3077,7 @@ impl SftpDemo {
                 self.apply_move_folder_made(dir, path, result, cx)
             }
             SftpEvent::MoveStep { job, result } => self.apply_move_step(job, result, window, cx),
+            SftpEvent::Direct(event) => self.apply_direct_event(event, window, cx),
         }
         cx.notify();
     }
@@ -3452,6 +3497,8 @@ impl SftpDemo {
 
 #[cfg(test)]
 mod auto_refresh_tests;
+#[cfg(test)]
+mod direct_ui_tests;
 #[cfg(test)]
 mod dual_server_tests;
 #[cfg(test)]

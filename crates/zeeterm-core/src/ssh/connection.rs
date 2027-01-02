@@ -41,6 +41,9 @@ const KEEPALIVE_MAX: usize = 3;
 static KEEPALIVE_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(KEEPALIVE_INTERVAL.as_secs());
 
+/// 进程内单调递增的连接代号：每次新建 [`Connection`] 加一，重连后的新连接一定拿到新代号。
+static NEXT_CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// 设置 keepalive 间隔（0 = 关闭），对新建立的连接生效。
 pub fn set_keepalive_interval(seconds: u64) {
     KEEPALIVE_SECS.store(seconds, std::sync::atomic::Ordering::SeqCst);
@@ -219,6 +222,8 @@ pub struct Connection {
     /// 这条连接上一共开过多少个通道（shell / exec / sftp / 转发）。
     /// 诊断和测试用：SFTP 要证明自己是开在**已有连接**上，不是偷偷又连了一条。
     channels_opened: AtomicUsize,
+    /// 进程内唯一的连接实例代号（重连后变化，供直传路由缓存等按连接生命周期失效）。
+    epoch: u64,
     /// 这条连接**实际连到的**服务器：用户名@主机:端口（见 [`server_identity`]）。
     /// 主机、用户名是空的（不应该发生）时是 `None`。
     identity: Option<String>,
@@ -441,6 +446,7 @@ impl Connection {
             auth_outcome,
             jumps: Vec::new(),
             channels_opened: AtomicUsize::new(0),
+            epoch: NEXT_CONNECTION_EPOCH.fetch_add(1, Ordering::Relaxed),
             identity,
             server_version: version_slot.get().cloned(),
             latency: LatencyMonitor::new(ProbeKind::Ssh),
@@ -811,6 +817,11 @@ impl Connection {
         self.channels_opened.load(Ordering::Relaxed)
     }
 
+    /// 这条连接在当前进程内的唯一实例代号（断线重连换新连接后会变化）。
+    pub fn connection_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// 在这条连接上开 `sftp` 子系统通道，返回双向字节流（不重新认证）。
     ///
     /// - 服务器没开 SFTP：子系统请求被拒 → [`ZeetermError::SftpUnavailable`]；
@@ -939,6 +950,67 @@ impl Connection {
             wait,
             max_stream_bytes,
             None,
+        )
+        .await
+    }
+
+    /// 同 [`Connection::exec_script_capture`]，但等待期间可由 `cancel` 取消（关闭执行通道）。
+    pub async fn exec_script_capture_cancellable(
+        &self,
+        script: &str,
+        wait: Duration,
+        max_stream_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ExecCapture, ZeetermError> {
+        let channel = self.open_session_channel().await?;
+        if cancel.load(Ordering::SeqCst) {
+            let _ = channel.close().await;
+            return Err(ZeetermError::Shell(Reason::new(
+                rk::EXEC_CANCELLED,
+                "已取消，命令没有发出",
+            )));
+        }
+        let stopped = || cancel.load(Ordering::SeqCst);
+        run_exec(
+            channel,
+            SCRIPT_EXEC_COMMAND,
+            Some(&script_stdin(script)),
+            wait,
+            max_stream_bytes,
+            Some(&stopped),
+        )
+        .await
+    }
+
+    /// 边跑边回调输出块的 POSIX sh 脚本执行（不带 PTY），内存中只保留最后 `tail_bytes` 字节。
+    ///
+    /// - `idle_timeout = Some(d)`：以「多久没有新输出」判超时（每收到新的 stdout / stderr 数据块就重置空闲计时器，持续有输出时不超时，H12.1）；
+    /// - `idle_timeout = None`：不设总墙钟上限（长时间大传输的链路卡死由 `rsync --timeout` 自身负责，H13.4）。
+    pub async fn exec_script_streaming(
+        &self,
+        script: &str,
+        idle_timeout: Option<Duration>,
+        tail_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+    ) -> Result<ExecStreamCapture, ZeetermError> {
+        let channel = self.open_session_channel().await?;
+        if cancel.load(Ordering::SeqCst) {
+            let _ = channel.close().await;
+            return Err(ZeetermError::Shell(Reason::new(
+                rk::EXEC_CANCELLED,
+                "已取消，命令没有发出",
+            )));
+        }
+        let stopped = || cancel.load(Ordering::SeqCst);
+        run_exec_streaming(
+            channel,
+            SCRIPT_EXEC_COMMAND,
+            Some(&script_stdin(script)),
+            idle_timeout,
+            tail_bytes,
+            Some(&stopped),
+            on_chunk,
         )
         .await
     }
@@ -1112,6 +1184,26 @@ pub struct ExecCapture {
     pub duration_ms: u64,
 }
 
+/// 流式 exec 回调里的输出流类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// [`Connection::exec_script_streaming`] 的结束汇总（内存中仅保留最后一段尾部）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecStreamCapture {
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub stdout_total_bytes: u64,
+    pub stderr_total_bytes: u64,
+    pub exit_code: Option<u32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
 /// 发 exec 之前要再核对一次的"这次请求还有效吗"（AI 工具桥的 `ExecGate` 实现它）。
 ///
 /// 放在 ssh 层而不是 ai 层：发 exec 的边界在这里，ssh 层不该知道"对话""目标列表"这些概念。
@@ -1225,6 +1317,140 @@ async fn run_exec(
         cancelled,
         duration_ms,
     })
+}
+
+/// 脚本已经退出、通道却没关时，最后一次收到数据之后再等多久。
+///
+/// 脚本启动的程序可能比脚本活得久，并且占着输出不放：链路断了以后 rsync 超时退出，
+/// 跳板机那一级的 `ssh -W` 还在等 TCP 超时。一直等通道关闭，任务会停在「传输中」十几分钟以上。
+const STREAM_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// 流式执行：每收到一块数据立即回调 `on_chunk`，内存里只保留最后 `tail_cap` 字节。
+async fn run_exec_streaming(
+    mut channel: Channel<client::Msg>,
+    command: &str,
+    stdin: Option<&[u8]>,
+    idle_timeout: Option<Duration>,
+    tail_cap: usize,
+    stopped: Option<&(dyn Fn() -> bool + Sync)>,
+    on_chunk: &(dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+) -> Result<ExecStreamCapture, ZeetermError> {
+    channel.exec(true, command).await.map_err(exec_failed)?;
+    if let Some(input) = stdin {
+        channel.data(input).await.map_err(exec_failed)?;
+        channel.eof().await.map_err(exec_failed)?;
+    }
+
+    let started = Instant::now();
+    let mut last_activity = started;
+    let mut stdout_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
+    let mut stderr_tail = std::collections::VecDeque::with_capacity(tail_cap.min(16 * 1024));
+    let mut stdout_total = 0u64;
+    let mut stderr_total = 0u64;
+    let mut exit_code = None;
+    let mut exited_at: Option<Instant> = None;
+    let mut lingering = false;
+    let mut cancelled = false;
+    let timed_out = loop {
+        if stopped.is_some_and(|stopped| stopped()) {
+            cancelled = true;
+            break false;
+        }
+        let grace_left = exited_at
+            .map(|at| STREAM_EXIT_DRAIN_GRACE.saturating_sub(at.max(last_activity).elapsed()));
+        if grace_left.is_some_and(|left| left.is_zero()) {
+            lingering = true;
+            break false;
+        }
+        let slice = match idle_timeout {
+            Some(idle) => {
+                let remaining = idle.saturating_sub(last_activity.elapsed());
+                if remaining.is_zero() {
+                    break true;
+                }
+                if stopped.is_some() {
+                    remaining.min(Duration::from_millis(100))
+                } else {
+                    remaining
+                }
+            }
+            None => {
+                if stopped.is_some() {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(3600)
+                }
+            }
+        };
+        let slice = grace_left.map_or(slice, |left| slice.min(left));
+        match timeout(slice, channel.wait()).await {
+            Err(_) if stopped.is_some() || idle_timeout.is_none() || exited_at.is_some() => {
+                continue
+            }
+            Err(_) => break true,
+            Ok(Some(event)) => match event {
+                russh::ChannelMsg::Data { ref data } => {
+                    if !data.is_empty() {
+                        last_activity = Instant::now();
+                    }
+                    stdout_total = stdout_total.saturating_add(data.len() as u64);
+                    append_tail(&mut stdout_tail, data, tail_cap);
+                    on_chunk(ExecStreamKind::Stdout, data);
+                }
+                russh::ChannelMsg::ExtendedData { ref data, .. } => {
+                    if !data.is_empty() {
+                        last_activity = Instant::now();
+                    }
+                    stderr_total = stderr_total.saturating_add(data.len() as u64);
+                    append_tail(&mut stderr_tail, data, tail_cap);
+                    on_chunk(ExecStreamKind::Stderr, data);
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                    exited_at = Some(Instant::now());
+                }
+                russh::ChannelMsg::ExitSignal { .. } => exited_at = Some(Instant::now()),
+                russh::ChannelMsg::Eof => {}
+                russh::ChannelMsg::Close => break false,
+                _ => {}
+            },
+            Ok(None) => break false,
+        }
+    };
+    if timed_out || cancelled || lingering {
+        let _ = channel.close().await;
+    }
+
+    let stdout_vec: Vec<u8> = stdout_tail.into_iter().collect();
+    let stderr_vec: Vec<u8> = stderr_tail.into_iter().collect();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(ExecStreamCapture {
+        stdout_tail: String::from_utf8_lossy(&stdout_vec).into_owned(),
+        stderr_tail: String::from_utf8_lossy(&stderr_vec).into_owned(),
+        stdout_total_bytes: stdout_total,
+        stderr_total_bytes: stderr_total,
+        exit_code,
+        timed_out,
+        cancelled,
+        duration_ms,
+    })
+}
+
+fn append_tail(buffer: &mut std::collections::VecDeque<u8>, data: &[u8], cap: usize) {
+    if cap == 0 {
+        buffer.clear();
+        return;
+    }
+    if data.len() >= cap {
+        buffer.clear();
+        buffer.extend(&data[data.len() - cap..]);
+        return;
+    }
+    let overflow = (buffer.len() + data.len()).saturating_sub(cap);
+    if overflow > 0 {
+        buffer.drain(..overflow);
+    }
+    buffer.extend(data.iter().copied());
 }
 
 /// 把"记录在哪儿"翻译成给人看的两段文字。
@@ -2380,6 +2606,19 @@ mod tests {
         }
         assert_eq!(buffer, b"abcd");
         assert_eq!(truncated, 4);
+    }
+
+    #[test]
+    fn append_tail_retains_only_the_most_recent_bytes_within_cap() {
+        let mut tail = std::collections::VecDeque::new();
+        append_tail(&mut tail, b"hello ", 8);
+        append_tail(&mut tail, b"world", 8);
+        let got: Vec<u8> = tail.iter().copied().collect();
+        assert_eq!(got, b"lo world");
+        append_tail(&mut tail, b"0123456789", 8);
+        let got2: Vec<u8> = tail.iter().copied().collect();
+        assert_eq!(got2, b"23456789");
+        assert_eq!(tail.len(), 8);
     }
 
     #[test]

@@ -34,6 +34,10 @@ pub(super) enum Dialog {
     MoveConflict(MoveConflict),
     /// 移动结束后有跳过 / 失败的项，列出来。
     MoveSummary(MoveReport),
+    /// U80：两台服务器未能通过直传检测，列出两个方向的具体原因，提供「改用本机中转」和「取消」（绝不自动中转）。
+    DirectUnavailable(super::direct_ui::DirectUnavailableDialog),
+    /// U80：`StatusUnknown` 期间点「不再跟踪」的二次确认框（明确提示「服务器上可能还在传」）。
+    DirectAbandon(super::direct_ui::DirectAbandonDialog),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -42,9 +42,14 @@ fn action_of(raw: &str) -> Result<MenuAction, String> {
         "open" => MenuAction::Open,
         "edit" => MenuAction::EditBuiltin,
         "transfer" => MenuAction::Transfer,
+        "transfer_to_right" => MenuAction::TransferToRight,
+        "transfer_to_left" => MenuAction::TransferToLeft,
+        "direct_to_right" => MenuAction::DirectTransferToRight,
+        "direct_to_left" => MenuAction::DirectTransferToLeft,
         "download_to" => MenuAction::DownloadTo,
         "copy" => MenuAction::Copy,
         "paste" => MenuAction::Paste,
+        "direct_paste" => MenuAction::DirectPaste,
         "copy_path" => MenuAction::CopyPath,
         "rename" => MenuAction::Rename,
         "move" => MenuAction::MoveTo,
@@ -113,6 +118,8 @@ impl SftpDemo {
             Some(Dialog::MoveTo(_)) => "move",
             Some(Dialog::MoveConflict(_)) => "move_conflict",
             Some(Dialog::MoveSummary(_)) => "move_summary",
+            Some(Dialog::DirectUnavailable(_)) => "direct_unavailable",
+            Some(Dialog::DirectAbandon(_)) => "direct_abandon",
         }
     }
 
@@ -773,6 +780,16 @@ impl SftpDemo {
             "seed_dual_queue" => {
                 self.seed_dual_queue_demo(cx);
             }
+            // u80_demo:<menu|probing|unavailable|queue_mixed|states>：仅调试构建离线截图用（假数据，不连真实服务器）。
+            "u80_demo" => {
+                self.seed_u80_demo(arg(0), window, cx)?;
+            }
+            // u80_live:<step>：驱动进程内假 DirectHost 跑真实 DirectCopySession 状态机以截取真实传输中/核对中/同名面板/重选画面。
+            "u80_live" => {
+                let done = self.step_u80_live(arg(0), window, cx)?;
+                cx.notify();
+                return Ok(done);
+            }
             other => return Err(format!("sftp_ui 不认识 {other:?}")),
         }
         cx.notify();
@@ -1145,6 +1162,1422 @@ impl SftpDemo {
             });
         }
         self.sync_install_state();
+    }
+
+    /// U80 服务器间直传离线截图夹具（仅 debug 构建，全部使用离线假主机与假数据，不碰任何真实服务器）。
+    #[cfg(debug_assertions)]
+    fn seed_u80_demo(
+        &mut self,
+        preset: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use std::time::{Duration, Instant};
+        use zeeterm_core::sftp::direct_copy::{
+            DirectDirection, DirectJobState, DirectionAttempt, classify_ssh_probe_error,
+            validate_address, verified_count_and_size_summary,
+        };
+        use zeeterm_core::sftp::transfer::{Direction, TransferState};
+
+        use super::clip::{self, ClipContent, ClipItem, ClipSource};
+        use super::direct_ui::{
+            DirectRowMeta, DirectUiMsg, DirectUnavailableDialog, format_attempts_lines,
+        };
+        use crate::error_text::reason_text;
+        use crate::i18n::t;
+
+        // 统一准备双服务器并排假视图：左栏 web-1 (/srv/www)，右栏 db-1 (/srv/data)
+        self.host_label = "db-1".to_owned();
+        self.local_hidden = false;
+        if self.left_remote.is_none() {
+            self.request_left_target(
+                super::left_remote::LeftTarget::Host {
+                    id: 902,
+                    label: "web-1".to_owned(),
+                },
+                window,
+                cx,
+            );
+        }
+        self.fixture_navigate("/srv/data", super::model::NavMode::Visit, cx);
+        self.dialog = None;
+        self.transfers.clear();
+        self.direct_jobs.clear();
+        self.queue_expanded_history.clear();
+
+        let clip_source = ClipSource {
+            view: 9902,
+            server_key: Some("deploy@10.20.1.11:22".to_owned()),
+            provider: None,
+            source_slot: None,
+            direct_slot: None,
+            host_label: Some("web-1".to_owned()),
+        };
+
+        let now = Instant::now();
+        let make_direct_row = |id: u64,
+                               name: &str,
+                               src_host: &str,
+                               dst_host: &str,
+                               src: &str,
+                               dst: &str,
+                               dstate: DirectJobState,
+                               tstate: TransferState,
+                               dir_used: Option<DirectDirection>,
+                               addr_used: Option<&str>,
+                               done: u64,
+                               total: u64,
+                               files: (u64, u64),
+                               pct: Option<u8>,
+                               speed: u64,
+                               eta: Option<u64>,
+                               elapsed_secs: Option<u64>,
+                               finished_ago_secs: Option<u64>| {
+            let mut row = super::TransferRow::new(
+                id,
+                name.to_owned(),
+                Direction::RemoteCopy,
+                None,
+                src.to_owned(),
+                dst.to_owned(),
+            );
+            row.source_host = Some(src_host.to_owned());
+            row.target_host = Some(dst_host.to_owned());
+            row.state = tstate;
+            row.done_files = files.0;
+            row.total_files = files.1;
+            row.done_bytes = done;
+            row.total_bytes = total;
+            row.speed_bps = speed;
+            row.eta_secs = eta;
+            row.cancelling = dstate == DirectJobState::Cancelling;
+            if let Some(ago) = finished_ago_secs {
+                let fin = now.checked_sub(Duration::from_secs(ago)).unwrap_or(now);
+                row.finished = Some(fin);
+                if let Some(el) = elapsed_secs {
+                    row.started = fin.checked_sub(Duration::from_secs(el)).unwrap_or(fin);
+                }
+            }
+            let verified_summary = (dstate == DirectJobState::Done)
+                .then(|| reason_text(&verified_count_and_size_summary(files.0, done)));
+            row.direct = Some(DirectRowMeta {
+                state: dstate,
+                waiting_conflict: false,
+                is_resuming: false,
+                switching_to_relay: false,
+                removing: false,
+                process_stop_unconfirmed: false,
+                temp_dir_prepared: false,
+                direction_used: dir_used,
+                address_used: addr_used.map(str::to_owned),
+                percent: pct,
+                verified_summary,
+                scan_progress: None,
+                temp_dir: format!("/srv/data/.zeeterm-direct-tmp-zt_demo_{id}"),
+                remote_started: true,
+            });
+            row
+        };
+
+        match preset {
+            "menu" => {
+                // 预置来自另一台服务器 web-1 的剪贴板内容，并选中右栏的 app.tar.gz，右键菜单同时出现「直传到左侧」和「直传粘贴」！
+                clip::set(ClipContent {
+                    side: Side::Remote,
+                    items: vec![ClipItem {
+                        path: "/srv/www/releases".to_owned(),
+                        is_dir: true,
+                    }],
+                    source: clip_source,
+                });
+                let wanted = vec!["/srv/data/app.tar.gz".to_owned()];
+                let rows = std::mem::take(&mut self.remote.rows);
+                self.remote.selection.select_paths(&rows, &wanted);
+                self.remote.rows = rows;
+                self.queue_open = false;
+                self.say(super::left_remote::relay_notice_text());
+            }
+            "probing" => {
+                self.queue_open = true;
+                self.queue_history_open = false;
+                self.transfers.push(make_direct_row(
+                    9501,
+                    "app.tar.gz",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/app.tar.gz",
+                    "/srv/data/app.tar.gz",
+                    DirectJobState::Probing,
+                    TransferState::Planning,
+                    None,
+                    None,
+                    0,
+                    48_234_496,
+                    (0, 1),
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+                self.say(t(DirectUiMsg::StatusProbingStarted));
+            }
+            "unavailable" => {
+                self.queue_open = false;
+                // H13.7：使用与真实探测完全一致的 `classify_ssh_probe_error` + `format_attempts_lines` 生成推/拉原因，不手写假文字
+                let push_addr =
+                    validate_address("db-1", "10.20.1.12").map_err(|e| e.to_string())?;
+                let pull_addr =
+                    validate_address("web-1", "10.20.1.11").map_err(|e| e.to_string())?;
+                let push_attempts = [DirectionAttempt {
+                    target: Some(push_addr.display_host_port(22)),
+                    reason: classify_ssh_probe_error(
+                        "web-1",
+                        &push_addr,
+                        22,
+                        "deploy",
+                        "Host key verification failed.\r\n",
+                    ),
+                }];
+                let pull_attempts = [DirectionAttempt {
+                    target: Some(pull_addr.display_host_port(22)),
+                    reason: classify_ssh_probe_error(
+                        "db-1",
+                        &pull_addr,
+                        22,
+                        "deploy",
+                        "deploy@10.20.1.11: Permission denied (publickey,password).\r\n",
+                    ),
+                }];
+                self.dialog = Some(Dialog::DirectUnavailable(DirectUnavailableDialog {
+                    job_id: 9502,
+                    source_host: "web-1".to_owned(),
+                    target_host: "db-1".to_owned(),
+                    push_lines: format_attempts_lines(&push_attempts),
+                    pull_lines: format_attempts_lines(&pull_attempts),
+                    items: vec![ClipItem {
+                        path: "/srv/www/app.tar.gz".to_owned(),
+                        is_dir: false,
+                    }],
+                    target_dir: "/srv/data".to_owned(),
+                    source_clip: clip_source,
+                    is_retry_after_attempt: false,
+                }));
+                window.focus(&self.dialog_focus, cx);
+            }
+            "queue_mixed" => {
+                self.queue_open = true;
+                self.queue_history_open = true;
+                self.queue_height = Some(465.0);
+
+                // 1. 直传进行中（Push 方向 + 内网地址）
+                self.transfers.push(make_direct_row(
+                    9601,
+                    "releases",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/releases",
+                    "/srv/data/releases",
+                    DirectJobState::Transferring,
+                    TransferState::Running,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    312_000_000,
+                    480_000_000,
+                    (142, 210),
+                    Some(65),
+                    68_500_000,
+                    Some(2),
+                    None,
+                    None,
+                ));
+                // 2. 本机中转进行中（对照直传徽标与独立并发）
+                let mut relay_run = super::TransferRow::new(
+                    9602,
+                    "nginx.conf".to_owned(),
+                    Direction::RemoteCopy,
+                    None,
+                    "/srv/www/nginx.conf".to_owned(),
+                    "/srv/data/nginx.conf".to_owned(),
+                );
+                relay_run.source_host = Some("web-1".to_owned());
+                relay_run.target_host = Some("db-1".to_owned());
+                relay_run.state = TransferState::Running;
+                relay_run.total_files = 1;
+                relay_run.done_bytes = 12_288;
+                relay_run.total_bytes = 24_576;
+                relay_run.speed_bps = 1_200_000;
+                relay_run.eta_secs = Some(1);
+                self.transfers.push(relay_run);
+
+                // 3. 直传进行中 #2（Pull 方向）
+                self.transfers.push(make_direct_row(
+                    9603,
+                    "logs-2026-12.tar.zst",
+                    "db-1",
+                    "web-1",
+                    "/srv/data/logs-2026-12.tar.zst",
+                    "/srv/www/logs-2026-12.tar.zst",
+                    DirectJobState::Transferring,
+                    TransferState::Running,
+                    Some(DirectDirection::Pull),
+                    Some("deploy@10.20.1.12:22"),
+                    96_000_000,
+                    240_000_000,
+                    (0, 1),
+                    Some(40),
+                    42_000_000,
+                    Some(3),
+                    None,
+                    None,
+                ));
+
+                // 4. 直传第 3 个任务：排进「排队」（已有 2 个直传在跑）
+                self.transfers.push(make_direct_row(
+                    9604,
+                    "shared-assets",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/shared-assets",
+                    "/srv/data/shared-assets",
+                    DirectJobState::Queued,
+                    TransferState::Queued,
+                    None,
+                    None,
+                    0,
+                    128_000_000,
+                    (0, 36),
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 5. 历史：直传已完成（展开详情展示方向、地址及「已核对数量和大小」）
+                self.transfers.push(make_direct_row(
+                    9605,
+                    "app.tar.gz",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/app.tar.gz",
+                    "/srv/data/app.tar.gz",
+                    DirectJobState::Done,
+                    TransferState::Done,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    48_234_496,
+                    48_234_496,
+                    (1, 1),
+                    Some(100),
+                    0,
+                    None,
+                    Some(2),
+                    Some(10),
+                ));
+                self.queue_expanded_history.insert(9605);
+            }
+            "states" => {
+                self.queue_open = true;
+                self.queue_history_open = true;
+                self.queue_height = Some(280.0);
+
+                // 1. 取消中（归进行中，取消按钮禁用）
+                self.transfers.push(make_direct_row(
+                    9701,
+                    "big.bin",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/big.bin",
+                    "/srv/data/big.bin",
+                    DirectJobState::Cancelling,
+                    TransferState::Running,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    124_000_000,
+                    300_000_000,
+                    (0, 1),
+                    Some(41),
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 2. 状态未知，等待重连（归暂停/等重连，只显示「不再跟踪」，无重试/改中转/移除/暂停）
+                self.transfers.push(make_direct_row(
+                    9702,
+                    "releases",
+                    "web-1",
+                    "db-1",
+                    "/srv/www/releases",
+                    "/srv/data/releases",
+                    DirectJobState::StatusUnknown,
+                    TransferState::WaitingReconnect,
+                    Some(DirectDirection::Push),
+                    Some("deploy@10.20.1.12:22"),
+                    64_000_000,
+                    180_000_000,
+                    (18, 52),
+                    Some(35),
+                    0,
+                    None,
+                    None,
+                    None,
+                ));
+
+                // 3. 已取消（归历史）
+                self.transfers.push(make_direct_row(
+                    9703,
+                    "old-archive.tar.gz",
+                    "db-1",
+                    "web-1",
+                    "/srv/data/old-archive.tar.gz",
+                    "/srv/www/old-archive.tar.gz",
+                    DirectJobState::Cancelled,
+                    TransferState::Cancelled,
+                    Some(DirectDirection::Pull),
+                    Some("deploy@10.20.1.12:22"),
+                    16_000_000,
+                    90_000_000,
+                    (0, 1),
+                    None,
+                    0,
+                    None,
+                    Some(3),
+                    Some(15),
+                ));
+            }
+            other => return Err(format!("未知的 u80_demo 预设：{other:?}")),
+        }
+        self.sync_install_state();
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn step_u80_live(
+        &mut self,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        u80_live::run_step(self, step, window, cx)
+    }
+}
+
+#[cfg(debug_assertions)]
+mod u80_live {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::time::Duration;
+
+    use ::gpui::Window;
+    use gpui_kit::*;
+    use zeeterm_core::error::{Reason, reason_keys as rk};
+    use zeeterm_core::sftp::direct_copy::{
+        DirectDirection, DirectEndpointSpec, DirectHost, DirectJobState, EntryKindTag,
+        decode_files_from_write_script, decode_land_script,
+    };
+    use zeeterm_core::sftp::path as remote_path;
+    use zeeterm_core::ssh::BoxFuture;
+    use zeeterm_core::ssh::connection::{ExecCapture, ExecStreamCapture, ExecStreamKind};
+
+    use super::super::SftpDemo;
+    use super::super::clip::{ClipItem, ClipSource};
+    use super::super::direct_ui::{
+        DirectEndpointSlot, DirectLiveEndpoint, DirectUiConflictAction, direct_route_cache,
+    };
+
+    #[derive(Clone)]
+    struct LiveNode {
+        kind: EntryKindTag,
+        size: usize,
+        mtime: i64,
+        ctime: i64,
+    }
+
+    struct ScriptFakeDirectHost {
+        key: String,
+        boot_id: String,
+        home_dir: String,
+        internal_ip: String,
+        closed: AtomicBool,
+        hold_transfer: AtomicBool,
+        hold_verify_scan: AtomicBool,
+        arm_peer_verify_hold_after_rsync: AtomicBool,
+        fs: Mutex<BTreeMap<String, LiveNode>>,
+        tokens: Mutex<BTreeMap<String, String>>,
+        clock: std::sync::atomic::AtomicI64,
+        procs: Mutex<Vec<(u32, String)>>,
+        next_pid: Mutex<u32>,
+        peer: Mutex<Option<Weak<ScriptFakeDirectHost>>>,
+    }
+
+    impl ScriptFakeDirectHost {
+        fn new(key: &str, boot_id: &str, internal_ip: &str) -> Arc<Self> {
+            let mut fs = BTreeMap::new();
+            for d in [
+                "/",
+                "/home",
+                "/home/deploy",
+                "/srv",
+                "/srv/www",
+                "/srv/data",
+            ] {
+                fs.insert(
+                    d.to_owned(),
+                    LiveNode {
+                        kind: EntryKindTag::Dir,
+                        size: 0,
+                        mtime: 10,
+                        ctime: 10,
+                    },
+                );
+            }
+            Arc::new(Self {
+                key: key.to_owned(),
+                boot_id: boot_id.to_owned(),
+                home_dir: "/home/deploy".to_owned(),
+                internal_ip: internal_ip.to_owned(),
+                closed: AtomicBool::new(false),
+                hold_transfer: AtomicBool::new(false),
+                hold_verify_scan: AtomicBool::new(false),
+                arm_peer_verify_hold_after_rsync: AtomicBool::new(false),
+                fs: Mutex::new(fs),
+                tokens: Mutex::new(BTreeMap::new()),
+                clock: std::sync::atomic::AtomicI64::new(200),
+                procs: Mutex::new(Vec::new()),
+                next_pid: Mutex::new(7000),
+                peer: Mutex::new(None),
+            })
+        }
+
+        fn link(a: &Arc<Self>, b: &Arc<Self>) {
+            *a.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(b));
+            *b.peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(a));
+        }
+
+        fn put_dir(&self, path: &str) {
+            let norm = remote_path::normalize(path);
+            let mut fs = self.fs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cur = String::new();
+            for seg in norm.split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(seg);
+                fs.entry(cur.clone()).or_insert(LiveNode {
+                    kind: EntryKindTag::Dir,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                });
+            }
+        }
+
+        fn put_file_sized(&self, path: &str, size: usize) {
+            let norm = remote_path::normalize(path);
+            let parent = remote_path::parent(&norm);
+            self.put_dir(&parent);
+            let tick = self.clock.fetch_add(1, Ordering::SeqCst);
+            self.fs.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                norm,
+                LiveNode {
+                    kind: EntryKindTag::File,
+                    size,
+                    mtime: tick,
+                    ctime: tick,
+                },
+            );
+        }
+    }
+
+    fn unquote_after(script: &str, prefix: &str) -> Option<String> {
+        let idx = script.find(prefix)?;
+        let rest = script[idx + prefix.len()..].strip_prefix('\'')?;
+        let bytes = rest.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if rest[i..].starts_with("'\\''") {
+                    out.push('\'');
+                    i += 4;
+                    continue;
+                }
+                return Some(out);
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        None
+    }
+
+    fn unquote_all_tokens(mut s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(start) = s.find('\'') {
+            let bytes = &s.as_bytes()[start + 1..];
+            let mut val = Vec::new();
+            let mut i = 0;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes[i..].starts_with(b"'\\''") {
+                        val.push(b'\'');
+                        i += 4;
+                        continue;
+                    }
+                    s = &s[start + 1 + i + 1..];
+                    closed = true;
+                    break;
+                }
+                val.push(bytes[i]);
+                i += 1;
+            }
+            out.push(String::from_utf8_lossy(&val).into_owned());
+            if !closed {
+                break;
+            }
+        }
+        out
+    }
+
+    fn ok_cap(stdout: impl Into<String>) -> ExecCapture {
+        ExecCapture {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            stdout_truncated_bytes: 0,
+            stderr_truncated_bytes: 0,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 1,
+        }
+    }
+
+    impl DirectHost for ScriptFakeDirectHost {
+        fn server_key(&self) -> &str {
+            &self.key
+        }
+
+        fn connection_epoch(&self) -> u64 {
+            1
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        fn exec_script<'a>(
+            &'a self,
+            script: &'a str,
+            _wait: Duration,
+            cancel: &'a AtomicBool,
+        ) -> BoxFuture<'a, Result<ExecCapture, zeeterm_core::error::ZeetermError>> {
+            Box::pin(async move {
+                if self.is_closed() {
+                    return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                        rk::CONNECTION_CLOSED,
+                        "closed",
+                    )));
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(ExecCapture {
+                        cancelled: true,
+                        exit_code: None,
+                        ..ok_cap("")
+                    });
+                }
+                if script.starts_with("# zt-op: host-prereq\n") {
+                    return Ok(ok_cap(format!(
+                        "OS=Linux\nHAS_SSH=1\nHAS_RSYNC=1\nRSYNC_LINE=rsync  version 3.5.0  protocol version 32\nBOOT_ID={}\nHAS_LN_T=1\nSSH_CONN=10.20.1.1 51000 {} 22\n",
+                        self.boot_id, self.internal_ip
+                    )));
+                }
+                if script.starts_with("# zt-op: write-token\n") {
+                    if let Some(pos) = script.find(".zeeterm-direct-id-") {
+                        let name: String = script[pos..]
+                            .chars()
+                            .take_while(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                            })
+                            .collect();
+                        let val = unquote_after(script, "printf '%s\\n' ").unwrap_or_default();
+                        self.tokens
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(name, val);
+                    }
+                    return Ok(ok_cap(format!("BOOT_ID={}\n", self.boot_id)));
+                }
+                if script.starts_with("# zt-op: write-ssh-cfg\n")
+                    || script.starts_with("# zt-op: remove-home-temp\n")
+                    || script.starts_with("# zt-op: cleanup-runner-files\n")
+                {
+                    if let Some(pos) = script.find(".zeeterm-direct-id-") {
+                        let name: String = script[pos..]
+                            .chars()
+                            .take_while(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                            })
+                            .collect();
+                        self.tokens
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&name);
+                    }
+                    return Ok(ok_cap(""));
+                }
+                if script.starts_with("# zt-op: ssh-g\n") {
+                    return Ok(ok_cap("proxycommand none\n"));
+                }
+                if script.starts_with("# zt-op: ssh-probe\n") {
+                    let name: String = script
+                        .find(".zeeterm-direct-id-")
+                        .map(|pos| {
+                            script[pos..]
+                                .chars()
+                                .take_while(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let Some(peer) = self
+                        .peer
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                    else {
+                        return Ok(ok_cap(""));
+                    };
+                    let tok = peer
+                        .tokens
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_default();
+                    return Ok(ok_cap(format!(
+                        "REMOTE_TOKEN={tok}\nREMOTE_BOOT_ID={}\nREMOTE_RSYNC=1\n",
+                        peer.boot_id
+                    )));
+                }
+                if script.starts_with("# zt-op: query-home\n") {
+                    return Ok(ok_cap(format!("HOME={}\n", self.home_dir)));
+                }
+                if script.starts_with("# zt-op: realpath-boot-batch\n") {
+                    let mut out = format!("BOOT={}\n", self.boot_id);
+                    let lines: Vec<&str> = script.lines().collect();
+                    for (i, line) in lines.iter().enumerate() {
+                        if let Some(p_raw) = unquote_after(line, "p=") {
+                            let p = remote_path::normalize(&p_raw);
+                            if let Some(item_line) = lines
+                                .get(i + 2)
+                                .and_then(|l| l.strip_prefix("printf 'ITEM="))
+                            {
+                                let idx_s = item_line.split("\\t").next().unwrap_or("0");
+                                out.push_str(&format!("ITEM={idx_s}\t{p}\n"));
+                            }
+                        }
+                    }
+                    return Ok(ok_cap(out));
+                }
+                if script.starts_with("# zt-op: check-symlink-dirs\n") {
+                    return Ok(ok_cap("OK=1\n"));
+                }
+                if script.starts_with("# zt-op: prepare-temp-dir\n") {
+                    let root = unquote_after(script, "root=").unwrap_or_default();
+                    let tmp = unquote_after(script, "tmp=").unwrap_or_default();
+                    if !root.is_empty() {
+                        self.put_dir(&root);
+                    }
+                    if !tmp.is_empty() {
+                        self.put_dir(&tmp);
+                    }
+                    return Ok(ok_cap("READY=1\n"));
+                }
+                if script.starts_with("# zt-op: prepare-stage-dir\n") {
+                    if let Some(st) = unquote_after(script, "d=") {
+                        let inside = format!("{}/", remote_path::normalize(&st));
+                        self.fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|k, _| !k.starts_with(&inside));
+                        self.put_dir(&st);
+                    }
+                    return Ok(ok_cap(""));
+                }
+                if script.starts_with("# zt-op: exclusive-mkdir-batch\n") {
+                    let mut out = String::new();
+                    for line in script.lines() {
+                        let Some(rest) = line.strip_prefix("do_one ") else {
+                            continue;
+                        };
+                        let idx_s = rest.split_whitespace().next().unwrap_or("0");
+                        let quoted = unquote_all_tokens(rest);
+                        if quoted.len() < 2 {
+                            continue;
+                        }
+                        let d = remote_path::normalize(&quoted[0]);
+                        let owned = quoted[1] == "1";
+                        let exists = self
+                            .fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains_key(&d);
+                        if exists {
+                            if owned {
+                                out.push_str(&format!("ITEM={idx_s}|OK\n"));
+                                continue;
+                            }
+                            out.push_str(&format!("ITEM={idx_s}|TAKEN\n"));
+                            break;
+                        }
+                        self.put_dir(&d);
+                        out.push_str(&format!("ITEM={idx_s}|CREATED\n"));
+                    }
+                    return Ok(ok_cap(out));
+                }
+                if script.starts_with("# zt-op: chmod-top-dirs-batch\n") {
+                    return Ok(ok_cap("CHMOD_OK=1\n"));
+                }
+                if script.starts_with("# zt-op: sub-mkdir-batch\n") {
+                    let mut out = String::from("UMASK=0022\n");
+                    for line in script.lines().filter(|l| l.starts_with("sub_dir '")) {
+                        let q = unquote_all_tokens(line);
+                        if let [idx, _, dir] = q.as_slice() {
+                            self.put_dir(dir);
+                            out.push_str(&format!("ITEM={idx}|CREATED|\n"));
+                        }
+                    }
+                    return Ok(ok_cap(out));
+                }
+                if script.starts_with("# zt-op: land-staged-batch\n") {
+                    let mut out = String::new();
+                    for item in decode_land_script(script) {
+                        let st = remote_path::normalize(&item.staged_path);
+                        let dst = remote_path::normalize(&item.final_path);
+                        let mut fs = self.fs.lock().unwrap_or_else(|p| p.into_inner());
+                        let current = fs.get(&dst).map(|n| (n.size as u64, n.mtime));
+                        if current != item.expected.map(|e| (e.size, e.mtime_sec)) {
+                            out.push_str(&format!("ITEM={}|BLOCKED|\n", item.index));
+                            continue;
+                        }
+                        let Some(node) = fs.remove(&st) else {
+                            out.push_str(&format!("ITEM={}|GONE|\n", item.index));
+                            continue;
+                        };
+                        let (size, tick) = (node.size, node.mtime);
+                        fs.insert(dst, node);
+                        // 每次写入的时间都不同，拿它当 inode
+                        out.push_str(&format!(
+                            "ITEM={}|HERE|1|{tick}|{size}|{tick}|{tick}\n",
+                            item.index
+                        ));
+                    }
+                    return Ok(ok_cap(out));
+                }
+                if script.starts_with("# zt-op: remove-temp-dir\n") {
+                    let d_raw = unquote_after(script, "d=").unwrap_or_default();
+                    if !d_raw.is_empty() {
+                        let d = remote_path::normalize(&d_raw);
+                        let prefix = format!("{d}/");
+                        self.fs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|k, _| k != &d && !k.starts_with(&prefix));
+                    }
+                    return Ok(ok_cap("CLEANED=1\n"));
+                }
+                if script.starts_with("# zt-op: stop-task\n") {
+                    let tag = unquote_after(script, "tag=").unwrap_or_default();
+                    self.procs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retain(|(_, t)| t != &tag);
+                    return Ok(ok_cap("STOP_RESULT=STOPPED\n"));
+                }
+                if script.starts_with("# zt-op: clean-stale-temp\n") {
+                    return Ok(ok_cap("STATUS=GONE\n"));
+                }
+                Ok(ok_cap(""))
+            })
+        }
+
+        fn exec_script_streaming<'a>(
+            &'a self,
+            script: &'a str,
+            _idle_timeout: Option<Duration>,
+            _tail_bytes: usize,
+            cancel: &'a AtomicBool,
+            on_chunk: &'a (dyn Fn(ExecStreamKind, &[u8]) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ExecStreamCapture, zeeterm_core::error::ZeetermError>> {
+            Box::pin(async move {
+                if self.is_closed() {
+                    return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                        rk::CONNECTION_CLOSED,
+                        "closed",
+                    )));
+                }
+                if script.starts_with("# zt-op: scan-tree\n") {
+                    while self.hold_verify_scan.load(Ordering::SeqCst)
+                        && !cancel.load(Ordering::SeqCst)
+                        && !self.is_closed()
+                    {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    let root = remote_path::normalize(
+                        &unquote_after(script, "root=").unwrap_or_else(|| "/".to_owned()),
+                    );
+                    let tops_line = script
+                        .lines()
+                        .find(|l| l.starts_with("for item in "))
+                        .unwrap_or("");
+                    let raw_tops = tops_line
+                        .strip_prefix("for item in ")
+                        .and_then(|s| s.strip_suffix("; do"))
+                        .unwrap_or("");
+                    let wanted: HashSet<String> = unquote_all_tokens(raw_tops)
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let root_prefix = if root == "/" {
+                        "/".to_owned()
+                    } else {
+                        format!("{root}/")
+                    };
+                    let snap: Vec<(String, LiveNode)> = self
+                        .fs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let mut out = Vec::new();
+                    for (p, n) in snap {
+                        let Some(rel) = p.strip_prefix(&root_prefix) else {
+                            continue;
+                        };
+                        let top_seg = rel.split('/').next().unwrap_or(rel);
+                        if rel.is_empty() || !wanted.contains(top_seg) {
+                            continue;
+                        }
+                        let (code, mode_oct) = match n.kind {
+                            EntryKindTag::File => ("F", "644"),
+                            EntryKindTag::Dir => ("D", "755"),
+                            EntryKindTag::Symlink => ("L", "0"),
+                            EntryKindTag::Special => ("S", "0"),
+                        };
+                        out.extend_from_slice(
+                            format!(
+                                "{code}\0./{rel}\0{}\0{}\0{}\0{mode_oct}\0",
+                                n.size, n.mtime, n.ctime
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    if !out.is_empty() {
+                        on_chunk(ExecStreamKind::Stdout, &out);
+                    }
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        stdout_total_bytes: out.len() as u64,
+                        stderr_total_bytes: 0,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                }
+
+                if script.starts_with("# zt-op: land-receipts\n") {
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                }
+                if script.starts_with("# zt-op: stage-idents\n") {
+                    let stage = format!("{}/", unquote_after(script, "d=").unwrap_or_default());
+                    let mut out = String::new();
+                    for (path, n) in self.fs.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                        if let Some(rel) = path.strip_prefix(&stage)
+                            && n.kind == EntryKindTag::File
+                        {
+                            let (size, tick) = (n.size, n.mtime);
+                            out.push_str(&format!("1\0{tick}\0{size}\0{tick}\0{rel}\0"));
+                        }
+                    }
+                    on_chunk(ExecStreamKind::Stdout, out.as_bytes());
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        stdout_total_bytes: out.len() as u64,
+                        stderr_total_bytes: 0,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                }
+
+                let tag = unquote_after(script, "ZT_TASK=").unwrap_or_default();
+                let Some(peer) = self
+                    .peer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                else {
+                    return Ok(ExecStreamCapture {
+                        stdout_tail: String::new(),
+                        stderr_tail: "missing peer".to_owned(),
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 12,
+                        exit_code: Some(1),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                    });
+                };
+                let pid = {
+                    let mut g = self.next_pid.lock().unwrap_or_else(|p| p.into_inner());
+                    *g += 1;
+                    *g
+                };
+                self.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((pid, tag.clone()));
+                peer.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((pid + 1000, tag.clone()));
+                on_chunk(
+                    ExecStreamKind::Stdout,
+                    format!("__ZT_PID={pid}\n").as_bytes(),
+                );
+
+                if self.hold_transfer.load(Ordering::SeqCst) {
+                    on_chunk(
+                        ExecStreamKind::Stdout,
+                        b"     25,165,824  39%   42.50MB/s    0:00:01 (xfr#1, to-chk=1/3)\r",
+                    );
+                    while self.hold_transfer.load(Ordering::SeqCst)
+                        && !cancel.load(Ordering::SeqCst)
+                        && !self.is_closed()
+                    {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    if self.is_closed() {
+                        return Err(zeeterm_core::error::ZeetermError::Shell(Reason::new(
+                            rk::CONNECTION_CLOSED,
+                            "closed",
+                        )));
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(ExecStreamCapture {
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                            stdout_total_bytes: 64,
+                            stderr_total_bytes: 0,
+                            exit_code: None,
+                            timed_out: false,
+                            cancelled: true,
+                            duration_ms: 10,
+                        });
+                    }
+                }
+
+                let raw = decode_files_from_write_script(script).unwrap_or_default();
+                let rels: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+                    .collect();
+                let rsync_line = script
+                    .lines()
+                    .find(|l| l.starts_with("rsync "))
+                    .unwrap_or("")
+                    .trim_end_matches(" &");
+                let after_sep = rsync_line.split(" -- ").nth(1).unwrap_or("");
+                let src_root = unquote_after(after_sep, "").unwrap_or_default();
+                let dst_spec = after_sep
+                    .find("' ")
+                    .and_then(|pos| unquote_after(&after_sep[pos + 2..], ""))
+                    .unwrap_or_default();
+                let dst_root = dst_spec
+                    .rsplit_once(':')
+                    .map(|(_, p)| p.to_owned())
+                    .unwrap_or_default();
+
+                let mut sent = 0usize;
+                for rel in &rels {
+                    let sp = remote_path::normalize(&remote_path::join(&src_root, rel));
+                    let dp = remote_path::normalize(&remote_path::join(&dst_root, rel));
+                    let node = self
+                        .fs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&sp)
+                        .cloned();
+                    if let Some(n) = node {
+                        match n.kind {
+                            EntryKindTag::Dir => peer.put_dir(&dp),
+                            EntryKindTag::File => {
+                                peer.put_file_sized(&dp, n.size);
+                                sent += n.size;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                on_chunk(
+                    ExecStreamKind::Stdout,
+                    format!("  {sent} 100%   58.00MB/s    0:00:00 (xfr#2, to-chk=0/3)\r")
+                        .as_bytes(),
+                );
+                self.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(_, t)| t != &tag);
+                peer.procs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(_, t)| t != &tag);
+                if self
+                    .arm_peer_verify_hold_after_rsync
+                    .swap(false, Ordering::SeqCst)
+                {
+                    peer.hold_verify_scan.store(true, Ordering::SeqCst);
+                }
+                Ok(ExecStreamCapture {
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    stdout_total_bytes: 96,
+                    stderr_total_bytes: 0,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: 2,
+                })
+            })
+        }
+    }
+
+    struct LiveDemoRig {
+        src_host: Arc<ScriptFakeDirectHost>,
+        dst_host: Arc<ScriptFakeDirectHost>,
+        src_slot: DirectEndpointSlot,
+    }
+
+    static LIVE_RIG: OnceLock<Mutex<Option<LiveDemoRig>>> = OnceLock::new();
+
+    fn rig_slot() -> &'static Mutex<Option<LiveDemoRig>> {
+        LIVE_RIG.get_or_init(|| Mutex::new(None))
+    }
+
+    fn reset_rig(
+        view: &mut SftpDemo,
+        window: &mut Window,
+        cx: &mut Context<SftpDemo>,
+    ) -> LiveDemoRig {
+        view.host_label = "db-1".to_owned();
+        view.local_hidden = false;
+        if view.left_remote.is_none() {
+            view.request_left_target(
+                super::super::left_remote::LeftTarget::Host {
+                    id: 902,
+                    label: "web-1".to_owned(),
+                },
+                window,
+                cx,
+            );
+        }
+        view.fixture_navigate("/srv/data", super::super::model::NavMode::Visit, cx);
+        view.dialog = None;
+        view.transfers.clear();
+        view.direct_jobs.clear();
+        view.queue_expanded_history.clear();
+        view.queue_open = true;
+        view.queue_history_open = false;
+        view.queue_height = Some(250.0);
+
+        let key_src = "deploy@10.20.1.11:22";
+        let key_dst = "deploy@10.20.1.12:22";
+        direct_route_cache().invalidate_host(key_src);
+        direct_route_cache().invalidate_host(key_dst);
+
+        let src_host = ScriptFakeDirectHost::new(key_src, "boot-live-web-1", "10.20.1.11");
+        let dst_host = ScriptFakeDirectHost::new(key_dst, "boot-live-db-1", "10.20.1.12");
+        ScriptFakeDirectHost::link(&src_host, &dst_host);
+
+        let src_ep = DirectLiveEndpoint {
+            server_key: key_src.to_owned(),
+            host: Arc::clone(&src_host) as Arc<dyn DirectHost>,
+            spec: DirectEndpointSpec {
+                label: "web-1".to_owned(),
+                saved_host: "10.20.1.11".to_owned(),
+                saved_port: 22,
+                username: "deploy".to_owned(),
+            },
+        };
+        let dst_ep = DirectLiveEndpoint {
+            server_key: key_dst.to_owned(),
+            host: Arc::clone(&dst_host) as Arc<dyn DirectHost>,
+            spec: DirectEndpointSpec {
+                label: "db-1".to_owned(),
+                saved_host: "10.20.1.12".to_owned(),
+                saved_port: 22,
+                username: "deploy".to_owned(),
+            },
+        };
+
+        let src_slot: DirectEndpointSlot = Arc::new(Mutex::new(Some(src_ep.clone())));
+        if let Some(left) = view.left_remote_entity() {
+            left.update(cx, |child, _| {
+                *child
+                    .direct_endpoint
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(src_ep);
+            });
+        }
+        *view
+            .direct_endpoint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(dst_ep);
+
+        let rig = LiveDemoRig {
+            src_host: Arc::clone(&src_host),
+            dst_host: Arc::clone(&dst_host),
+            src_slot: Arc::clone(&src_slot),
+        };
+        *rig_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(LiveDemoRig {
+            src_host,
+            dst_host,
+            src_slot,
+        });
+        rig
+    }
+
+    fn make_clip_source(src_slot: &DirectEndpointSlot) -> ClipSource {
+        ClipSource {
+            view: 9902,
+            server_key: Some("deploy@10.20.1.11:22".to_owned()),
+            provider: None,
+            source_slot: None,
+            direct_slot: Some(Arc::downgrade(src_slot)),
+            host_label: Some("web-1".to_owned()),
+        }
+    }
+
+    pub(super) fn run_step(
+        view: &mut SftpDemo,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<SftpDemo>,
+    ) -> Result<bool, String> {
+        view.poll_events(window, cx);
+        match step {
+            // 1. 跑假服务器得到的真实传输中画面（含非零总大小、推/拉方向与地址）
+            "start_transfer" => {
+                let rig = reset_rig(view, window, cx);
+                rig.src_host
+                    .put_file_sized("/srv/www/releases/app-v2.tar.gz", 48_234_496);
+                rig.src_host
+                    .put_file_sized("/srv/www/releases/worker.bin", 16_777_216);
+                rig.src_host.hold_transfer.store(true, Ordering::SeqCst);
+                let clip_src = make_clip_source(&rig.src_slot);
+                view.start_direct_transfer(
+                    vec![ClipItem {
+                        path: "/srv/www/releases".to_owned(),
+                        is_dir: true,
+                    }],
+                    Some("/srv/data".to_owned()),
+                    clip_src,
+                    cx,
+                );
+                Ok(true)
+            }
+            "wait_transferring" => Ok(view.transfers.first().is_some_and(|row| {
+                row.total_bytes == 65_011_712
+                    && row.done_bytes == 25_165_824
+                    && row.direct.as_ref().is_some_and(|m| {
+                        m.state == DirectJobState::Transferring
+                            && m.direction_used == Some(DirectDirection::Push)
+                    })
+            })),
+            // 2. 放行 rsync 并挂在收尾核对阶段，真实展示「核对中」状态
+            "advance_to_verifying" => {
+                if let Some(rig) = rig_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rig.src_host
+                        .arm_peer_verify_hold_after_rsync
+                        .store(true, Ordering::SeqCst);
+                    rig.src_host.hold_transfer.store(false, Ordering::SeqCst);
+                }
+                Ok(true)
+            }
+            "wait_verifying" => Ok(view.transfers.first().is_some_and(|row| {
+                row.total_bytes == 65_011_712
+                    && row
+                        .direct
+                        .as_ref()
+                        .is_some_and(|m| m.state == DirectJobState::Verifying)
+            })),
+            "finish_verifying" => {
+                if let Some(rig) = rig_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rig.dst_host.hold_verify_scan.store(false, Ordering::SeqCst);
+                }
+                Ok(true)
+            }
+            "wait_done" => Ok(view.transfers.first().is_some_and(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::Done)
+            })),
+            // 3. 真实假服务器驱动出的顶层单文件同名面板（覆盖 / 跳过 / 改名）
+            "start_conflict_file" => {
+                let rig = reset_rig(view, window, cx);
+                rig.src_host
+                    .put_file_sized("/srv/www/app.tar.gz", 48_234_496);
+                rig.dst_host
+                    .put_file_sized("/srv/data/app.tar.gz", 41_943_040);
+                let clip_src = make_clip_source(&rig.src_slot);
+                view.start_direct_transfer(
+                    vec![ClipItem {
+                        path: "/srv/www/app.tar.gz".to_owned(),
+                        is_dir: false,
+                    }],
+                    Some("/srv/data".to_owned()),
+                    clip_src,
+                    cx,
+                );
+                Ok(true)
+            }
+            "wait_conflict" => Ok(view.front_direct_conflict().is_some()),
+            "cancel_front" => {
+                if let Some(id) = view.transfers.first().map(|r| r.id) {
+                    view.cancel_direct_transfer(id, cx);
+                }
+                Ok(true)
+            }
+            "wait_cancelled" => Ok(view.transfers.first().is_some_and(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::Cancelled)
+            })),
+            // 4. 真实假服务器驱动出的顶层文件夹同名面板（4 种选择）
+            "start_conflict_dir" => {
+                let rig = reset_rig(view, window, cx);
+                rig.src_host
+                    .put_file_sized("/srv/www/releases/app-v2.tar.gz", 48_234_496);
+                rig.src_host
+                    .put_file_sized("/srv/www/releases/config.toml", 4_096);
+                rig.dst_host
+                    .put_file_sized("/srv/data/releases/existing.toml", 2_048);
+                let clip_src = make_clip_source(&rig.src_slot);
+                view.start_direct_transfer(
+                    vec![ClipItem {
+                        path: "/srv/www/releases".to_owned(),
+                        is_dir: true,
+                    }],
+                    Some("/srv/data".to_owned()),
+                    clip_src,
+                    cx,
+                );
+                Ok(true)
+            }
+            // 5. 「需要处理」里重新选择：先选「合并，同名文件跳过」进传输中，再断线 + 目标目录内文件被外部创建/修改 + 重连，弹出带变化文件清单的目录重选面板！
+            "answer_merge_skip_and_hold" => {
+                if let Some(rig) = rig_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rig.src_host.hold_transfer.store(true, Ordering::SeqCst);
+                }
+                view.answer_direct_conflict(
+                    DirectUiConflictAction::DirMergeSkipExisting,
+                    window,
+                    cx,
+                );
+                Ok(true)
+            }
+            "wait_transferring_any" => Ok(view.transfers.first().is_some_and(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::Transferring)
+            })),
+            "disconnect_target" => {
+                if let Some(rig) = rig_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rig.dst_host.closed.store(true, Ordering::SeqCst);
+                    rig.src_host.hold_transfer.store(false, Ordering::SeqCst);
+                }
+                view.handle_direct_disconnect(cx);
+                Ok(true)
+            }
+            "wait_unknown" => Ok(view.transfers.first().is_some_and(|row| {
+                row.direct
+                    .as_ref()
+                    .is_some_and(|m| m.state == DirectJobState::StatusUnknown)
+            })),
+            "modify_target_and_reconnect" => {
+                let dst_ep_opt = if let Some(rig) = rig_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rig.dst_host
+                        .put_file_sized("/srv/data/releases/app-v2.tar.gz", 12_345);
+                    rig.dst_host
+                        .put_file_sized("/srv/data/releases/config.toml", 8_192);
+                    rig.dst_host.closed.store(false, Ordering::SeqCst);
+                    Some(DirectLiveEndpoint {
+                        server_key: "deploy@10.20.1.12:22".to_owned(),
+                        host: Arc::clone(&rig.dst_host) as Arc<dyn DirectHost>,
+                        spec: DirectEndpointSpec {
+                            label: "db-1".to_owned(),
+                            saved_host: "10.20.1.12".to_owned(),
+                            saved_port: 22,
+                            username: "deploy".to_owned(),
+                        },
+                    })
+                } else {
+                    None
+                };
+                if let Some(dst_ep) = dst_ep_opt {
+                    *view
+                        .direct_endpoint
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(dst_ep);
+                    view.resume_unknown_direct_jobs_if_connected(cx);
+                }
+                Ok(true)
+            }
+            "wait_rechoose" => Ok(view
+                .front_direct_conflict()
+                .is_some_and(|(_, c, _)| !c.changed_files.is_empty())),
+            other => Err(format!("未知的 u80_live 步骤：{other:?}")),
+        }
     }
 }
 

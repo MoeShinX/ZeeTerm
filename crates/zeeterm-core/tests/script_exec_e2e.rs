@@ -46,6 +46,8 @@ enum Exec {
     LocalSh,
     /// 不跑脚本，原样返回这段 stdout（退出码 0）。
     Fixed(String),
+    /// 脚本已经退出（退出码 30），通道却一直不关。
+    ExitWithoutClose,
 }
 
 /// 一台普通 Linux 服务器上统计脚本的输出（带第一次采集的 `CPUMODEL:` 段），数值是固定的合成值。
@@ -203,6 +205,12 @@ impl server::Handler for MiniSsh {
         let (stdout, stderr, code) = match &self.exec {
             Exec::LocalSh => run_local_sh(&script),
             Exec::Fixed(output) => (output.clone(), String::new(), 0),
+            Exec::ExitWithoutClose => {
+                // 脚本退出了，但它启动的程序还占着输出：退出码先到，后面还有数据，通道不关。
+                session.exit_status_request(channel, 30)?;
+                session.extended_data(channel, 1, b"late output".to_vec())?;
+                return Ok(());
+            }
         };
         if !stdout.is_empty() {
             session.data(channel, stdout.into_bytes())?;
@@ -400,4 +408,26 @@ async fn exec_script_returns_stdout_and_turns_a_failing_exit_into_an_error() {
         .await
         .expect_err("退出码非 0 是错误");
     assert!(error.to_string().contains("nope"), "{error}");
+}
+
+#[tokio::test]
+async fn a_streamed_script_ends_after_its_exit_status_even_if_the_channel_stays_open() {
+    let harness = start_with(Exec::ExitWithoutClose).await;
+    let capture = tokio::time::timeout(
+        Duration::from_secs(30),
+        harness.connection.exec_script_streaming(
+            "exit 30",
+            None,
+            4096,
+            &std::sync::atomic::AtomicBool::new(false),
+            &|_, _| {},
+        ),
+    )
+    .await
+    .expect("脚本已经退出，不能一直等通道关闭")
+    .expect("执行");
+    assert_eq!(capture.exit_code, Some(30));
+    assert_eq!(capture.stderr_tail, "late output");
+    assert!(!capture.timed_out);
+    assert!(!capture.cancelled);
 }
